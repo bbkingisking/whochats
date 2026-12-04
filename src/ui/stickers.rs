@@ -135,6 +135,17 @@ impl ChatWindow {
                 .h(px(edge))
                 .object_fit(ObjectFit::Contain)
                 .into_any_element()
+        } else if key.animated
+            && let Some(image) = self.stickers.rendered.get(&ImageKey {
+                animated: false,
+                ..key.clone()
+            })
+        {
+            img(image.clone())
+                .w(px(edge))
+                .h(px(edge))
+                .object_fit(ObjectFit::Contain)
+                .into_any_element()
         } else {
             let label = match self.view.sticker_images.get(key) {
                 Some(ImageLoad::Failed(_)) => "Unavailable",
@@ -408,7 +419,23 @@ impl ChatWindow {
         }
     }
     pub(super) fn sticker_message(&self, message: &Message, cx: &mut Context<Self>) -> AnyElement {
-        let Some(key) = self.image_key(ImageTarget::Message(message.id.clone()), true) else {
+        let target = self
+            .view
+            .local
+            .outbox
+            .iter()
+            .find(|send| {
+                self.view
+                    .account
+                    .as_ref()
+                    .is_some_and(|account| send.account == account.id)
+                    && send.matches_message(message)
+            })
+            .and_then(|send| send.content.sticker())
+            .cloned()
+            .map(ImageTarget::Sticker)
+            .unwrap_or_else(|| ImageTarget::Message(message.id.clone()));
+        let Some(key) = self.image_key(target, true) else {
             return message_row(message, self.colors, self.message_font_weight);
         };
         let visual = self.sticker_visual(&key, 160.);

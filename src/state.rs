@@ -289,11 +289,7 @@ impl ClientState {
     }
 }
 pub fn default_path() -> Result<PathBuf> {
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-        .context("HOME or XDG_DATA_HOME is required")?;
-    Ok(base.join("whochats/client.json"))
+    Ok(crate::paths::data_dir()?.join("client.json"))
 }
 
 /// Keep a single writer for this client's drafts and send journal.

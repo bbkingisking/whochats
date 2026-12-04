@@ -108,17 +108,9 @@ impl Drop for Engine {
     }
 }
 pub fn default_data_dir() -> Result<PathBuf> {
-    let home = PathBuf::from(std::env::var_os("HOME").context("HOME is required")?);
-    let legacy = home.join(".local/share/io.github.thisnick.agent-wechat/hub");
-    Ok(if legacy.join("registry.sqlite").is_file() {
-        legacy
-    } else {
-        std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".local/share"))
-            .join("whochats/backend")
-    })
+    Ok(crate::paths::data_dir()?.join("backend"))
 }
+
 fn convert<T: DeserializeOwned>(value: impl serde::Serialize) -> Result<T> {
     Ok(serde_json::from_value(serde_json::to_value(value)?)?)
 }

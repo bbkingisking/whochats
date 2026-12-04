@@ -3,6 +3,7 @@ pub mod backend;
 pub mod drafts;
 pub mod login;
 pub mod model;
+mod paths;
 pub mod replies;
 pub mod state;
 pub mod stickers;
