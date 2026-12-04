@@ -191,43 +191,44 @@ impl Engine {
         // Seed an app message through the synthetic upstream; sync decodes the same
         // type-49 XML used by received XHS video cards.
         let fixture = rusqlite::Connection::open(session.root.join("upstream.sqlite"))?;
-        let has_thumbnail: bool = fixture.query_row(
-            "SELECT EXISTS(SELECT 1 FROM media_objects WHERE account=?1 AND quality=3)",
-            [account],
-            |r| r.get(0),
+        // The image was exported from the client's cache. Only image bytes are
+        // bundled; the CDN identity and encryption key below are synthetic.
+        use wechat_protocol::media::{
+            MediaDescriptor, MediaQuality, PreparedUpload, UploadedMedia,
+        };
+        let bytes = include_bytes!("../fixtures/xhs-video-thumbnail.jpg");
+        let prepared = PreparedUpload::with_material(
+            bytes,
+            MediaQuality::Original,
+            "xhs-video-thumbnail.jpg",
+            "filehelper",
+            &[7; 16],
+            "aabbccddeeff00112233445566778899",
         )?;
-        if !has_thumbnail {
-            session.upstream.control(Control::ReceiveMedia {
-                account: account.into(),
-                peer: "sim_mei".into(),
-                kind: "image".into(),
-                sender: None,
-            })?;
-        }
-        let metadata: String = fixture.query_row(
-            "SELECT metadata FROM media_objects WHERE account=?1 AND quality=3 ORDER BY id LIMIT 1",
-            [account],
-            |r| r.get(0),
+        let thumbnail_id = format!("simm_{}", prepared.file_key);
+        let thumbnail_key = "07".repeat(16);
+        let thumbnail_size = prepared.plaintext_bytes;
+        let metadata = UploadedMedia {
+            descriptor: MediaDescriptor {
+                file_id: thumbnail_id.clone(),
+                aes_key: prepared.aes_key.clone(),
+                quality: MediaQuality::Thumbnail,
+                expected_bytes: Some(thumbnail_size.into()),
+                expected_md5: Some(prepared.md5.clone()),
+                strict_size: true,
+                expires_at: None,
+            },
+            plaintext_bytes: thumbnail_size,
+            md5: prepared.md5.clone(),
+            sha256: prepared.sha256.clone(),
+            file_name: prepared.file_name.clone(),
+            width: Some(360),
+            height: Some(480),
+        };
+        fixture.execute(
+            "INSERT OR IGNORE INTO media_objects(account,id,quality,metadata,encrypted) VALUES(?1,?2,3,?3,?4)",
+            rusqlite::params![account, thumbnail_id, serde_json::to_string(&metadata)?, prepared.encrypted],
         )?;
-        let metadata: Value = serde_json::from_str(&metadata)?;
-        let descriptor = &metadata["descriptor"];
-        let thumbnail_id = descriptor["file_id"]
-            .as_str()
-            .context("Fixture thumbnail has no ID")?;
-        let thumbnail_key = descriptor["aes_key"]
-            .as_array()
-            .context("Fixture thumbnail has no key")?
-            .iter()
-            .map(|b| {
-                b.as_u64()
-                    .map(|b| format!("{b:02x}"))
-                    .context("Invalid fixture key")
-            })
-            .collect::<Result<Vec<_>>>()?
-            .join("");
-        let thumbnail_size = metadata["plaintext_bytes"]
-            .as_u64()
-            .context("Fixture thumbnail has no size")?;
         let content = format!(
             "<msg><appmsg><type>4</type><title>又到了一条光腿神器</title><des>感觉这个更自然一点呢，重量240克，感觉还挺厚实的呀，希望外层结实一点#光腿神器</des><url>https://www.xiaohongshu.com/discovery/item/6b118866000000000f031858</url><appattach><cdnthumburl>{thumbnail_id}</cdnthumburl><cdnthumbaeskey>{thumbnail_key}</cdnthumbaeskey><cdnthumblength>{thumbnail_size}</cdnthumblength></appattach></appmsg></msg>"
         );
@@ -241,8 +242,8 @@ impl Engine {
             .json(&json!({
                 "op":"send_app_msg",
                 "session":{"account":account,"generation":u64::from_le_bytes(state.cookie.as_slice().try_into()?)},
-                "destination":"filehelper", "client_id":"whochats-xhs-video-v2",
-                "created_at":1700000200u32, "subtype":4,
+                "destination":"filehelper", "client_id":"whochats-xhs-video-v3",
+                "created_at":1700000300u32, "subtype":4,
                 "content": content
             })).send()?.error_for_status()?.json()?;
         ensure!(

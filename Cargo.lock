@@ -8792,6 +8792,7 @@ dependencies = [
  "uuid",
  "wechat-core",
  "wechat-platform",
+ "wechat-protocol",
  "wechat-simulator",
  "wechat-store",
 ]
