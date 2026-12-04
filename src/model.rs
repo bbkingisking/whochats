@@ -50,6 +50,8 @@ pub struct Message {
     #[serde(default)]
     pub quote: Option<Quote>,
     #[serde(default)]
+    pub link: Option<LinkCard>,
+    #[serde(default)]
     pub recall: Option<Value>,
     #[serde(default, deserialize_with = "null_default")]
     pub body: String,
@@ -60,6 +62,22 @@ pub struct Message {
     pub sender_id: Option<String>,
     #[serde(rename = "type")]
     pub kind: i64,
+}
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkCard {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub url: Option<String>,
+    pub source_name: Option<String>,
+}
+impl LinkCard {
+    pub fn browser_url(&self) -> Option<&str> {
+        self.url.as_deref().filter(|url| {
+            (url.starts_with("https://") || url.starts_with("http://"))
+                && !url.chars().any(char::is_control)
+        })
+    }
 }
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -104,8 +122,10 @@ impl Quote {
 }
 impl Message {
     pub fn copy_text(&self) -> Option<&str> {
-        ((self.kind == 1 || (self.kind == 49 && self.quote.is_some())) && !self.body.is_empty())
-            .then_some(self.body.as_str())
+        ((self.kind == 1 || (self.kind == 49 && (self.quote.is_some() || self.link.is_some())))
+            && self.recall.is_none()
+            && !self.body.is_empty())
+        .then_some(self.body.as_str())
     }
 
     pub fn reply_reference(&self) -> Option<crate::replies::Reference> {
@@ -122,6 +142,9 @@ impl Message {
         })
     }
     pub fn display_body(&self) -> String {
+        if self.kind == 49 && self.recall.is_none() && self.link.is_some() {
+            return self.body.clone();
+        }
         match self.kind {
             1 => self.body.clone(),
             3 => "Photo".into(),
@@ -198,6 +221,7 @@ mod tests {
             id: id.into(),
             server_id: None,
             quote: None,
+            link: None,
             recall: None,
             body: body.into(),
             created_at: time.into(),
@@ -235,6 +259,22 @@ mod tests {
         assert!(message.reply_reference().is_some());
         message.recall = Some(serde_json::json!({"status":"recalled"}));
         assert!(message.reply_reference().is_none());
+    }
+    #[test]
+    fn shared_cards_preserve_text_and_only_open_web_urls() {
+        let mut m: Message = serde_json::from_value(serde_json::json!({
+            "id":"share", "type":49, "body":"[Link] Video\nhttps://example.com/watch?a=1&b=2",
+            "link":{"title":"Video", "description":"A & B", "url":"https://example.com/watch?a=1&b=2"}
+        })).unwrap();
+        assert_eq!(m.display_body(), m.body);
+        assert_eq!(
+            m.link.as_ref().unwrap().browser_url(),
+            Some("https://example.com/watch?a=1&b=2")
+        );
+        m.link.as_mut().unwrap().url = Some("file:///tmp/private".into());
+        assert!(m.link.as_ref().unwrap().browser_url().is_none());
+        m.recall = Some(serde_json::json!({"status":"recalled"}));
+        assert!(!m.display_body().contains("https://"));
     }
     #[test]
     fn unsupported_content_never_leaks_raw_protocol_xml_into_the_timeline() {

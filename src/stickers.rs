@@ -89,6 +89,7 @@ pub struct Asset {
 pub enum ImageTarget {
     Sticker(StickerSource),
     Message(String),
+    LinkThumbnail(String),
     Photo { message: String, expanded: bool },
 }
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -317,6 +318,14 @@ fn message_asset(
     if let Some(asset) = available_asset(&assets.items, quality) {
         return Ok(asset.clone());
     }
+    if quality == "thumbnail"
+        && !assets
+            .items
+            .iter()
+            .any(|a| a.variant.as_deref() == Some("thumbnail"))
+    {
+        bail!("Message has no thumbnail");
+    }
     wait(
         backend,
         &key.account,
@@ -367,6 +376,7 @@ fn load_cached(
     }
     let asset = match &key.target {
         ImageTarget::Sticker(source) => sticker_asset(backend, key, source, stopped)?,
+        ImageTarget::LinkThumbnail(id) => message_asset(backend, key, id, "thumbnail", stopped)?,
         ImageTarget::Message(id) => message_asset(backend, key, id, "best", stopped)?,
         ImageTarget::Photo { message, expanded } => message_asset(
             backend,
@@ -399,6 +409,7 @@ fn load_cached(
 fn decode_for_key(bytes: &[u8], key: &ImageKey) -> Result<Pixels> {
     match key.target {
         ImageTarget::Photo { expanded, .. } => decode_photo(bytes, expanded),
+        ImageTarget::LinkThumbnail(_) => decode_bounded(bytes, false, 320),
         _ => decode(bytes, key.animated),
     }
 }
@@ -601,6 +612,57 @@ mod tests {
                 .len(),
             2
         );
+    }
+    #[test]
+    fn link_preview_downloads_only_the_thumbnail_and_reuses_cached_bytes() {
+        let downloaded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let status = downloaded.clone();
+        let backend = Backend::stub(move |name, args| match name {
+            "message_media" => Ok(json!({"items":[
+                {"id":"video","state":"available","variant":"standard","contentType":"video/mp4"},
+                {"id":"thumb","state":if status.load(std::sync::atomic::Ordering::Acquire) {"available"} else {"remote"},"variant":"thumbnail","contentType":"image/png"}
+            ]})),
+            "download_message_media" => {
+                assert_eq!(args["quality"], "thumbnail");
+                status.store(true, std::sync::atomic::Ordering::Release);
+                Ok(json!({"id":"download","state":"available"}))
+            }
+            "media_content" => {
+                assert_eq!(args["id"], "thumb");
+                let mut bytes = Cursor::new(Vec::new());
+                image::DynamicImage::ImageRgb8(image::RgbImage::new(640, 400))
+                    .write_to(&mut bytes, image::ImageFormat::Png)
+                    .unwrap();
+                Ok(json!(bytes.into_inner()))
+            }
+            _ => panic!("Unexpected link thumbnail request: {name}"),
+        });
+        let key = ImageKey {
+            account: "fixture".into(),
+            target: ImageTarget::LinkThumbnail("card".into()),
+            animated: false,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let mut cache = cache::Cache::open(&directory.path().join("images.sqlite3")).unwrap();
+        let stopped = std::sync::atomic::AtomicBool::new(false);
+        let pixels = load_cached(&backend, &key, &stopped, Some(&mut cache)).unwrap();
+        assert_eq!(pixels.frames[0].buffer().dimensions(), (320, 200));
+        assert!(downloaded.load(std::sync::atomic::Ordering::Acquire));
+        let offline = Backend::stub(|name, _| panic!("Cached thumbnail requested backend: {name}"));
+        assert!(load_cached(&offline, &key, &stopped, Some(&mut cache)).is_ok());
+    }
+    #[test]
+    fn missing_link_thumbnail_does_not_start_a_download() {
+        let backend = Backend::stub(|name, _| match name {
+            "message_media" => Ok(json!({"items":[]})),
+            _ => panic!("Missing thumbnail requested backend: {name}"),
+        });
+        let key = ImageKey {
+            account: "fixture".into(),
+            target: ImageTarget::LinkThumbnail("card".into()),
+            animated: false,
+        };
+        assert!(load(&backend, &key, &std::sync::atomic::AtomicBool::new(false)).is_err());
     }
     #[test]
     fn cached_original_does_not_acquire_an_unavailable_thumbnail() {

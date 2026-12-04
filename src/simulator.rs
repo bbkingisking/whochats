@@ -188,6 +188,86 @@ impl Engine {
             }
             std::fs::write(marker, "seeded\n")?;
         }
+        // Seed an app message through the synthetic upstream; sync decodes the same
+        // type-49 XML used by received XHS video cards.
+        let fixture = rusqlite::Connection::open(session.root.join("upstream.sqlite"))?;
+        let has_thumbnail: bool = fixture.query_row(
+            "SELECT EXISTS(SELECT 1 FROM media_objects WHERE account=?1 AND quality=3)",
+            [account],
+            |r| r.get(0),
+        )?;
+        if !has_thumbnail {
+            session.upstream.control(Control::ReceiveMedia {
+                account: account.into(),
+                peer: "sim_mei".into(),
+                kind: "image".into(),
+                sender: None,
+            })?;
+        }
+        let metadata: String = fixture.query_row(
+            "SELECT metadata FROM media_objects WHERE account=?1 AND quality=3 ORDER BY id LIMIT 1",
+            [account],
+            |r| r.get(0),
+        )?;
+        let metadata: Value = serde_json::from_str(&metadata)?;
+        let descriptor = &metadata["descriptor"];
+        let thumbnail_id = descriptor["file_id"]
+            .as_str()
+            .context("Fixture thumbnail has no ID")?;
+        let thumbnail_key = descriptor["aes_key"]
+            .as_array()
+            .context("Fixture thumbnail has no key")?
+            .iter()
+            .map(|b| {
+                b.as_u64()
+                    .map(|b| format!("{b:02x}"))
+                    .context("Invalid fixture key")
+            })
+            .collect::<Result<Vec<_>>>()?
+            .join("");
+        let thumbnail_size = metadata["plaintext_bytes"]
+            .as_u64()
+            .context("Fixture thumbnail has no size")?;
+        let content = format!(
+            "<msg><appmsg><type>4</type><title>又到了一条光腿神器</title><des>感觉这个更自然一点呢，重量240克，感觉还挺厚实的呀，希望外层结实一点#光腿神器</des><url>https://www.xiaohongshu.com/discovery/item/6b118866000000000f031858</url><appattach><cdnthumburl>{thumbnail_id}</cdnthumburl><cdnthumbaeskey>{thumbnail_key}</cdnthumbaeskey><cdnthumblength>{thumbnail_size}</cdnthumblength></appattach></appmsg></msg>"
+        );
+        drop(fixture);
+        let state = backend.core.account_state(account)?;
+        let token = std::fs::read_to_string(session.root.join("simulator-token"))?;
+        let response: Value = reqwest::blocking::Client::builder()
+            .no_proxy().build()?
+            .post(format!("http://{}/rpc", session.address))
+            .bearer_auth(token.trim())
+            .json(&json!({
+                "op":"send_app_msg",
+                "session":{"account":account,"generation":u64::from_le_bytes(state.cookie.as_slice().try_into()?)},
+                "destination":"filehelper", "client_id":"whochats-xhs-video-v2",
+                "created_at":1700000200u32, "subtype":4,
+                "content": content
+            })).send()?.error_for_status()?.json()?;
+        ensure!(
+            response["accepted"] == true,
+            "Simulator rejected preview card"
+        );
+        // SendAppMsg stores remote history without echoing it into sync. Add a
+        // fixture echo (as a second device would) so the frontend receives it.
+        let server_id = response["server_id"]
+            .as_str()
+            .context("Simulator card has no server ID")?;
+        let mut fixture = rusqlite::Connection::open(session.root.join("upstream.sqlite"))?;
+        let tx = fixture.transaction()?;
+        tx.execute(
+            "INSERT INTO changes(account,sequence,command)
+             SELECT ?1,(SELECT COALESCE(MAX(sequence),0)+1 FROM changes WHERE account=?1),m.command
+             FROM messages m WHERE m.account=?1 AND m.server_id=?2
+             AND NOT EXISTS(SELECT 1 FROM changes c WHERE c.account=?1 AND c.command=m.command)",
+            rusqlite::params![account, server_id],
+        )?;
+        tx.commit()?;
+        session.upstream.control(Control::Notify {
+            account: account.into(),
+            count: 1,
+        })?;
         loop {
             ensure!(
                 Instant::now() < deadline,
@@ -198,7 +278,15 @@ impl Engine {
                 .as_array()
                 .is_some_and(|items| items.len() >= 2)
             {
-                break;
+                let messages: Value =
+                    backend.catalog(account, "messages", Some("filehelper"), Default::default())?;
+                if messages["items"].as_array().is_some_and(|items| {
+                    items.iter().any(|m| {
+                        m["serverId"] == server_id && m["link"]["title"] == "又到了一条光腿神器"
+                    })
+                }) {
+                    break;
+                }
             }
             std::thread::sleep(Duration::from_millis(200));
         }
@@ -225,6 +313,27 @@ mod tests {
         let root = session.root.clone();
         let address = session.address;
         assert!(message_count(&engine) >= 10);
+        let messages: Value = engine
+            .backend()
+            .catalog(
+                "preview",
+                "messages",
+                Some("filehelper"),
+                Default::default(),
+            )
+            .unwrap();
+        let cards: Vec<_> = messages["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["link"]["title"] == "又到了一条光腿神器")
+            .collect();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0]["appMessageType"], 4);
+        assert_eq!(
+            cards[0]["link"]["url"],
+            "https://www.xiaohongshu.com/discovery/item/6b118866000000000f031858"
+        );
         assert!(root.join("simulator-token").is_file());
         drop(engine);
         assert!(!root.exists());

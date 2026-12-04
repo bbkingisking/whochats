@@ -837,6 +837,11 @@ impl ChatWindow {
                                 this.sticker_message(message, cx)
                             } else if message.kind == 3 {
                                 this.photo_message(message, cx)
+                            } else if message.kind == 49
+                                && message.link.is_some()
+                                && message.recall.is_none()
+                            {
+                                this.link_message(message)
                             } else {
                                 message_row(message, this.colors, this.message_font_weight)
                             };
@@ -1056,7 +1061,70 @@ fn message_shell(message: &Message, bubble: impl IntoElement) -> AnyElement {
         .into_any_element()
 }
 fn message_row(message: &Message, colors: Palette, weight: FontWeight) -> AnyElement {
+    message_row_with_thumbnail(message, colors, weight, None)
+}
+fn message_row_with_thumbnail(
+    message: &Message,
+    colors: Palette,
+    weight: FontWeight,
+    thumbnail: Option<std::sync::Arc<RenderImage>>,
+) -> AnyElement {
     let outgoing = message.direction == "outgoing";
+    if let Some(link) = message
+        .link
+        .as_ref()
+        .filter(|_| message.kind == 49 && message.recall.is_none())
+    {
+        let url = link.browser_url().map(str::to_owned);
+        let mut tile = div()
+            .id(SharedString::from(format!("shared-link-{}", message.id)))
+            .w(px(320.))
+            .max_w_full()
+            .p_4()
+            .rounded(px(14.))
+            .bg(rgb(if outgoing { colors.outgoing } else { 0x252222 }))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(link.title.clone().unwrap_or_else(|| "Shared link".into())),
+            );
+        if let Some(image) = thumbnail {
+            tile = tile.child(
+                img(image)
+                    .w_full()
+                    .h(px(160.))
+                    .object_fit(ObjectFit::Contain),
+            );
+        }
+        if let Some(description) = &link.description {
+            tile = tile.child(div().text_sm().child(description.clone()));
+        }
+        if let Some(url) = url {
+            tile = tile
+                .cursor_pointer()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(colors.accent))
+                        .child(url.clone()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child("Open in browser ↗"),
+                )
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    cx.open_url(&url);
+                });
+        }
+        return message_shell(message, tile);
+    }
     message_shell(
         message,
         div()

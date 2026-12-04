@@ -3,6 +3,16 @@ use gpui_kit::component::WindowExt;
 use whochats::stickers::{ImageLoad, ImageTarget};
 
 impl ChatWindow {
+    pub(super) fn link_message(&self, message: &Message) -> AnyElement {
+        let thumbnail = self
+            .image_key(ImageTarget::LinkThumbnail(message.id.clone()), false)
+            .and_then(|key| {
+                self.request_sticker_image(&key);
+                self.stickers.rendered.get(&key).cloned()
+            });
+        message_row_with_thumbnail(message, self.colors, self.message_font_weight, thumbnail)
+    }
+
     pub(super) fn photo_message(&self, message: &Message, cx: &mut Context<Self>) -> AnyElement {
         let Some(key) = self.image_key(
             ImageTarget::Photo {

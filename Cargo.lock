@@ -8783,6 +8783,7 @@ dependencies = [
  "gpui-kit",
  "image",
  "jiff",
+ "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
