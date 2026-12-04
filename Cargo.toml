@@ -1,0 +1,33 @@
+[package]
+name = "whochats"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+simulator = ["dep:wechat-simulator", "dep:axum", "dep:wechat-platform"]
+x11 = ["gpui-kit/x11"]
+
+[dependencies]
+axum = { version = "0.8", optional = true }
+wechat-platform = { git = "https://github.com/thisnick/agent-wechat", rev = "f0a02da6c19bb121d4cc8bf899152a8e1ff9b411", optional = true }
+wechat-simulator = { git = "https://github.com/thisnick/agent-wechat", rev = "f0a02da6c19bb121d4cc8bf899152a8e1ff9b411", optional = true, default-features = false }
+rusqlite = { version = "0.32", features = ["bundled-sqlcipher-vendored-openssl"] }
+wechat-core = { git = "https://github.com/thisnick/agent-wechat", rev = "f0a02da6c19bb121d4cc8bf899152a8e1ff9b411" }
+wechat-store = { git = "https://github.com/thisnick/agent-wechat", rev = "f0a02da6c19bb121d4cc8bf899152a8e1ff9b411" }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net"] }
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+env_logger = "0.11"
+gpui-kit = { version = "=0.11.0", default-features = false, features = ["component", "assets"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+jiff = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+
+[patch.crates-io]
+# Quill's Wayland keymap fixes: shinycake/quill@4791f6b12cbd2aece1a55a4363dc2d64bdc6f164.
+gpui-pre-linux = { path = "third_party/gpui-pre-linux" }
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,566 @@
+//! Sticker identities stay separate from media references. Media bytes are
+//! decoded off the UI thread.
+use crate::backend::Backend;
+use anyhow::{Context, Result, bail};
+use image::{
+    AnimationDecoder, Frame, ImageDecoder, ImageReader,
+    codecs::{gif::GifDecoder, webp::WebPDecoder},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
+use std::{
+    io::Cursor,
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, SyncSender},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StickerSource {
+    Saved {
+        #[serde(rename = "stickerId")]
+        sticker_id: String,
+    },
+    Pack {
+        #[serde(rename = "packId")]
+        pack_id: String,
+        #[serde(rename = "stickerId")]
+        sticker_id: String,
+    },
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct StickerDraft {
+    pub source: StickerSource,
+    pub label: String,
+}
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Collection {
+    pub id: String,
+    pub title: String,
+    pub pack_id: Option<String>,
+}
+#[derive(Clone, Debug, Deserialize)]
+pub struct Item {
+    pub id: String,
+    pub caption: Option<String>,
+    pub original: Option<Asset>,
+    pub thumbnail: Option<Asset>,
+}
+impl Item {
+    pub fn draft(&self, collection: &Collection) -> StickerDraft {
+        let source = match &collection.pack_id {
+            Some(pack) => StickerSource::Pack {
+                pack_id: pack.clone(),
+                sticker_id: self.id.clone(),
+            },
+            None => StickerSource::Saved {
+                sticker_id: self.id.clone(),
+            },
+        };
+        StickerDraft {
+            source,
+            label: self
+                .caption
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Sticker".into()),
+        }
+    }
+}
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Asset {
+    pub id: String,
+    pub state: String,
+    #[serde(default)]
+    pub variant: Option<String>,
+    pub content_type: Option<String>,
+    pub preview: Option<Value>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ImageTarget {
+    Sticker(StickerSource),
+    Message(String),
+    Photo { message: String, expanded: bool },
+}
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ImageKey {
+    pub account: String,
+    pub target: ImageTarget,
+    pub animated: bool,
+}
+pub struct Pixels {
+    pub frames: Vec<Frame>,
+    pub bytes: usize,
+    pub still_only: bool,
+}
+#[derive(Clone)]
+pub enum ImageLoad {
+    Loading,
+    Ready(Arc<Pixels>),
+    Failed(String),
+}
+#[derive(Clone, Default)]
+pub enum Library {
+    #[default]
+    Empty,
+    Ready {
+        collections: Arc<Vec<Collection>>,
+        collection: String,
+        items: Arc<Vec<Item>>,
+    },
+    Failed {
+        collection: String,
+        error: String,
+    },
+}
+impl Library {
+    pub fn collection(&self) -> Option<&str> {
+        match self {
+            Self::Ready { collection, .. } | Self::Failed { collection, .. } => Some(collection),
+            Self::Empty => None,
+        }
+    }
+}
+
+pub struct MediaRequest {
+    pub backend: Backend,
+    pub key: ImageKey,
+}
+pub struct Pool {
+    tx: Option<SyncSender<MediaRequest>>,
+    threads: Vec<thread::JoinHandle<()>>,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+}
+impl Pool {
+    pub fn new(
+        reply: SyncSender<crate::worker::Command>,
+        stopped: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Self> {
+        let (tx, rx) = mpsc::sync_channel::<MediaRequest>(48);
+        let rx = Arc::new(Mutex::new(rx));
+        let mut threads = Vec::new();
+        for number in 0..2 {
+            let stopped = stopped.clone();
+            let rx = rx.clone();
+            let reply = reply.clone();
+            threads.push(
+                thread::Builder::new()
+                    .name(format!("whochats-stickers-{number}"))
+                    .spawn(move || {
+                        loop {
+                            let request = match rx.lock() {
+                                Ok(rx) => rx.recv(),
+                                Err(_) => break,
+                            };
+                            let Ok(request) = request else {
+                                break;
+                            };
+                            if stopped.load(std::sync::atomic::Ordering::Acquire) {
+                                break;
+                            }
+                            let result = load(&request.backend, &request.key, &stopped)
+                                .map(Arc::new)
+                                .map_err(|e| e.to_string());
+                            let mut response = crate::worker::Command::StickerImageFinished {
+                                key: request.key,
+                                result,
+                            };
+                            loop {
+                                if stopped.load(std::sync::atomic::Ordering::Acquire) {
+                                    break;
+                                }
+                                match reply.try_send(response) {
+                                    Ok(()) | Err(mpsc::TrySendError::Disconnected(_)) => break,
+                                    Err(mpsc::TrySendError::Full(pending)) => {
+                                        response = pending;
+                                        thread::sleep(Duration::from_millis(10));
+                                    }
+                                }
+                            }
+                        }
+                    })?,
+            );
+        }
+        Ok(Self {
+            tx: Some(tx),
+            threads,
+            stopped,
+        })
+    }
+    pub fn request(&self, request: MediaRequest) -> Result<()> {
+        self.tx
+            .as_ref()
+            .context("Preview worker stopped")?
+            .try_send(request)
+            .map_err(|_| anyhow::anyhow!("Preview queue is full; try again shortly"))
+    }
+}
+impl Drop for Pool {
+    fn drop(&mut self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.tx.take();
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+fn wait(
+    backend: &Backend,
+    account: &str,
+    mut job: Value,
+    stopped: &std::sync::atomic::AtomicBool,
+) -> Result<()> {
+    let id = job
+        .get("id")
+        .and_then(Value::as_str)
+        .context("Missing media job ID")?
+        .to_owned();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        anyhow::ensure!(
+            !stopped.load(std::sync::atomic::Ordering::Acquire),
+            "Preview worker stopped"
+        );
+        match job.get("state").and_then(Value::as_str) {
+            Some("available" | "accepted") => return Ok(()),
+            Some("queued" | "running") => {}
+            _ => bail!(
+                "Media unavailable ({})",
+                job.get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("download did not complete")
+            ),
+        }
+        if Instant::now() >= deadline {
+            bail!("Download is still running; try again later");
+        }
+        thread::sleep(Duration::from_millis(400));
+        job = backend.job(account, &id)?;
+    }
+}
+fn item(backend: &Backend, account: &str, source: &StickerSource) -> Result<Item> {
+    backend.sticker(account, source)
+}
+fn acquire(
+    backend: &Backend,
+    account: &str,
+    source: &StickerSource,
+    stopped: &std::sync::atomic::AtomicBool,
+) -> Result<()> {
+    wait(
+        backend,
+        account,
+        backend.download_sticker(account, source)?,
+        stopped,
+    )
+}
+
+fn sticker_asset(
+    backend: &Backend,
+    key: &ImageKey,
+    source: &StickerSource,
+    stopped: &std::sync::atomic::AtomicBool,
+) -> Result<Asset> {
+    let current = item(backend, &key.account, source)?;
+    if let Some(asset) = current
+        .original
+        .as_ref()
+        .filter(|asset| asset.state == "available")
+    {
+        return Ok(asset.clone());
+    }
+    if !key.animated
+        && let Some(thumbnail) = current.thumbnail
+    {
+        if thumbnail.state == "available" {
+            return Ok(thumbnail);
+        }
+        let job = backend.download_preview(&key.account, &thumbnail.id)?;
+        if wait(backend, &key.account, job, stopped).is_ok() {
+            let asset: Asset = backend.media_asset(&key.account, &thumbnail.id)?;
+            if asset.state == "available" {
+                return Ok(asset);
+            }
+        }
+    }
+    acquire(backend, &key.account, source, stopped)?;
+    item(backend, &key.account, source)?
+        .original
+        .filter(|a| a.state == "available")
+        .context("Sticker has no available original")
+}
+fn message_asset(
+    backend: &Backend,
+    key: &ImageKey,
+    id: &str,
+    quality: &str,
+    stopped: &std::sync::atomic::AtomicBool,
+) -> Result<Asset> {
+    #[derive(Deserialize)]
+    struct Assets {
+        items: Vec<Asset>,
+    }
+    let assets: Assets = backend.message_media(&key.account, id)?;
+    if let Some(asset) = available_asset(&assets.items, quality) {
+        return Ok(asset.clone());
+    }
+    wait(
+        backend,
+        &key.account,
+        backend.download_message_media(&key.account, id, quality)?,
+        stopped,
+    )?;
+    let assets: Assets = backend.message_media(&key.account, id)?;
+    available_asset(&assets.items, quality)
+        .cloned()
+        .context("Requested image is unavailable")
+}
+fn available_asset<'a>(assets: &'a [Asset], quality: &str) -> Option<&'a Asset> {
+    assets
+        .iter()
+        .filter(|a| {
+            a.state == "available" && (quality == "best" || a.variant.as_deref() == Some(quality))
+        })
+        .min_by_key(|a| match a.variant.as_deref() {
+            Some("original") => 0,
+            Some("standard") => 1,
+            Some("thumbnail") => 3,
+            _ => 2,
+        })
+}
+
+fn load(
+    backend: &Backend,
+    key: &ImageKey,
+    stopped: &std::sync::atomic::AtomicBool,
+) -> Result<Pixels> {
+    let asset = match &key.target {
+        ImageTarget::Sticker(source) => sticker_asset(backend, key, source, stopped)?,
+        ImageTarget::Message(id) => message_asset(backend, key, id, "best", stopped)?,
+        ImageTarget::Photo { message, expanded } => message_asset(
+            backend,
+            key,
+            message,
+            if *expanded { "best" } else { "standard" },
+            stopped,
+        )?,
+    };
+    let preview = asset.content_type.as_deref() == Some("image/x-wxgf") && asset.preview.is_some();
+    let bytes = backend.media_content(&key.account, &asset.id, preview)?;
+    match key.target {
+        ImageTarget::Photo { expanded, .. } => decode_photo(&bytes, expanded),
+        _ => decode(&bytes, key.animated),
+    }
+}
+fn decode_photo(bytes: &[u8], expanded: bool) -> Result<Pixels> {
+    decode_with_limits(
+        bytes,
+        false,
+        if expanded { 2048 } else { 640 },
+        8192,
+        128 * 1024 * 1024,
+    )
+}
+/// Bound dimensions, decoded frame count and retained pixels independently of
+/// compressed size. A picker tile uses only its first frame; selected previews
+/// and message stickers animate without decoding 155 full-size GIFs at once.
+pub fn decode(bytes: &[u8], animated: bool) -> Result<Pixels> {
+    let edge = if animated { 192 } else { 112 };
+    decode_bounded(bytes, animated, edge)
+}
+pub(crate) fn decode_qr(bytes: &[u8]) -> Result<Pixels> {
+    decode_bounded(bytes, false, 2048)
+}
+fn decode_bounded(bytes: &[u8], animated: bool, edge: u32) -> Result<Pixels> {
+    decode_with_limits(bytes, animated, edge, 2048, 32 * 1024 * 1024)
+}
+fn decode_with_limits(
+    bytes: &[u8],
+    animated: bool,
+    edge: u32,
+    max_dimension: u32,
+    max_alloc: u64,
+) -> Result<Pixels> {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(max_dimension);
+    limits.max_image_height = Some(max_dimension);
+    limits.max_alloc = Some(max_alloc);
+    let format = image::guess_format(bytes)?;
+    let source: Box<dyn Iterator<Item = image::ImageResult<Frame>>> = match format {
+        image::ImageFormat::Gif => {
+            let mut decoder = GifDecoder::new(Cursor::new(bytes))?;
+            decoder.set_limits(limits)?;
+            Box::new(decoder.into_frames())
+        }
+        image::ImageFormat::WebP => {
+            let mut decoder = WebPDecoder::new(Cursor::new(bytes))?;
+            decoder.set_limits(limits)?;
+            Box::new(decoder.into_frames())
+        }
+        _ => {
+            let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+            reader.limits(limits);
+            Box::new(std::iter::once(Ok(Frame::new(
+                reader.decode()?.into_rgba8(),
+            ))))
+        }
+    };
+    let mut frames = Vec::new();
+    let mut size = 0;
+    let mut still_only = false;
+    for frame in source {
+        let frame = frame?;
+        let (width, height) = frame.buffer().dimensions();
+        let divisor = width.max(height).max(edge);
+        let mut pixels = image::imageops::thumbnail(
+            frame.buffer(),
+            (width * edge / divisor).max(1),
+            (height * edge / divisor).max(1),
+        );
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        size += pixels.len();
+        if size > 32 * 1024 * 1024 || frames.len() >= 200 {
+            still_only = true;
+            frames.truncate(1);
+            break;
+        }
+        frames.push(Frame::from_parts(pixels, 0, 0, frame.delay()));
+        if !animated {
+            break;
+        }
+    }
+    if frames.is_empty() {
+        bail!("Sticker image could not be decoded");
+    }
+    Ok(Pixels {
+        bytes: frames.iter().map(|f| f.buffer().len()).sum(),
+        frames,
+        still_only,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn gif() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
+            let frames = [image::Rgba([255, 0, 0, 255]), image::Rgba([0, 255, 0, 255])]
+                .into_iter()
+                .map(|color| {
+                    Frame::from_parts(
+                        image::RgbaImage::from_pixel(600, 300, color),
+                        0,
+                        0,
+                        image::Delay::from_numer_denom_ms(90, 1),
+                    )
+                });
+            encoder.encode_frames(frames).unwrap();
+        }
+        bytes
+    }
+    #[test]
+    fn tile_is_one_small_frame_and_preview_preserves_animation_timing() {
+        let bytes = gif();
+        let tile = decode(&bytes, false).unwrap();
+        let preview = decode(&bytes, true).unwrap();
+        assert_eq!(tile.frames.len(), 1);
+        assert_eq!(tile.frames[0].buffer().dimensions(), (112, 56));
+        assert_eq!(preview.frames.len(), 2);
+        assert_eq!(preview.frames[0].buffer().dimensions(), (192, 96));
+        assert_eq!(preview.frames[0].delay().numer_denom_ms(), (90, 1));
+        assert_eq!(
+            preview.frames[0].buffer().get_pixel(0, 0).0,
+            [0, 0, 255, 255]
+        );
+    }
+    #[test]
+    fn malformed_or_oversized_images_are_rejected() {
+        assert!(decode(b"not an image", true).is_err());
+        let image = image::RgbaImage::new(2049, 1);
+        let mut bytes = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        assert!(decode(bytes.get_ref(), true).is_err());
+    }
+    #[test]
+    fn photos_keep_more_detail_than_stickers_and_bound_expanded_pixels() {
+        let mut bytes = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            3000,
+            1500,
+            image::Rgb([240, 100, 30]),
+        ))
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .unwrap();
+        assert!(decode(bytes.get_ref(), false).is_err());
+        let inline = decode_photo(bytes.get_ref(), false).unwrap();
+        let expanded = decode_photo(bytes.get_ref(), true).unwrap();
+        assert_eq!(inline.frames[0].buffer().dimensions(), (640, 320));
+        assert_eq!(expanded.frames[0].buffer().dimensions(), (2048, 1024));
+        assert_eq!(
+            inline.frames[0].buffer().get_pixel(0, 0).0,
+            [30, 100, 240, 255]
+        );
+        assert!(expanded.bytes <= 2048 * 2048 * 4);
+        assert!(decode_photo(b"invalid image", true).is_err());
+    }
+    #[test]
+    fn photos_choose_available_quality_without_using_a_thumbnail_as_standard() {
+        let assets: Vec<Asset> = serde_json::from_value(json!([
+            {"id":"thumb","state":"available","variant":"thumbnail"},
+            {"id":"original","state":"pending","variant":"original"},
+            {"id":"standard","state":"available","variant":"standard"}
+        ]))
+        .unwrap();
+        assert_eq!(available_asset(&assets, "best").unwrap().id, "standard");
+        assert_eq!(available_asset(&assets, "standard").unwrap().id, "standard");
+        assert!(available_asset(&assets[..2], "standard").is_none());
+    }
+    #[test]
+    fn cached_original_does_not_acquire_an_unavailable_thumbnail() {
+        let backend = Backend::stub(|name, args| {
+            assert_eq!(args["account"], "fixture");
+            match name {
+                "sticker" => Ok(
+                    json!({"id":"one","original":{"id":"original","state":"available","contentType":"image/png"},"thumbnail":{"id":"thumbnail","state":"remote"}}),
+                ),
+                "media_content" => {
+                    assert_eq!(args["id"], "original");
+                    let mut bytes = Cursor::new(Vec::new());
+                    image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+                        32,
+                        32,
+                        image::Rgba([255, 0, 0, 255]),
+                    ))
+                    .write_to(&mut bytes, image::ImageFormat::Png)
+                    .unwrap();
+                    Ok(json!(bytes.into_inner()))
+                }
+                _ => panic!("Unexpected media acquisition: {name}"),
+            }
+        });
+        let key = ImageKey {
+            account: "fixture".into(),
+            target: ImageTarget::Sticker(StickerSource::Saved {
+                sticker_id: "one".into(),
+            }),
+            animated: false,
+        };
+        let pixels = load(&backend, &key, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        assert_eq!(pixels.frames[0].buffer().dimensions(), (32, 32));
+    }
+}

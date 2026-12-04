@@ -1,0 +1,246 @@
+//! Feature-only ownership and bootstrap for the self-contained preview.
+use super::{Engine, has_code};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use std::{
+    fs::File,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{runtime::Runtime, sync::oneshot, task::JoinHandle};
+use wechat_simulator::{Control, engine::Engine as Upstream, service, workspace};
+
+// Declared last in Engine so the backend and its leases drop before the workspace.
+pub(super) struct Session {
+    root: PathBuf,
+    address: SocketAddr,
+    upstream: Arc<Upstream>,
+    runtime: Runtime,
+    server: JoinHandle<std::io::Result<()>>,
+    stop: Option<oneshot::Sender<()>>,
+    _lease: File,
+    _temporary: Option<wechat_platform::PrivateTempDir>,
+}
+
+impl Session {
+    fn start(directory: Option<&Path>) -> Result<Self> {
+        let temporary = directory
+            .is_none()
+            .then(|| wechat_platform::private_tempdir("whochats-simulator-"))
+            .transpose()?;
+        let root =
+            workspace::prepare(directory.unwrap_or_else(|| temporary.as_ref().unwrap().path()))?;
+        let lease = workspace::lease(&root, "upstream")?;
+        let upstream = Arc::new(Upstream::open(&root.join("upstream.sqlite"))?);
+        let token = workspace::token(&root, "simulator-token")?;
+        let (router, _) = service::router(upstream.clone(), &token)?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_name("whochats-simulator")
+            .build()?;
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let address = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        let listener = {
+            let _entered = runtime.enter();
+            tokio::net::TcpListener::from_std(listener)?
+        };
+        let (stop, stopped) = oneshot::channel();
+        let server = runtime.spawn(async move {
+            axum::serve(listener, router)
+                .with_graceful_shutdown(async {
+                    let _ = stopped.await;
+                })
+                .await
+        });
+        Ok(Self {
+            root,
+            address,
+            upstream,
+            runtime,
+            server,
+            stop: Some(stop),
+            _lease: lease,
+            _temporary: temporary,
+        })
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        self.runtime.block_on(async {
+            if tokio::time::timeout(Duration::from_secs(5), &mut self.server)
+                .await
+                .is_err()
+            {
+                self.server.abort();
+                let _ = (&mut self.server).await;
+            }
+        });
+    }
+}
+
+impl Engine {
+    /// Start a private upstream and seed the embedded core through its normal login/sync path.
+    pub fn preview(directory: Option<&Path>, account: &str) -> Result<Self> {
+        eprintln!("Preparing simulator preview…");
+        let session = Session::start(directory)?;
+        let mut engine = Self::open_simulator(
+            &session.root,
+            session.address,
+            &session.root.join("simulator-token"),
+        )?;
+        engine.preview = Some(session);
+        engine.seed_preview(account)?;
+        Ok(engine)
+    }
+
+    pub fn simulator_directory(&self) -> Option<&Path> {
+        self.preview.as_ref().map(|session| session.root.as_path())
+    }
+
+    fn seed_preview(&self, account: &str) -> Result<()> {
+        let session = self
+            .preview
+            .as_ref()
+            .context("Simulator session is missing")?;
+        let backend = self.backend();
+        let accounts: Value = backend.accounts()?;
+        if !accounts["items"]
+            .as_array()
+            .context("Invalid account list")?
+            .iter()
+            .any(|item| item["id"] == account)
+        {
+            backend.create_account(account)?;
+        }
+        let deadline = Instant::now() + Duration::from_secs(300);
+        let mut login: Option<String> = None;
+        loop {
+            ensure!(Instant::now() < deadline, "Simulator login timed out");
+            if let Some(id) = &login {
+                let operation: Value = backend
+                    .operation(account, id)?
+                    .context("Simulator login disappeared")?;
+                match operation["state"].as_str() {
+                    Some("succeeded") => break,
+                    Some("failed" | "expired" | "rejected" | "cancelled" | "needs_login") => {
+                        bail!("Simulator login failed: {}", operation["result"])
+                    }
+                    _ => {}
+                }
+                if operation["result"]["qrAvailable"] == true {
+                    for status in ["scanned", "approved"] {
+                        session.upstream.control(serde_json::from_value(json!({
+                            "op":"login", "account":account, "status":status
+                        }))?)?;
+                    }
+                }
+            } else {
+                let accounts: Value = backend.accounts()?;
+                if accounts["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|item| item["id"] == account && item["authenticated"] == true)
+                {
+                    break;
+                }
+                match backend.login::<Value>(
+                    account,
+                    false,
+                    &format!("preview-{}", uuid::Uuid::new_v4()),
+                ) {
+                    Ok(operation) => {
+                        login = Some(operation["id"].as_str().context("Missing login ID")?.into())
+                    }
+                    Err(error) if has_code(&error, "operation_in_progress") => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let marker = session
+            .root
+            .join("hub/accounts")
+            .join(account)
+            .join("whochats-seeded-v1");
+        if !marker.try_exists()? {
+            for i in 0..12 {
+                session.upstream.control(Control::Inbound {
+                    account: account.into(),
+                    peer: if i < 9 { "sim_mei" } else { "sim_daniel" }.into(),
+                    body: [
+                        "Simulator connected — this is a synthetic conversation.",
+                        "내일 같이 점심 먹을래? 🙂",
+                        "Try sending a reply from Whochats.",
+                    ][i % 3]
+                        .into(),
+                    self_sent: i % 4 == 0,
+                    notify: true,
+                    sender: None,
+                })?;
+            }
+            std::fs::write(marker, "seeded\n")?;
+        }
+        loop {
+            ensure!(
+                Instant::now() < deadline,
+                "Simulator initial sync timed out"
+            );
+            let threads: Value = backend.catalog(account, "threads", None, Default::default())?;
+            if threads["items"]
+                .as_array()
+                .is_some_and(|items| items.len() >= 2)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message_count(engine: &Engine) -> usize {
+        let messages: Value = engine
+            .backend()
+            .catalog("preview", "messages", Some("sim_mei"), Default::default())
+            .unwrap();
+        messages["items"].as_array().unwrap().len()
+    }
+
+    #[test]
+    fn temporary_preview_seeds_chats_and_removes_its_server_and_workspace() {
+        let engine = Engine::preview(None, "preview").unwrap();
+        let session = engine.preview.as_ref().unwrap();
+        let root = session.root.clone();
+        let address = session.address;
+        assert!(message_count(&engine) >= 10);
+        assert!(root.join("simulator-token").is_file());
+        drop(engine);
+        assert!(!root.exists());
+        assert!(std::net::TcpListener::bind(address).is_ok());
+    }
+
+    #[test]
+    fn persistent_preview_reopens_without_seeding_duplicate_history() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().join("preview");
+        let engine = Engine::preview(Some(&root), "preview").unwrap();
+        let count = message_count(&engine);
+        drop(engine);
+        let engine = Engine::preview(Some(&root), "preview").unwrap();
+        assert_eq!(message_count(&engine), count);
+        drop(engine);
+        assert!(root.join("hub/registry.sqlite").is_file());
+    }
+}

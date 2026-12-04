@@ -1,0 +1,245 @@
+use serde::{Deserialize, Deserializer};
+use serde_json::Value;
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Account {
+    pub id: String,
+    #[serde(default)]
+    pub authenticated: bool,
+    pub connection: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Chat {
+    pub id: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub display_name: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub unread_count: u64,
+    #[serde(default)]
+    pub read_state_version: Option<String>,
+    pub last_message: Option<Preview>,
+}
+fn null_default<'de, T: Deserialize<'de> + Default, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+impl Chat {
+    pub fn title(&self) -> &str {
+        if self.display_name.is_empty() {
+            &self.id
+        } else {
+            &self.display_name
+        }
+    }
+}
+#[derive(Clone, Debug, Deserialize)]
+pub struct Preview {
+    #[serde(default)]
+    pub text: String,
+}
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Message {
+    pub id: String,
+    #[serde(default)]
+    pub server_id: Option<String>,
+    #[serde(default)]
+    pub quote: Option<Quote>,
+    #[serde(default)]
+    pub recall: Option<Value>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub body: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub direction: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub created_at: String,
+    pub sender_id: Option<String>,
+    #[serde(rename = "type")]
+    pub kind: i64,
+}
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Quote {
+    #[serde(default)]
+    pub sender_id: Option<String>,
+    #[serde(default)]
+    pub sender_name: Option<String>,
+    #[serde(default)]
+    pub direction: Option<String>,
+    #[serde(default)]
+    pub embedded_text: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default, rename = "type")]
+    pub kind: i64,
+}
+impl Quote {
+    pub fn sender(&self) -> &str {
+        if self.direction.as_deref() == Some("outgoing") {
+            "You"
+        } else {
+            self.sender_name
+                .as_deref()
+                .or(self.sender_id.as_deref())
+                .unwrap_or("Reply")
+        }
+    }
+    pub fn excerpt(&self) -> &str {
+        match self.state.as_deref() {
+            Some("recalled") => "Message recalled",
+            Some("missing") => "Message unavailable",
+            _ => self.embedded_text.as_deref().unwrap_or(match self.kind {
+                3 => "Photo",
+                34 => "Voice message",
+                43 | 62 => "Video",
+                47 => "Sticker",
+                _ => "Message",
+            }),
+        }
+    }
+}
+impl Message {
+    pub fn copy_text(&self) -> Option<&str> {
+        ((self.kind == 1 || (self.kind == 49 && self.quote.is_some())) && !self.body.is_empty())
+            .then_some(self.body.as_str())
+    }
+
+    pub fn reply_reference(&self) -> Option<crate::replies::Reference> {
+        let server_id = self.server_id.as_ref()?;
+        if !server_id.parse::<u64>().is_ok_and(|id| id > 0)
+            || matches!(self.kind, 10000 | 10002)
+            || self.recall.is_some()
+        {
+            return None;
+        }
+        Some(crate::replies::Reference {
+            message_id: self.id.clone(),
+            server_id: server_id.clone(),
+        })
+    }
+    pub fn display_body(&self) -> String {
+        match self.kind {
+            1 => self.body.clone(),
+            3 => "Photo".into(),
+            34 => "Voice message".into(),
+            43 | 62 => "Video".into(),
+            47 => "Sticker".into(),
+            49 if self.quote.is_some() => self.body.clone(),
+            10000 | 10002 => "System message".into(),
+            _ => "Unsupported message · open on your phone".into(),
+        }
+    }
+    pub fn time(&self) -> String {
+        self.created_at
+            .parse::<jiff::Timestamp>()
+            .ok()
+            .map(|time| {
+                time.to_zoned_datetime(jiff::tz::TimeZone::system())
+                    .strftime("%H:%M")
+                    .to_string()
+            })
+            .unwrap_or_default()
+    }
+    pub fn sent_label(&self) -> Option<String> {
+        let time = self.created_at.parse::<jiff::Timestamp>().ok()?;
+        Some(
+            time.to_zoned_datetime(jiff::tz::TimeZone::system())
+                .strftime("Sent %B %-d at %-I:%M %p")
+                .to_string(),
+        )
+    }
+}
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    pub next_cursor: Option<String>,
+}
+
+/// The backend returns newest-first pages; display oldest-first and deduplicate
+/// overlapping pages without assuming WeChat message IDs are sortable numbers.
+pub fn merge_messages(current: &[Message], newest_first: Vec<Message>) -> Vec<Message> {
+    let mut result = current.to_vec();
+    for message in newest_first {
+        if let Some(old) = result.iter_mut().find(|old| old.id == message.id) {
+            *old = message;
+        } else {
+            result.push(message);
+        }
+    }
+    result.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    result
+}
+
+pub fn send_outcome(value: &Value) -> Option<&str> {
+    let state = value.get("state").and_then(Value::as_str);
+    // Sticker jobs finish as available; a downloaded asset alone is not a send.
+    if state == Some("available")
+        && value["kind"] == "sticker_send"
+        && value
+            .pointer("/result/serverAcceptance")
+            .and_then(Value::as_str)
+            == Some("accepted")
+    {
+        return Some("accepted");
+    }
+    state
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn message(id: &str, time: &str, body: &str) -> Message {
+        Message {
+            id: id.into(),
+            server_id: None,
+            quote: None,
+            recall: None,
+            body: body.into(),
+            created_at: time.into(),
+            direction: "incoming".into(),
+            sender_id: None,
+            kind: 1,
+        }
+    }
+    #[test]
+    fn overlapping_pages_update_recalls_and_keep_chronological_order() {
+        let old = vec![message("b", "2026-12-01T10:01:00Z", "old")];
+        let merged = merge_messages(
+            &old,
+            vec![
+                message("b", "2026-12-01T10:01:00Z", "recalled"),
+                message("a", "2026-12-01T10:00:00Z", "first"),
+            ],
+        );
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].id, "a");
+        assert_eq!(merged[1].body, "recalled");
+    }
+    #[test]
+    fn quote_contract_uses_embedded_text_and_never_resurrects_recalled_content() {
+        let mut message: Message = serde_json::from_value(serde_json::json!({"id":"reply","type":49,"body":"Answer","quote":{"type":1,"embeddedText":"Original","direction":"outgoing","state":"embedded"}})).unwrap();
+        assert_eq!(message.display_body(), "Answer");
+        let quote = message.quote.as_mut().unwrap();
+        assert_eq!(quote.excerpt(), "Original");
+        assert_eq!(quote.sender(), "You");
+        quote.state = Some("recalled".into());
+        assert_eq!(quote.excerpt(), "Message recalled");
+        quote.state = None;
+        assert_eq!(quote.excerpt(), "Original");
+        message.server_id = Some("123".into());
+        assert!(message.reply_reference().is_some());
+        message.recall = Some(serde_json::json!({"status":"recalled"}));
+        assert!(message.reply_reference().is_none());
+    }
+    #[test]
+    fn unsupported_content_never_leaks_raw_protocol_xml_into_the_timeline() {
+        let mut m = message("a", "", "<msg><secret>raw</secret></msg>");
+        m.kind = 49;
+        assert!(!m.display_body().contains("<msg>"));
+    }
+}

@@ -1,0 +1,807 @@
+use super::*;
+use serde_json::json;
+use std::fs;
+
+struct Expected {
+    name: &'static str,
+    args: Value,
+}
+macro_rules! call {
+    ($name:literal, $args:tt) => {
+        Expected {
+            name: $name,
+            args: json!($args),
+        }
+    };
+}
+struct Script(Arc<std::sync::Mutex<VecDeque<(Expected, u16, Value)>>>);
+impl Script {
+    fn join(self) -> Result<()> {
+        assert!(self.0.lock().unwrap().is_empty(), "Unused fixture calls");
+        Ok(())
+    }
+}
+fn scripted_backend(script: Vec<(Expected, u16, Value)>) -> (Backend, Script) {
+    let script = Arc::new(std::sync::Mutex::new(VecDeque::from(script)));
+    let pending = script.clone();
+    let backend = Backend::stub(move |name, args| {
+        let (expected, status, response) = pending
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("Unexpected core call");
+        assert_eq!(name, expected.name);
+        if name != "accounts" {
+            assert_eq!(args["account"], "test-account");
+        }
+        for (key, value) in expected.args.as_object().unwrap() {
+            assert_eq!(&args[key], value, "argument {key}");
+        }
+        if status == 404 && name == "operation" {
+            return Ok(Value::Null);
+        }
+        if status >= 400 {
+            bail!("{}", response["error"]["code"].as_str().unwrap());
+        }
+        if matches!(name, "cancel_login" | "mark_read" | "create_account") {
+            return Ok(Value::Null);
+        }
+        Ok(response)
+    });
+    (backend, Script(script))
+}
+
+fn submission(response: Option<&'static str>) -> (Worker, PathBuf) {
+    submission_content(
+        response,
+        SendContent::Text {
+            text: "hello".into(),
+        },
+    )
+}
+fn submission_content(response: Option<&'static str>, content: SendContent) -> (Worker, PathBuf) {
+    let expected = content.body("test-chat");
+    let directory =
+        std::env::temp_dir().join(format!("whochats-send-test-{}", uuid::Uuid::new_v4()));
+    let state_file = directory.join("client.json");
+    let inspected = state_file.clone();
+    let admitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let backend = Backend::stub(move |name, args| {
+        anyhow::ensure!(name == "send", "No fixture for {name}");
+        assert!(
+            !admitted.swap(true, std::sync::atomic::Ordering::SeqCst),
+            "send submitted twice"
+        );
+        assert_eq!(args["account"], "test-account");
+        assert_eq!(args["key"], "retained-key");
+        assert_eq!(args["body"], expected);
+        let journal = ClientState::load(&inspected).unwrap();
+        assert_eq!(journal.outbox[0].key, "retained-key");
+        assert!(matches!(journal.outbox[0].stage, SendStage::Uncertain(_)));
+        response
+            .map(|text| serde_json::from_str(text).unwrap())
+            .context("Simulated interrupted admission")
+    });
+    let mut worker = Worker {
+        settings: Settings {
+            backend: backend.clone(),
+            state_file,
+            account: Some("test-account".into()),
+        },
+        backend: Some(backend),
+        view: Snapshot {
+            account: Some(Account {
+                id: "test-account".into(),
+                authenticated: true,
+                connection: "online".into(),
+            }),
+            ..Snapshot::default()
+        },
+        cursor: None,
+        events: None,
+        media: None,
+        image_order: VecDeque::new(),
+        initialized: false,
+    };
+    worker
+        .view
+        .local
+        .drafts
+        .insert("test-chat".into(), "hello".into());
+    worker
+        .send_content("test-chat".into(), content, "retained-key".into())
+        .unwrap();
+    (worker, directory)
+}
+#[test]
+fn journal_precedes_submission_and_acceptance_clears_only_the_sent_draft() {
+    let (worker, directory) = submission(Some(
+        r#"{"state":"accepted","localMessageId":"confirmed-message"}"#,
+    ));
+    assert_eq!(worker.view.local.outbox[0].stage, SendStage::Accepted);
+    let persisted = ClientState::load(&worker.settings.state_file).unwrap();
+    assert_eq!(
+        persisted.outbox[0].message_id.as_deref(),
+        Some("confirmed-message")
+    );
+    assert!(persisted.outbox[0].awaiting_history);
+    assert!(!worker.view.local.drafts.contains_key("test-chat"));
+    fs::remove_dir_all(directory).unwrap();
+}
+#[test]
+fn lost_response_preserves_the_send_key_and_draft_without_resubmitting() {
+    let (worker, directory) = submission(None);
+    let recovered = ClientState::load(&worker.settings.state_file).unwrap();
+    assert_eq!(recovered.outbox.len(), 1);
+    assert_eq!(recovered.outbox[0].key, "retained-key");
+    assert!(matches!(recovered.outbox[0].stage, SendStage::Uncertain(_)));
+    assert_eq!(recovered.drafts["test-chat"], "hello");
+    fs::remove_dir_all(directory).unwrap();
+}
+#[test]
+fn queued_send_is_followed_through_restart_to_acceptance_without_another_post() {
+    let (mut worker, directory) = submission(Some(r#"{"id":"send-1","state":"queued"}"#));
+    assert_eq!(
+        worker.view.local.outbox[0].stage,
+        SendStage::Pending("send-1".into())
+    );
+    assert_eq!(worker.view.local.drafts["test-chat"], "hello");
+    worker.view.local = ClientState::load(&worker.settings.state_file).unwrap();
+    assert_eq!(
+        worker.view.local.outbox[0].stage,
+        SendStage::Pending("send-1".into())
+    );
+
+    let (backend, peer) = scripted_backend(vec![
+        (
+            call!("send_by_key", {"key":"retained-key"}),
+            200,
+            json!({"id":"send-1","state":"submitting"}),
+        ),
+        (
+            call!("send_by_key", {"key":"retained-key"}),
+            200,
+            json!({"id":"send-1","state":"accepted"}),
+        ),
+    ]);
+    worker.backend = Some(backend);
+    worker.recover().unwrap();
+    assert_eq!(
+        worker.view.local.outbox[0].stage,
+        SendStage::Pending("send-1".into())
+    );
+    assert_eq!(worker.view.local.drafts["test-chat"], "hello");
+    worker.follow_pending();
+    assert_eq!(worker.view.local.outbox[0].stage, SendStage::Accepted);
+    assert!(!worker.view.local.drafts.contains_key("test-chat"));
+    peer.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn sticker_jobs_resume_by_job_id_and_do_not_clear_text() {
+    let draft = crate::stickers::StickerDraft {
+        source: crate::stickers::StickerSource::Pack {
+            pack_id: "pack-one".into(),
+            sticker_id: "sticker-one".into(),
+        },
+        label: "Hello".into(),
+    };
+    let (mut worker, directory) = submission_content(
+        Some(r#"{"id":"sticker-job","state":"queued"}"#),
+        SendContent::Sticker { draft },
+    );
+    worker.view.local = ClientState::load(&worker.settings.state_file).unwrap();
+    let (backend, peer) = scripted_backend(vec![
+        (
+            call!("job", {"id":"sticker-job"}),
+            200,
+            json!({"id":"sticker-job","state":"running"}),
+        ),
+        (
+            call!("job", {"id":"sticker-job"}),
+            200,
+            json!({"id":"sticker-job","state":"accepted"}),
+        ),
+    ]);
+    worker.backend = Some(backend);
+    worker.recover().unwrap();
+    assert_eq!(
+        worker.view.local.outbox[0].stage,
+        SendStage::Pending("sticker-job".into())
+    );
+    worker.follow_pending();
+    assert_eq!(worker.view.local.outbox[0].stage, SendStage::Accepted);
+    assert_eq!(worker.view.local.drafts["test-chat"], "hello");
+    peer.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn login_lost_admission_reuses_journaled_key_and_options_then_resumes_without_post() {
+    let (mut worker, directory) = submission(Some(r#"{"state":"accepted"}"#));
+    worker.view.account.as_mut().unwrap().authenticated = false;
+    let state_file = worker.settings.state_file.clone();
+    let step = std::sync::Mutex::new((0, None::<Value>));
+    worker.backend = Some(Backend::stub(move |name, args| {
+        let mut step = step.lock().unwrap();
+        let index = step.0;
+        step.0 += 1;
+        if index < 2 {
+            assert_eq!(name, "login");
+            assert_eq!(args["qr"], true);
+            let saved = ClientState::load(&state_file).unwrap();
+            assert!(saved.login.as_ref().unwrap().qr);
+            assert!(saved.login.as_ref().unwrap().operation.is_none());
+            if index == 0 {
+                step.1 = Some(args["key"].clone());
+            }
+            assert_eq!(Some(args["key"].clone()), step.1);
+            if index == 0 {
+                bail!("Simulated interrupted admission");
+            }
+        } else {
+            assert_eq!(name, "operation");
+            assert_eq!(args["id"], "login-one");
+        }
+        Ok(
+            json!({"id":"login-one","accountId":"test-account","kind":"login","state":if index == 3 {"expired"} else {"awaiting_approval"},"result":{}}),
+        )
+    }));
+    assert!(worker.begin_login(true).is_err());
+    worker.view.local = ClientState::load(&worker.settings.state_file).unwrap();
+    worker.begin_login(false).unwrap(); // Lost response keeps the original QR strategy.
+    assert_eq!(
+        worker.view.login.operation.as_ref().unwrap().state,
+        "awaiting_approval"
+    );
+    worker.view.local = ClientState::load(&worker.settings.state_file).unwrap();
+    worker.poll_login().unwrap();
+    assert!(worker.view.local.login.is_none());
+    assert_eq!(
+        worker.view.login.operation.as_ref().unwrap().state,
+        "expired"
+    );
+    assert!(worker.view.login.qr.is_none());
+    fs::remove_dir_all(directory).unwrap();
+}
+
+fn history_page() -> Value {
+    json!({"items":[{"id":"fresh","body":"Latest","direction":"incoming","createdAt":"2026-12-01T10:00:00Z","type":1}],"nextCursor":null})
+}
+#[test]
+fn expired_history_cursor_reloads_authoritative_history_and_keeps_drafts() {
+    let (mut worker, directory) = submission(Some(r#"{"state":"accepted"}"#));
+    worker.view.selected = Some("test-chat".into());
+    worker
+        .view
+        .local
+        .drafts
+        .insert("test-chat".into(), "unsent draft".into());
+    worker.view.messages = Arc::new(vec![
+        serde_json::from_value(json!({"id":"old","body":"Old","type":1})).unwrap(),
+    ]);
+    worker.cursor = Some("expired".into());
+    let (backend, peer) = scripted_backend(vec![
+        (
+            call!("catalog", {"kind":"messages","subject":"test-chat","limit":50,"cursor":"expired"}),
+            409,
+            json!({"error":{"code":"pagination_cursor_expired"}}),
+        ),
+        (
+            call!("catalog", {"kind":"messages","subject":"test-chat","limit":50,"cursor":null}),
+            200,
+            history_page(),
+        ),
+    ]);
+    worker.backend = Some(backend);
+    worker
+        .command(Command::Older {
+            account: worker.view.account.as_ref().unwrap().id.clone(),
+            thread: worker.view.selected.clone().unwrap(),
+            before: worker.view.messages.first().unwrap().id.clone(),
+        })
+        .unwrap();
+    assert_eq!(worker.view.messages[0].id, "fresh");
+    assert!(!worker.view.older);
+    assert_eq!(worker.view.local.drafts["test-chat"], "unsent draft");
+    peer.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+#[test]
+fn expired_event_cursor_reloads_history_without_leaving_recovery_stuck() {
+    let (mut worker, directory) =
+        submission(Some(r#"{"state":"accepted","localMessageId":"fresh"}"#));
+    worker.initialized = true;
+    worker.view.selected = Some("test-chat".into());
+    worker.events = Some("expired".into());
+    let (backend, peer) = scripted_backend(vec![
+        (
+            call!("accounts", {}),
+            200,
+            json!({"items":[{"id":"test-account","authenticated":true,"connection":"online"}]}),
+        ),
+        (
+            call!("catalog", {"kind":"threads","limit":200}),
+            200,
+            json!({"items":[]}),
+        ),
+        (
+            call!("events", {"limit":100,"after":"expired"}),
+            409,
+            json!({"error":{"code":"event_cursor_expired"}}),
+        ),
+        (
+            call!("catalog", {"kind":"messages","subject":"test-chat","limit":50,"cursor":null}),
+            200,
+            history_page(),
+        ),
+    ]);
+    worker.backend = Some(backend);
+    worker.poll().unwrap();
+    assert!(worker.events.is_none());
+    assert!(!worker.view.local.outbox[0].awaiting_history);
+    assert_eq!(worker.view.messages[0].id, "fresh");
+    peer.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+#[test]
+fn persistence_errors_remain_until_an_atomic_save_succeeds() {
+    let (mut worker, directory) = submission(Some(r#"{"state":"accepted"}"#));
+    let good_path = worker.settings.state_file.clone();
+    worker.settings.state_file = good_path.join("impossible.json");
+    assert!(worker.save().is_err());
+    assert!(worker.view.persistence_error.is_some());
+    let (backend, peer) = scripted_backend(vec![(
+        call!("accounts", {}),
+        200,
+        json!({"items":[{"id":"test-account","authenticated":false,"connection":"offline"}]}),
+    )]);
+    worker.backend = Some(backend);
+    worker.poll().unwrap();
+    peer.join().unwrap();
+    assert!(worker.view.persistence_error.is_some());
+    worker.settings.state_file = good_path;
+    worker.save().unwrap();
+    assert!(worker.view.persistence_error.is_none());
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn nullable_sticker_messages_and_unnamed_chats_do_not_break_history() {
+    let page: Page<Message> = serde_json::from_value(json!({"items":[{"id":"sticker","body":null,"direction":null,"createdAt":null,"senderId":null,"type":47}]})).unwrap();
+    assert_eq!(page.items[0].display_body(), "Sticker");
+    assert_eq!(page.items[0].time(), "");
+    let chat: Chat =
+        serde_json::from_value(json!({"id":"fallback-name","displayName":null,"unreadCount":null}))
+            .unwrap();
+    assert_eq!(chat.title(), "fallback-name");
+    assert_eq!(chat.unread_count, 0);
+}
+
+#[test]
+fn a_missing_login_operation_cannot_block_a_future_sign_in_or_chat_load() {
+    let (mut worker, directory) = submission(Some(r#"{"state":"accepted"}"#));
+    worker.view.local.login = Some(crate::login::Attempt {
+        account: "test-account".into(),
+        key: "original-login-key".into(),
+        qr: true,
+        operation: Some("old-login".into()),
+    });
+    let (backend, peer) = scripted_backend(vec![(
+        call!("operation", {"id":"old-login"}),
+        404,
+        json!({"error":{"code":"not_found"}}),
+    )]);
+    worker.backend = Some(backend);
+    worker.poll_login().unwrap();
+    assert!(worker.view.local.login.is_none());
+    assert!(
+        ClientState::load(&worker.settings.state_file)
+            .unwrap()
+            .login
+            .is_none()
+    );
+    peer.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+#[test]
+fn cancelling_a_login_targets_only_the_journaled_operation_then_follows_its_status() {
+    let (mut worker, directory) = submission(Some(r#"{"state":"accepted"}"#));
+    worker.view.local.login = Some(crate::login::Attempt {
+        account: "test-account".into(),
+        key: "login-key".into(),
+        qr: true,
+        operation: Some("active-login".into()),
+    });
+    let cancelled = json!({"id":"active-login","accountId":"test-account","kind":"login","state":"cancelled","result":{}});
+    let (backend, peer) = scripted_backend(vec![
+        (
+            call!("cancel_login", {"id":"active-login"}),
+            200,
+            cancelled.clone(),
+        ),
+        (call!("operation", {"id":"active-login"}), 200, cancelled),
+    ]);
+    worker.backend = Some(backend);
+    worker.cancel_login().unwrap();
+    assert!(worker.view.local.login.is_none());
+    assert_eq!(
+        worker.view.login.operation.as_ref().unwrap().state,
+        "cancelled"
+    );
+    peer.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn accepted_receipt_can_acquire_its_history_identity_on_a_later_lookup() {
+    let (mut worker, directory) = submission(Some(r#"{"state":"accepted"}"#));
+    let (backend, peer) = scripted_backend(vec![(
+        call!("send_by_key", {"key":"retained-key"}),
+        200,
+        json!({"state":"accepted","localMessageId":"projected-message"}),
+    )]);
+    worker.backend = Some(backend);
+    worker.lookup("retained-key").unwrap();
+    let persisted = ClientState::load(&worker.settings.state_file).unwrap();
+    assert_eq!(
+        persisted.outbox[0].message_id.as_deref(),
+        Some("projected-message")
+    );
+    assert_eq!(persisted.outbox[0].stage, SendStage::Accepted);
+    peer.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn history_committed_between_receipt_reads_reconciles_before_the_snapshot_is_published() {
+    let (mut worker, directory) = submission(Some(r#"{"id":"send-1","state":"queued"}"#));
+    worker.view.selected = Some("test-chat".into());
+    let (backend, peer) = scripted_backend(vec![
+        (
+            call!("send_by_key", {"key":"retained-key"}),
+            200,
+            json!({"id":"send-1","state":"submitting"}),
+        ),
+        (
+            call!("catalog", {"kind":"messages","subject":"test-chat","limit":50,"cursor":null}),
+            200,
+            json!({"items":[{"id":"committed","type":1,"body":"hello","direction":"outgoing","serverId":"123"}]}),
+        ),
+        (
+            call!("send_by_key", {"key":"retained-key"}),
+            200,
+            // Profile projection can precede localMessageId appearing in a receipt.
+            json!({"id":"send-1","state":"accepted","serverId":"123"}),
+        ),
+    ]);
+    worker.backend = Some(backend);
+    worker.follow_pending();
+    worker.latest(false).unwrap();
+    assert_eq!(worker.view.local.outbox[0].stage, SendStage::Accepted);
+    assert_eq!(
+        worker.view.local.outbox[0].message_id.as_deref(),
+        Some("committed")
+    );
+    assert!(!worker.view.local.outbox[0].awaiting_history);
+    let rows = crate::timeline::rows(
+        &worker.view.messages,
+        &worker.view.local.outbox,
+        &[],
+        "test-account",
+        "test-chat",
+    );
+    assert_eq!(rows.len(), 1);
+    assert!(matches!(rows[0], crate::timeline::Row::Message(_)));
+    peer.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn quoted_sends_use_the_durable_send_journal_and_keep_the_exact_quote_identity() {
+    let content = SendContent::Reply {
+        text: "Answer".into(),
+        draft: crate::replies::Draft {
+            reference: crate::replies::Reference {
+                message_id: "source".into(),
+                server_id: "123".into(),
+            },
+            sender: "Sender".into(),
+            preview: "Original".into(),
+        },
+    };
+    let (worker, directory) = submission_content(
+        Some(r#"{"state":"accepted","localMessageId":"quoted"}"#),
+        content.clone(),
+    );
+    let recovered = ClientState::load(&worker.settings.state_file).unwrap();
+    assert_eq!(recovered.outbox[0].content, content);
+    assert_eq!(recovered.outbox[0].message_id.as_deref(), Some("quoted"));
+    assert_eq!(recovered.outbox[0].stage, SendStage::Accepted);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn dismissing_an_uncertain_send_requires_no_backend_and_preserves_its_recovery_key() {
+    let (mut worker, directory) = submission(None);
+    worker.backend = None;
+    worker
+        .command(Command::DismissSend("retained-key".into()))
+        .unwrap();
+    let recovered = ClientState::load(&worker.settings.state_file).unwrap();
+    assert!(recovered.outbox[0].dismissed);
+    assert_eq!(recovered.outbox[0].key, "retained-key");
+    assert!(matches!(recovered.outbox[0].stage, SendStage::Uncertain(_)));
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn image_send_persists_uploaded_source_and_follows_job_without_clearing_draft() {
+    let content = SendContent::Image {
+        source_id: "owned-source".into(),
+        filename: "holiday.png".into(),
+        local_path: None,
+    };
+    let (mut worker, directory) = submission_content(
+        Some(r#"{"id":"photo-job","state":"queued"}"#),
+        content.clone(),
+    );
+    let persisted = ClientState::load(&worker.settings.state_file).unwrap();
+    assert_eq!(persisted.outbox[0].content, content);
+    let (backend, peer) = scripted_backend(vec![(
+        call!("job", {"id":"photo-job"}),
+        200,
+        json!({"state":"accepted","serverMessageId":"photo-server-id","result":{"messageIds":["photo-history"]}}),
+    )]);
+    worker.view.local = persisted;
+    worker.backend = Some(backend);
+    worker.recover().unwrap();
+    assert_eq!(worker.view.local.outbox[0].stage, SendStage::Accepted);
+    assert_eq!(
+        worker.view.local.outbox[0].message_id.as_deref(),
+        Some("photo-history")
+    );
+    assert_eq!(worker.view.local.drafts["test-chat"], "hello");
+    peer.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn invalid_photo_fails_locally_without_an_upload_or_send() {
+    let (mut worker, directory) = submission(Some(r#"{"state":"accepted"}"#));
+    worker.view.local.outbox.clear();
+    worker
+        .view
+        .local
+        .drafts
+        .insert("test-chat".into(), "keep this draft".into());
+    worker.backend = None;
+    fs::write(directory.join("not-photo.png"), b"not an image").unwrap();
+    worker
+        .send_image(
+            "test-chat".into(),
+            directory.join("not-photo.png"),
+            "invalid-photo-key".into(),
+        )
+        .unwrap();
+    assert!(matches!(
+        worker.view.local.outbox[0].stage,
+        SendStage::Failed(_)
+    ));
+    assert_eq!(worker.view.local.drafts["test-chat"], "keep this draft");
+    assert!(matches!(
+        ClientState::load(&worker.settings.state_file)
+            .unwrap()
+            .outbox[0]
+            .stage,
+        SendStage::Failed(_)
+    ));
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn failed_send_can_be_dismissed_without_network_and_unknown_outcomes_cannot_retry() {
+    let (mut worker, directory) = submission(Some(r#"{"state":"failed"}"#));
+    worker.backend = None;
+    worker
+        .command(Command::DismissSend("retained-key".into()))
+        .unwrap();
+    let state = ClientState::load(&worker.settings.state_file).unwrap();
+    assert!(state.outbox[0].dismissed);
+    assert!(matches!(state.outbox[0].stage, SendStage::Failed(_)));
+    assert!(
+        worker
+            .retry_send("retained-key", "retry-dismissed".into())
+            .is_err()
+    );
+    worker.view.local.outbox[0].dismissed = false;
+    worker
+        .view
+        .local
+        .resolve("retained-key", SendStage::Uncertain("unknown".into()));
+    assert!(
+        worker
+            .retry_send("retained-key", "retry-uncertain".into())
+            .is_err()
+    );
+    worker
+        .view
+        .local
+        .resolve("retained-key", SendStage::Accepted);
+    assert!(
+        worker
+            .retry_send("retained-key", "retry-accepted".into())
+            .is_err()
+    );
+    assert_eq!(worker.view.local.outbox.len(), 1);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn retry_failed_text_journals_a_new_key_and_replaces_only_the_failed_bubble() {
+    let (mut worker, directory) = submission(Some(r#"{"state":"failed"}"#));
+    let inspected = worker.settings.state_file.clone();
+    worker.backend = Some(Backend::stub(move |name, args| {
+        assert_eq!(name, "send");
+        assert_eq!(args["key"], "retry-key");
+        assert_eq!(args["body"]["text"], "hello");
+        let state = ClientState::load(&inspected).unwrap();
+        assert!(state.outbox[0].dismissed);
+        assert_eq!(state.outbox[1].key, "retry-key");
+        assert!(matches!(state.outbox[1].stage, SendStage::Uncertain(_)));
+        Ok(json!({"state":"accepted","localMessageId":"retried-history"}))
+    }));
+    worker
+        .retry_send("retained-key", "retry-key".into())
+        .unwrap();
+    assert!(worker.view.local.outbox[0].dismissed);
+    assert_eq!(worker.view.local.outbox[1].stage, SendStage::Accepted);
+    assert_eq!(
+        worker.view.local.outbox[1].message_id.as_deref(),
+        Some("retried-history")
+    );
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn completed_sticker_receipt_is_accepted_but_a_download_is_not_a_sent_message() {
+    let (worker, directory) = submission_content(
+        Some(
+            r#"{"kind":"sticker_send","state":"available","result":{"serverAcceptance":"accepted","serverMessageId":"sticker-server","messageId":"sticker-history"}}"#,
+        ),
+        SendContent::Sticker {
+            draft: crate::stickers::StickerDraft {
+                source: crate::stickers::StickerSource::Saved {
+                    sticker_id: "saved-one".into(),
+                },
+                label: "Hello".into(),
+            },
+        },
+    );
+    let send = &worker.view.local.outbox[0];
+    assert_eq!(send.stage, SendStage::Accepted);
+    assert_eq!(send.message_id.as_deref(), Some("sticker-history"));
+    assert_eq!(send.server_id.as_deref(), Some("sticker-server"));
+    assert!(matches!(
+        stage(&json!({"kind":"download","state":"available"})),
+        SendStage::Uncertain(_)
+    ));
+    assert!(matches!(
+        stage(
+            &json!({"kind":"sticker_send","state":"available","result":{"serverAcceptance":"pending"}})
+        ),
+        SendStage::Uncertain(_)
+    ));
+    assert!(matches!(
+        stage(&json!({"kind":"sticker_send","state":"unsupported","reason":"unsupported_media"})),
+        SendStage::Failed(_)
+    ));
+    assert_eq!(worker.view.local.drafts["test-chat"], "hello");
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn queued_view_requests_cannot_mark_another_account_or_fetch_another_chat() {
+    let (mut worker, directory) = submission(Some(r#"{"state":"accepted"}"#));
+    worker.backend = None;
+    worker.view.selected = Some("test-chat".into());
+    worker.view.messages = Arc::new(vec![
+        serde_json::from_value(json!({"id":"oldest","type":1})).unwrap(),
+    ]);
+    worker.cursor = Some("page".into());
+    worker
+        .command(Command::MarkRead {
+            account: "other-account".into(),
+            thread: "test-chat".into(),
+            version: "version".into(),
+        })
+        .unwrap();
+    for (account, thread, before) in [
+        ("other-account", "test-chat", "oldest"),
+        ("test-account", "other-chat", "oldest"),
+        ("test-account", "test-chat", "stale-oldest"),
+    ] {
+        worker
+            .command(Command::Older {
+                account: account.into(),
+                thread: thread.into(),
+                before: before.into(),
+            })
+            .unwrap();
+    }
+    assert_eq!(worker.cursor.as_deref(), Some("page"));
+    assert_eq!(worker.view.messages[0].id, "oldest");
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn closing_session_joins_workers_and_flushes_pending_drafts() {
+    let directory = tempfile::tempdir().unwrap();
+    let state_file = directory.path().join("client.json");
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    let release_rx = std::sync::Mutex::new(release_rx);
+    let backend = Backend::stub(move |name, _| {
+        if name == "accounts" {
+            entered_tx.send(()).unwrap();
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap();
+            return Ok(
+                json!({"items":[{"id":"test-account","authenticated":true,"connection":"online"}]}),
+            );
+        }
+        anyhow::ensure!(
+            name == "catalog",
+            "Unexpected submission while closing: {name}"
+        );
+        bail!("Synthetic slow read ended");
+    });
+    let (connection, session) = start(Settings {
+        backend,
+        state_file: state_file.clone(),
+        account: None,
+    })
+    .unwrap();
+    entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    connection
+        .commands
+        .send(Command::Draft {
+            thread: "queued".into(),
+            text: "queued edit".into(),
+        })
+        .unwrap();
+    connection
+        .commands
+        .send(Command::Send {
+            thread: "queued".into(),
+            text: "do not send".into(),
+            key: "queued-send".into(),
+        })
+        .unwrap();
+    connection
+        .drafts
+        .push(crate::drafts::Update::Text {
+            thread: "chat".into(),
+            text: "last edit".into(),
+        })
+        .unwrap();
+    session
+        .stopped
+        .store(true, std::sync::atomic::Ordering::Release);
+    release_tx.send(()).unwrap();
+    drop(session);
+    assert_eq!(
+        ClientState::load(&state_file).unwrap().drafts["chat"],
+        "last edit"
+    );
+    let state = ClientState::load(&state_file).unwrap();
+    assert_eq!(state.drafts["queued"], "queued edit");
+    assert!(state.outbox.is_empty());
+    assert!(connection.commands.send(Command::Refresh).is_err());
+    // The state lease must be released before the embedded engine is stopped.
+    let _lease = crate::state::lease(&state_file).unwrap();
+}

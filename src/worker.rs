@@ -1,0 +1,852 @@
+//! The UI never performs blocking I/O. One worker owns requests and local state;
+//! reads may reconnect, but sends are submitted once and recovered by key.
+use crate::stickers::{self, ImageKey, ImageLoad, Library, Pixels, StickerDraft};
+use crate::{
+    backend::Backend,
+    model::{Account, Chat, Message, Page, merge_messages, send_outcome},
+    state::{ClientState, SendContent, SendStage},
+};
+use anyhow::{Context, Result, bail};
+use std::collections::{HashMap, VecDeque};
+
+mod login;
+mod media;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use wechat_core::CatalogQuery;
+
+pub enum Command {
+    RetrySend {
+        key: String,
+        new_key: String,
+    },
+    SendImage {
+        thread: String,
+        path: PathBuf,
+        key: String,
+    },
+    DismissSend(String),
+    StageReply {
+        thread: String,
+        draft: Option<crate::replies::Draft>,
+    },
+    SendReply {
+        thread: String,
+        text: String,
+        draft: crate::replies::Draft,
+        key: String,
+    },
+    CancelLogin,
+    FlushDrafts,
+    MarkRead {
+        account: String,
+        thread: String,
+        version: String,
+    },
+    CreateProfile,
+    Login {
+        qr: bool,
+    },
+    Select(String),
+    Draft {
+        thread: String,
+        text: String,
+    },
+    Send {
+        thread: String,
+        text: String,
+        key: String,
+    },
+    StickerCollection(String),
+    StageSticker {
+        thread: String,
+        draft: Option<StickerDraft>,
+    },
+    SendSticker {
+        thread: String,
+        draft: StickerDraft,
+        key: String,
+    },
+    StickerImage(ImageKey),
+    StickerImageFinished {
+        key: ImageKey,
+        result: Result<Arc<Pixels>, String>,
+    },
+    Older {
+        account: String,
+        thread: String,
+        before: String,
+    },
+    Refresh,
+    Lookup(String),
+}
+#[derive(Clone, Default)]
+pub struct Snapshot {
+    pub needs_profile: bool,
+    pub login: crate::login::Login,
+    pub account: Option<Account>,
+    pub chats: Vec<Chat>,
+    pub selected: Option<String>,
+    pub messages: Arc<Vec<Message>>,
+    pub older: bool,
+    pub local: ClientState,
+    pub error: Option<String>,
+    pub persistence_error: Option<String>,
+    pub stickers: Library,
+    pub sticker_images: Arc<HashMap<ImageKey, ImageLoad>>,
+}
+pub struct Connection {
+    pub drafts: crate::drafts::Mailbox,
+    pub commands: SyncSender<Command>,
+    pub updates: Receiver<Snapshot>,
+}
+#[derive(Clone)]
+pub struct Settings {
+    pub backend: Backend,
+    pub state_file: PathBuf,
+    pub account: Option<String>,
+}
+pub struct Session {
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+    commands: SyncSender<Command>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::Release);
+        let _ = self.commands.try_send(Command::FlushDrafts);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+pub fn start(settings: Settings) -> Result<(Connection, Session)> {
+    let lease = crate::state::lease(&settings.state_file)?;
+    let (commands, rx) = mpsc::sync_channel(128);
+    let (tx, updates) = mpsc::sync_channel(8);
+    let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = stopped.clone();
+    let media = stickers::Pool::new(commands.clone(), stopped.clone())?;
+    let drafts = crate::drafts::Mailbox::default();
+    let inbox = drafts.clone();
+    let worker_thread = thread::Builder::new()
+        .name("whochats-backend".into())
+        .spawn(move || {
+            let _lease = lease;
+            let local = match ClientState::load(&settings.state_file) {
+                Ok(local) => local,
+                Err(error) => {
+                    let _ = tx.send(Snapshot {
+                        error: Some(error.to_string()),
+                        ..Snapshot::default()
+                    });
+                    return;
+                }
+            };
+            let mut worker = Worker {
+                backend: Some(settings.backend.clone()),
+                settings,
+                view: Snapshot {
+                    local,
+                    ..Snapshot::default()
+                },
+                cursor: None,
+                events: None,
+                media: Some(media),
+                image_order: VecDeque::new(),
+                initialized: false,
+            };
+            let mut next_poll = Instant::now();
+            let mut save_due: Option<Instant> = None;
+            while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                match inbox.drain_into(&mut worker.view.local) {
+                    Ok(true) => save_due = Some(Instant::now() + Duration::from_millis(300)),
+                    Ok(false) => {}
+                    Err(error) => worker.view.persistence_error = Some(error.to_string()),
+                }
+                let deadline = save_due.map_or(next_poll, |due| due.min(next_poll));
+                let wait = deadline.saturating_duration_since(Instant::now());
+                match rx.recv_timeout(wait) {
+                    Ok(command) => {
+                        if stop.load(std::sync::atomic::Ordering::Acquire) {
+                            worker.retain_edit(command);
+                            break;
+                        }
+                        match inbox.drain_into(&mut worker.view.local) {
+                            Ok(true) => {
+                                save_due = Some(Instant::now() + Duration::from_millis(300))
+                            }
+                            Ok(false) => {}
+                            Err(error) => worker.view.persistence_error = Some(error.to_string()),
+                        }
+                        if matches!(
+                            command,
+                            Command::Draft { .. }
+                                | Command::StageSticker { .. }
+                                | Command::StageReply { .. }
+                        ) {
+                            save_due = Some(Instant::now() + Duration::from_millis(300));
+                        }
+                        let result = worker.command(command);
+                        if let Err(error) = result {
+                            worker.view.error = Some(error.to_string());
+                        }
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                    Err(RecvTimeoutError::Timeout) => {
+                        if save_due.is_some_and(|due| due <= Instant::now()) {
+                            if let Err(error) = worker.save() {
+                                worker.view.error = Some(error.to_string());
+                            }
+                            save_due = None;
+                        }
+                        if Instant::now() < next_poll {
+                            continue;
+                        }
+                        let result = worker.poll();
+                        worker.view.error = result.err().map(|e| e.to_string());
+                        if worker.view.error.is_some()
+                            && let Some(account) = &mut worker.view.account
+                        {
+                            account.connection = "unavailable".into();
+                        }
+                        next_poll = Instant::now()
+                            + if worker.view.error.is_some() {
+                                Duration::from_secs(5)
+                            } else {
+                                Duration::from_secs(2)
+                            };
+                    }
+                }
+                if matches!(
+                    tx.try_send(worker.view.clone()),
+                    Err(mpsc::TrySendError::Disconnected(_))
+                ) {
+                    break;
+                }
+            }
+            // Preserve edits queued behind a slow read, but never start queued sends on exit.
+            for command in rx.try_iter() {
+                worker.retain_edit(command);
+            }
+            let _ = inbox.drain_into(&mut worker.view.local);
+            let _ = worker.save();
+        })?;
+    Ok((
+        Connection {
+            commands: commands.clone(),
+            updates,
+            drafts,
+        },
+        Session {
+            stopped,
+            commands: commands.clone(),
+            thread: Some(worker_thread),
+        },
+    ))
+}
+struct Worker {
+    settings: Settings,
+    backend: Option<Backend>,
+    view: Snapshot,
+    cursor: Option<String>,
+    events: Option<String>,
+    media: Option<stickers::Pool>,
+    image_order: VecDeque<ImageKey>,
+    initialized: bool,
+}
+impl Worker {
+    fn retain_edit(&mut self, command: Command) {
+        if matches!(
+            command,
+            Command::Draft { .. } | Command::StageSticker { .. } | Command::StageReply { .. }
+        ) {
+            let _ = self.command(command);
+        }
+    }
+    fn backend(&self) -> Result<&Backend> {
+        self.backend.as_ref().context("Backend unavailable")
+    }
+    fn catalog<T: DeserializeOwned>(
+        &self,
+        kind: &'static str,
+        subject: Option<&str>,
+        query: CatalogQuery,
+    ) -> Result<T> {
+        let account = self.view.account.as_ref().context("No account selected")?;
+        self.backend()?.catalog(&account.id, kind, subject, query)
+    }
+    fn save(&mut self) -> Result<()> {
+        let result = self.view.local.save(&self.settings.state_file);
+        self.view.persistence_error = result
+            .as_ref()
+            .err()
+            .map(|error| format!("Could not save your drafts: {error}"));
+        result
+    }
+    fn poll(&mut self) -> Result<()> {
+        if self.view.persistence_error.is_some() {
+            let _ = self.save();
+        }
+        let page: Page<Account> = self.backend()?.accounts()?;
+        self.view.needs_profile = page.items.is_empty();
+        if self.view.needs_profile {
+            self.view.account = None;
+            return Ok(());
+        }
+        let wanted = self
+            .settings
+            .account
+            .as_ref()
+            .or(self.view.local.account.as_ref());
+        let account = if let Some(id) = wanted {
+            page.items
+                .into_iter()
+                .find(|a| &a.id == id)
+                .context("Selected account is unavailable")?
+        } else {
+            if page.items.len() != 1 {
+                bail!("Choose an account with --account");
+            }
+            page.items
+                .into_iter()
+                .next()
+                .context("No account configured")?
+        };
+        let initial = !self.initialized;
+        self.view.local.account = Some(account.id.clone());
+        self.view.account = Some(account);
+        self.poll_login()?;
+        if self.view.account.as_ref().is_some_and(|a| !a.authenticated) {
+            return Ok(());
+        }
+        // Refresh authoritative summaries periodically, including after application restart.
+        self.chats()?;
+        if initial {
+            let selected = self
+                .view
+                .local
+                .selected
+                .clone()
+                .filter(|id| self.view.chats.iter().any(|c| &c.id == id));
+            if let Some(selected) = selected {
+                self.select(selected)?;
+            }
+            self.recover()?;
+            self.initialized = true;
+        }
+        self.follow_pending();
+        let account_id = self
+            .view
+            .account
+            .as_ref()
+            .context("No account selected")?
+            .id
+            .clone();
+        let events: Page<Value> =
+            match self
+                .backend()?
+                .events(&account_id, self.events.as_deref(), 100)
+            {
+                Ok(events) => events,
+                Err(error) if crate::backend::has_code(&error, "event_cursor_expired") => {
+                    self.events = None;
+                    if self.view.selected.is_some() {
+                        self.latest(true)?;
+                    }
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+        for event in &events.items {
+            // Fetch changes to already loaded older messages (e.g. recalls), too.
+            if let Some(id) = event.pointer("/data/messageId").and_then(Value::as_str)
+                && self.view.messages.iter().any(|m| m.id == id)
+                && let Ok(message) = self.backend()?.message::<Message>(&account_id, id)
+            {
+                self.view.messages = Arc::new(merge_messages(&self.view.messages, vec![message]));
+            }
+        }
+        self.events = events.next_cursor;
+        if self.view.selected.is_some() {
+            self.latest(false)?;
+        }
+        Ok(())
+    }
+    fn chats(&mut self) -> Result<()> {
+        let mut items = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page: Page<Chat> = self.catalog(
+                "threads",
+                None,
+                CatalogQuery {
+                    limit: Some(200),
+                    cursor,
+                    ..Default::default()
+                },
+            )?;
+            items.extend(page.items);
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+            if items.len() > 10000 {
+                bail!("Too many chats to load in one refresh");
+            }
+        }
+        self.view.chats = items;
+        Ok(())
+    }
+    fn select(&mut self, thread: String) -> Result<()> {
+        self.view.selected = Some(thread.clone());
+        self.view.local.selected = Some(thread);
+        self.view.messages = Arc::new(Vec::new());
+        self.cursor = None;
+        self.latest(true)?;
+        self.save()
+    }
+    fn latest(&mut self, reset: bool) -> Result<()> {
+        let thread = self.view.selected.as_deref().context("Select a chat")?;
+        let page: Page<Message> = self.catalog(
+            "messages",
+            Some(thread),
+            CatalogQuery {
+                limit: Some(50),
+                ..Default::default()
+            },
+        )?;
+        if reset {
+            self.cursor = page.next_cursor;
+        }
+        let current = if reset {
+            &[][..]
+        } else {
+            self.view.messages.as_slice()
+        };
+        let next = merge_messages(current, page.items);
+        let new_outgoing = next.iter().any(|message| {
+            message.direction == "outgoing" && !current.iter().any(|old| old.id == message.id)
+        });
+        if next != *self.view.messages {
+            self.view.messages = Arc::new(next);
+        }
+        self.view.older = self.cursor.is_some();
+        // History can advance after the pre-refresh receipt read. Reconcile
+        // that race before publishing a snapshot containing both representations.
+        if new_outgoing {
+            let keys: Vec<_> = self
+                .view
+                .local
+                .outbox
+                .iter()
+                .filter(|send| {
+                    self.view
+                        .account
+                        .as_ref()
+                        .is_some_and(|account| account.id == send.account)
+                        && self.view.selected.as_ref() == Some(&send.thread)
+                        && (send.stage.in_progress()
+                            || (send.stage == SendStage::Accepted && send.awaiting_history))
+                        && !self
+                            .view
+                            .messages
+                            .iter()
+                            .any(|message| send.matches_message(message))
+                })
+                .map(|send| send.key.clone())
+                .collect();
+            for key in keys {
+                let _ = self.lookup(&key);
+            }
+        }
+        let mut observed = false;
+        for send in &mut self.view.local.outbox {
+            if send.awaiting_history
+                && self
+                    .view
+                    .account
+                    .as_ref()
+                    .is_some_and(|a| a.id == send.account)
+                && self.view.selected.as_ref() == Some(&send.thread)
+                && let Some(message) = self
+                    .view
+                    .messages
+                    .iter()
+                    .find(|message| send.matches_message(message))
+            {
+                send.message_id = Some(message.id.clone());
+                send.awaiting_history = false;
+                observed = true;
+            }
+        }
+        if observed {
+            self.save()?;
+        }
+        Ok(())
+    }
+    fn command(&mut self, command: Command) -> Result<()> {
+        self.view.error = None;
+        match command {
+            Command::RetrySend { key, new_key } => self.retry_send(&key, new_key),
+            Command::DismissSend(key) => {
+                self.view.local.dismiss_unsent(&key)?;
+                self.save()
+            }
+            Command::StageReply { thread, draft } => {
+                if let Some(draft) = draft {
+                    self.view.local.replies.insert(thread, draft);
+                } else {
+                    self.view.local.replies.remove(&thread);
+                }
+                Ok(())
+            }
+            Command::SendImage { thread, path, key } => self.send_image(thread, path, key),
+            Command::SendReply {
+                thread,
+                text,
+                draft,
+                key,
+            } => self.send_content(thread, SendContent::Reply { text, draft }, key),
+            Command::CancelLogin => self.cancel_login(),
+            Command::FlushDrafts => Ok(()),
+            Command::MarkRead {
+                account: target_account,
+                thread,
+                version,
+            } => {
+                let account = self.view.account.as_ref().context("No account selected")?;
+                if account.id != target_account {
+                    return Ok(());
+                }
+                let result = self.backend()?.mark_read(&account.id, &thread, &version);
+                self.chats()?;
+                result.map(|_| ())
+            }
+            Command::CreateProfile => self.create_profile(),
+            Command::Login { qr } => self.begin_login(qr),
+            Command::StickerCollection(collection) => self.sticker_collection(collection),
+            Command::StageSticker { thread, draft } => {
+                if let Some(draft) = draft {
+                    self.view.local.sticker_drafts.insert(thread, draft);
+                } else {
+                    self.view.local.sticker_drafts.remove(&thread);
+                }
+                Ok(())
+            }
+            Command::SendSticker { thread, draft, key } => {
+                self.send_content(thread, SendContent::Sticker { draft }, key)
+            }
+            Command::StickerImage(key) => self.sticker_image(key),
+            Command::StickerImageFinished { key, result } => {
+                self.sticker_image_finished(key, result);
+                Ok(())
+            }
+            Command::Draft { thread, text } => {
+                if text.is_empty() {
+                    self.view.local.drafts.remove(&thread);
+                } else {
+                    self.view.local.drafts.insert(thread, text);
+                }
+                Ok(())
+            }
+            Command::Select(thread) => self.select(thread),
+            Command::Refresh => {
+                self.backend = None;
+                self.events = None;
+                self.poll()?;
+                if self.view.selected.is_some() {
+                    self.latest(true)?;
+                }
+                self.save()
+            }
+            Command::Older {
+                account,
+                thread,
+                before,
+            } => {
+                if self.view.account.as_ref().is_none_or(|a| a.id != account)
+                    || self.view.selected.as_ref() != Some(&thread)
+                    || self.view.messages.first().is_none_or(|m| m.id != before)
+                {
+                    return Ok(());
+                }
+                let thread = thread.as_str();
+                let Some(cursor) = self.cursor.as_ref() else {
+                    return Ok(());
+                };
+                let page: Page<Message> = match self.catalog(
+                    "messages",
+                    Some(thread),
+                    CatalogQuery {
+                        limit: Some(50),
+                        cursor: Some(cursor.clone()),
+                        ..Default::default()
+                    },
+                ) {
+                    Ok(page) => page,
+                    Err(error)
+                        if crate::backend::has_code(&error, "pagination_cursor_expired")
+                            || crate::backend::has_code(&error, "cursor_expired") =>
+                    {
+                        return self.latest(true);
+                    }
+                    Err(error) => return Err(error),
+                };
+                self.view.messages = Arc::new(merge_messages(&self.view.messages, page.items));
+                self.cursor = page.next_cursor;
+                self.view.older = self.cursor.is_some();
+                Ok(())
+            }
+            Command::Send { thread, text, key } => self.send(thread, text, key),
+            Command::Lookup(key) => self.lookup(&key),
+        }
+    }
+    fn send(&mut self, thread: String, text: String, key: String) -> Result<()> {
+        self.send_content(thread, SendContent::Text { text }, key)
+    }
+    fn retry_send(&mut self, key: &str, new_key: String) -> Result<()> {
+        let send = self
+            .view
+            .local
+            .outbox
+            .iter()
+            .find(|s| s.key == key)
+            .context("Unknown send key")?
+            .clone();
+        anyhow::ensure!(
+            matches!(send.stage, SendStage::Failed(_)) && !send.dismissed,
+            "Only failed sends can be retried"
+        );
+        anyhow::ensure!(
+            self.view
+                .account
+                .as_ref()
+                .is_some_and(|a| a.id == send.account
+                    && a.authenticated
+                    && a.connection == "online"),
+            "WeChat is disconnected; retry when connected"
+        );
+        anyhow::ensure!(
+            new_key != key && !self.view.local.outbox.iter().any(|s| s.key == new_key),
+            "Retry needs a new send key"
+        );
+        if let SendContent::Image {
+            source_id,
+            local_path,
+            ..
+        } = &send.content
+        {
+            anyhow::ensure!(
+                !source_id.is_empty() || local_path.is_some(),
+                "Choose the photo again; the original upload did not finish"
+            );
+        }
+        self.view.local.dismiss_unsent(key)?;
+        match send.content {
+            SendContent::Image {
+                source_id,
+                local_path: Some(path),
+                ..
+            } if source_id.is_empty() => self.send_image(send.thread, path, new_key),
+            content => self.send_content(send.thread, content, new_key),
+        }
+    }
+    fn send_content(&mut self, thread: String, content: SendContent, key: String) -> Result<()> {
+        let account = self.view.account.clone().context("Backend unavailable")?;
+        self.view
+            .local
+            .begin_content(&account.id, &thread, content.clone(), key.clone())?;
+        if !account.authenticated || account.connection != "online" {
+            self.view.local.resolve(
+                &key,
+                SendStage::Failed("WeChat is disconnected; your draft is kept".into()),
+            );
+            self.save()?;
+            return Ok(());
+        }
+        // Failure here must prevent network submission.
+        if let Err(error) = self.save() {
+            self.view
+                .local
+                .resolve(&key, SendStage::Failed("Could not save send key".into()));
+            return Err(error);
+        }
+        let result = self.backend()?.send(&account.id, &thread, &content, &key);
+        let stage = match result {
+            Ok(value) => {
+                self.record_receipt_identity(&key, &value);
+                stage(&value)
+            }
+            Err(error) => SendStage::Uncertain(error.to_string()),
+        };
+        self.view.local.resolve(&key, stage);
+        self.save()?;
+        // Like the upstream desktop client, re-read after admission: completion
+        // can race the POST response. Later polls follow the same receipt.
+        if self
+            .view
+            .local
+            .outbox
+            .iter()
+            .any(|send| send.key == key && matches!(send.stage, SendStage::Pending(_)))
+        {
+            let _ = self.lookup(&key);
+        }
+        // A refresh failure cannot change the confirmed send outcome.
+        if let Err(error) = self.latest(false) {
+            self.view.error = Some(error.to_string());
+        }
+        Ok(())
+    }
+    fn record_receipt_identity(&mut self, key: &str, value: &Value) -> bool {
+        let message_id = value["localMessageId"]
+            .as_str()
+            .or_else(|| value.pointer("/result/messageId").and_then(Value::as_str))
+            .or_else(|| {
+                let ids = value.pointer("/result/messageIds")?.as_array()?;
+                (ids.len() == 1).then(|| ids[0].as_str()).flatten()
+            })
+            .filter(|id| !id.is_empty());
+        let server_id = value["serverId"]
+            .as_str()
+            .or_else(|| value["serverMessageId"].as_str())
+            .or_else(|| {
+                value
+                    .pointer("/result/serverMessageId")
+                    .and_then(Value::as_str)
+            })
+            .filter(|id| !id.is_empty() && *id != "0");
+        let Some(send) = self
+            .view
+            .local
+            .outbox
+            .iter_mut()
+            .find(|send| send.key == key)
+        else {
+            return false;
+        };
+        let mut changed = false;
+        if let Some(id) = message_id
+            && send.message_id.as_deref() != Some(id)
+        {
+            send.message_id = Some(id.into());
+            changed = true;
+        }
+        if let Some(id) = server_id
+            && send.server_id.as_deref() != Some(id)
+        {
+            send.server_id = Some(id.into());
+            changed = true;
+        }
+        changed
+    }
+    fn lookup(&mut self, key: &str) -> Result<()> {
+        let send = self
+            .view
+            .local
+            .outbox
+            .iter()
+            .find(|send| send.key == key)
+            .context("Unknown send key")?;
+        let value: Value = if let (
+            SendContent::Sticker { .. } | SendContent::Image { .. },
+            SendStage::Pending(id),
+        ) = (&send.content, &send.stage)
+        {
+            self.backend()?.job(&send.account, id)?
+        } else {
+            self.backend()?.send_by_key(&send.account, key)?
+        };
+        let identity_changed = self.record_receipt_identity(key, &value);
+        let next = stage(&value);
+        if identity_changed
+            || self
+                .view
+                .local
+                .outbox
+                .iter()
+                .any(|send| send.key == key && send.stage != next)
+        {
+            self.view.local.resolve(key, next);
+            self.save()?;
+        }
+        Ok(())
+    }
+    fn follow_pending(&mut self) {
+        let Some(account) = &self.view.account else {
+            return;
+        };
+        let keys: Vec<_> = self
+            .view
+            .local
+            .outbox
+            .iter()
+            .filter(|send| {
+                send.account == account.id
+                    && (matches!(send.stage, SendStage::Pending(_))
+                        || (send.stage == SendStage::Accepted
+                            && send.awaiting_history
+                            && send.message_id.is_none()))
+            })
+            .map(|send| send.key.clone())
+            .collect();
+        for key in keys {
+            // An unavailable status read does not invalidate a known
+            // queued send. Preserve its receipt and check again after reconnect.
+            let _ = self.lookup(&key);
+        }
+    }
+    fn recover(&mut self) -> Result<()> {
+        let account = self
+            .view
+            .account
+            .as_ref()
+            .context("Backend unavailable")?
+            .id
+            .clone();
+        let keys: Vec<_> = self
+            .view
+            .local
+            .outbox
+            .iter()
+            .filter(|s| {
+                s.account == account
+                    && matches!(s.stage, SendStage::Uncertain(_) | SendStage::Pending(_))
+            })
+            .map(|s| s.key.clone())
+            .collect();
+        for key in keys {
+            let _ = self.lookup(&key);
+        }
+        Ok(())
+    }
+}
+fn stage(value: &Value) -> SendStage {
+    match send_outcome(value) {
+        Some("queued" | "submitting" | "running") => value
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(|id| SendStage::Pending(id.into()))
+            .unwrap_or_else(|| SendStage::Uncertain("Backend omitted the send receipt ID".into())),
+        Some("accepted") => SendStage::Accepted,
+        Some("failed" | "cancelled" | "unsupported" | "expired") => {
+            SendStage::Failed("Backend did not accept the message".into())
+        }
+        _ => SendStage::Uncertain("Check the conversation; do not resend automatically".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests;

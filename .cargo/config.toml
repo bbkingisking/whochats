@@ -1,0 +1,2 @@
+[env]
+CCACHE_DIR = { value = "target/ccache", relative = true }

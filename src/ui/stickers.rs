@@ -1,0 +1,438 @@
+use super::*;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex},
+    time::Instant,
+};
+use whochats::stickers::{Collection, ImageKey, ImageLoad, ImageTarget, Library, StickerDraft};
+
+#[derive(Default)]
+enum Panel {
+    #[default]
+    Closed,
+    Open {
+        collection: String,
+    },
+}
+#[derive(Default)]
+pub(super) struct StickerUi {
+    panel: Panel,
+    scroll: UniformListScrollHandle,
+    pub(super) rendered: HashMap<ImageKey, Arc<RenderImage>>,
+    animations: HashMap<ImageKey, Arc<StickerAnimation>>,
+    requested: Mutex<HashSet<ImageKey>>,
+}
+struct StickerAnimation {
+    frames: Vec<Arc<RenderImage>>,
+    timeline: whochats::animation::Timeline,
+    started: Instant,
+}
+#[derive(IntoElement)]
+struct AnimatedSticker {
+    animation: Arc<StickerAnimation>,
+    id: SharedString,
+    edge: f32,
+}
+impl RenderOnce for AnimatedSticker {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        // This papers over an upstream GPUI 0.3.14 bug: animated img advances
+        // only one frame per redraw while retaining all missed playback time.
+        // Hidden windows can resume with a backlog and visibly fast-forward.
+        // Give GPUI single-frame images and choose the current frame ourselves.
+        let reduced_motion = cx.reduce_motion();
+        let frame = if reduced_motion {
+            0
+        } else {
+            self.animation
+                .timeline
+                .frame_at(self.animation.started.elapsed())
+        };
+        if window.is_window_active() && !reduced_motion {
+            window.request_animation_frame();
+        }
+        img(self.animation.frames[frame].clone())
+            .id(self.id)
+            .w(px(self.edge))
+            .h(px(self.edge))
+            .object_fit(ObjectFit::Contain)
+    }
+}
+impl StickerUi {
+    pub fn close(&mut self) {
+        self.panel = Panel::Closed;
+    }
+    pub fn update_images(&mut self, snapshot: &Snapshot) {
+        self.rendered
+            .retain(|key, _| snapshot.sticker_images.contains_key(key));
+        self.animations
+            .retain(|key, _| snapshot.sticker_images.contains_key(key));
+        if let Ok(mut requested) = self.requested.lock() {
+            requested.retain(|key| snapshot.sticker_images.contains_key(key));
+        }
+        for (key, image) in snapshot.sticker_images.iter() {
+            if let ImageLoad::Ready(image) = image {
+                if image.frames.len() > 1 {
+                    self.animations.entry(key.clone()).or_insert_with(|| {
+                        Arc::new(StickerAnimation {
+                            timeline: whochats::animation::Timeline::new(
+                                image
+                                    .frames
+                                    .iter()
+                                    .map(|frame| Duration::from(frame.delay())),
+                            ),
+                            frames: image
+                                .frames
+                                .iter()
+                                .map(|frame| Arc::new(RenderImage::new(vec![frame.clone()])))
+                                .collect(),
+                            started: Instant::now(),
+                        })
+                    });
+                } else {
+                    self.rendered
+                        .entry(key.clone())
+                        .or_insert_with(|| Arc::new(RenderImage::new(image.frames.clone())));
+                }
+            }
+        }
+    }
+}
+impl ChatWindow {
+    pub(super) fn image_key(&self, target: ImageTarget, animated: bool) -> Option<ImageKey> {
+        Some(ImageKey {
+            account: self.view.account.as_ref()?.id.clone(),
+            target,
+            animated,
+        })
+    }
+    pub(super) fn request_sticker_image(&self, key: &ImageKey) {
+        if self.view.sticker_images.contains_key(key) {
+            return;
+        }
+        if let Ok(mut requested) = self.stickers.requested.lock()
+            && requested.insert(key.clone())
+            && self
+                .tx
+                .try_send(Command::StickerImage(key.clone()))
+                .is_err()
+        {
+            requested.remove(key);
+        }
+    }
+    fn sticker_visual(&self, key: &ImageKey, edge: f32) -> AnyElement {
+        self.request_sticker_image(key);
+        if let Some(animation) = self.stickers.animations.get(key) {
+            AnimatedSticker {
+                animation: animation.clone(),
+                id: SharedString::from(format!("sticker-image-{key:?}")),
+                edge,
+            }
+            .into_any_element()
+        } else if let Some(image) = self.stickers.rendered.get(key) {
+            img(image.clone())
+                .id(SharedString::from(format!("sticker-image-{key:?}")))
+                .w(px(edge))
+                .h(px(edge))
+                .object_fit(ObjectFit::Contain)
+                .into_any_element()
+        } else {
+            let label = match self.view.sticker_images.get(key) {
+                Some(ImageLoad::Failed(_)) => "Unavailable",
+                _ => "Loading…",
+            };
+            div()
+                .size(px(edge))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .text_color(rgb(MUTED))
+                .child(label)
+                .into_any_element()
+        }
+    }
+    pub(super) fn toggle_stickers(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.stickers.panel, Panel::Open { .. }) {
+            self.stickers.close();
+        } else if matches!(self.selection, Selection::Chat(_)) {
+            self.stickers.scroll.scroll_to_item(0, ScrollStrategy::Top);
+            self.stickers.panel = Panel::Open {
+                collection: "saved".into(),
+            };
+            self.command(Command::StickerCollection("saved".into()));
+        }
+        cx.notify();
+    }
+    fn choose_collection(&mut self, id: String, cx: &mut Context<Self>) {
+        self.stickers.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.stickers.panel = Panel::Open {
+            collection: id.clone(),
+        };
+        self.command(Command::StickerCollection(id));
+        cx.notify();
+    }
+    fn send_sticker(&mut self, draft: StickerDraft, cx: &mut Context<Self>) {
+        let Selection::Chat(thread) = &self.selection else {
+            return;
+        };
+        let Some(account) = self.view.account.as_ref() else {
+            return;
+        };
+        if !matches!(self.submission, Submission::Idle)
+            || self.view.selected.as_ref() != Some(thread)
+            || !account.authenticated
+            || account.connection != "online"
+        {
+            return;
+        }
+        let account = account.id.clone();
+        if self
+            .view
+            .local
+            .outbox
+            .iter()
+            .chain(&self.immediate)
+            .any(|send| {
+                &send.thread == thread
+                    && !send.dismissed
+                    && send.account == account
+                    && send.content.sticker() == Some(&draft.source)
+                    && (send.stage.in_progress() || matches!(send.stage, SendStage::Uncertain(_)))
+            })
+        {
+            self.notice =
+                Some("This sticker has an unresolved send. Check its outcome first.".into());
+            cx.notify();
+            return;
+        }
+        let thread = thread.clone();
+        let key = Uuid::new_v4().to_string();
+        if self.command(Command::SendSticker {
+            thread: thread.clone(),
+            draft: draft.clone(),
+            key: key.clone(),
+        }) {
+            self.show_submission(
+                PendingSend::new(&account, &thread, SendContent::Sticker { draft }, key),
+                cx,
+            );
+            self.stickers.close();
+        }
+        cx.notify();
+    }
+    pub(super) fn sticker_panel(&self, cx: &Context<Self>) -> AnyElement {
+        let Panel::Open { collection } = &self.stickers.panel else {
+            return div().into_any_element();
+        };
+        let (collections, items, error) = match &self.view.stickers {
+            Library::Ready {
+                collections,
+                collection: loaded,
+                items,
+            } if loaded == collection => (collections.as_ref().clone(), items.clone(), None),
+            Library::Failed {
+                collection: loaded,
+                error,
+            } if loaded == collection => (vec![], Arc::new(Vec::new()), Some(error.clone())),
+            _ => (vec![], Arc::new(Vec::new()), None),
+        };
+        let fallback = Collection {
+            id: "saved".into(),
+            title: "Saved".into(),
+            pack_id: None,
+        };
+        let current = collections
+            .iter()
+            .find(|c| &c.id == collection)
+            .unwrap_or(&fallback);
+        let tabs = collections.iter().map(|tab| {
+            let id = tab.id.clone();
+            button(
+                SharedString::from(format!("collection-{id}")),
+                if id == "saved" {
+                    "Saved".into()
+                } else {
+                    tab.title.clone()
+                },
+            )
+            .bg(rgb(if &id == collection {
+                self.colors.selected_chat
+            } else {
+                0x252222
+            }))
+            .on_click(cx.listener(move |this, _, _, cx| this.choose_collection(id.clone(), cx)))
+        });
+        let grid = if items.is_empty() {
+            div()
+                .flex_1()
+                .min_h_0()
+                .p_4()
+                .text_sm()
+                .text_color(rgb(MUTED))
+                .child(error.unwrap_or_else(|| {
+                    if self.view.stickers.collection() == Some(collection) {
+                        "No stickers in this collection".into()
+                    } else {
+                        "Loading stickers…".into()
+                    }
+                }))
+                .into_any_element()
+        } else {
+            let current = current.clone();
+            let count = items.len().div_ceil(4);
+            uniform_list(
+                SharedString::from(format!("sticker-grid-{collection}")),
+                count,
+                cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                    range
+                        .map(|row| {
+                            this.sticker_grid_row(
+                                &items[row * 4..(row * 4 + 4).min(items.len())],
+                                &current,
+                                row,
+                                cx,
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .track_scroll(&self.stickers.scroll)
+            .flex_1()
+            .min_h_0()
+            .p_2()
+            .into_any_element()
+        };
+        div()
+            .mx_6()
+            .mb_2()
+            .h(px(330.))
+            .max_h(relative(0.5))
+            .rounded_lg()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child("Stickers")
+                    .child(
+                        Button::new("sticker-close")
+                            .icon(gpui_kit::assets::IconName::X)
+                            .ghost()
+                            .tooltip("Close stickers")
+                            .accessibility_label("Close stickers")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.stickers.close();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id("sticker-tabs")
+                    .px_3()
+                    .flex()
+                    .gap_2()
+                    .overflow_x_scroll()
+                    .children(tabs),
+            )
+            .child(grid)
+            .into_any_element()
+    }
+    fn sticker_grid_row(
+        &self,
+        items: &[whochats::stickers::Item],
+        current: &Collection,
+        row: usize,
+        cx: &Context<Self>,
+    ) -> Div {
+        div()
+            .w_full()
+            .h(px(104.))
+            .flex()
+            .gap_2()
+            .justify_center()
+            .children(items.iter().enumerate().map(|(col, item)| {
+                let draft = item.draft(current);
+                let label = draft.label.clone();
+                let visual = self
+                    .image_key(ImageTarget::Sticker(draft.source.clone()), false)
+                    .map(|key| self.sticker_visual(&key, 68.))
+                    .unwrap_or_else(|| div().into_any_element());
+                div()
+                    .id(SharedString::from(format!(
+                        "sticker-{row}-{col}-{}",
+                        item.id
+                    )))
+                    .role(Role::Button)
+                    .aria_label(SharedString::from(label.clone()))
+                    .w(px(80.))
+                    .h(px(100.))
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(0x302d2d)))
+                    .child(visual)
+                    .child(
+                        div()
+                            .max_w(px(74.))
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(if label == "Sticker" {
+                                String::new()
+                            } else {
+                                label
+                            }),
+                    )
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.send_sticker(draft.clone(), cx)),
+                    )
+            }))
+    }
+    pub(super) fn pending_sticker(&self, draft: &StickerDraft) -> AnyElement {
+        match self.image_key(ImageTarget::Sticker(draft.source.clone()), true) {
+            Some(key) => self.sticker_visual(&key, 160.),
+            None => div().child(draft.label.clone()).into_any_element(),
+        }
+    }
+    pub(super) fn sticker_message(&self, message: &Message, cx: &mut Context<Self>) -> AnyElement {
+        let Some(key) = self.image_key(ImageTarget::Message(message.id.clone()), true) else {
+            return message_row(message, self.colors, self.message_font_weight);
+        };
+        let visual = self.sticker_visual(&key, 160.);
+        let retry = key.clone();
+        message_shell(
+            message,
+            div().flex().flex_col().gap_1().child(visual).when(
+                matches!(
+                    self.view.sticker_images.get(&key),
+                    Some(ImageLoad::Failed(_))
+                ),
+                |bubble| {
+                    bubble.child(
+                        button(
+                            SharedString::from(format!("retry-{}", message.id)),
+                            "Retry sticker",
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.command(Command::StickerImage(retry.clone()));
+                            cx.notify();
+                        })),
+                    )
+                },
+            ),
+        )
+    }
+}

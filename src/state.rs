@@ -1,0 +1,404 @@
+//! Only drafts and send recovery records live here. Settled chat history stays
+//! in the daemon's profile. State is private, atomically replaced and synced.
+use crate::stickers::{StickerDraft, StickerSource};
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
+use uuid::Uuid;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ClientState {
+    #[serde(default)]
+    pub login: Option<crate::login::Attempt>,
+    pub account: Option<String>,
+    pub selected: Option<String>,
+    pub drafts: HashMap<String, String>,
+    pub outbox: Vec<PendingSend>,
+    #[serde(default)]
+    pub sticker_drafts: HashMap<String, StickerDraft>,
+    #[serde(default)]
+    pub replies: HashMap<String, crate::replies::Draft>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct PendingSend {
+    pub key: String,
+    pub account: String,
+    pub thread: String,
+    pub content: SendContent,
+    pub stage: SendStage,
+    #[serde(default)]
+    pub message_id: Option<String>,
+    #[serde(default)]
+    pub server_id: Option<String>,
+    /// Keep a new local bubble until its exact message has appeared in history.
+    #[serde(default)]
+    pub awaiting_history: bool,
+    #[serde(default)]
+    pub dismissed: bool,
+}
+impl PendingSend {
+    pub fn new(account: &str, thread: &str, content: SendContent, key: String) -> Self {
+        Self {
+            key,
+            account: account.into(),
+            thread: thread.into(),
+            content,
+            stage: SendStage::Submitting,
+            message_id: None,
+            server_id: None,
+            awaiting_history: true,
+            dismissed: false,
+        }
+    }
+
+    pub fn matches_message(&self, message: &crate::model::Message) -> bool {
+        self.message_id.as_ref() == Some(&message.id)
+            || (message.direction == "outgoing"
+                && self
+                    .server_id
+                    .as_ref()
+                    .is_some_and(|id| message.server_id.as_ref() == Some(id)))
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SendContent {
+    Image {
+        source_id: String,
+        filename: String,
+        #[serde(default)]
+        local_path: Option<PathBuf>,
+    },
+    Text {
+        text: String,
+    },
+    Reply {
+        text: String,
+        draft: crate::replies::Draft,
+    },
+    Sticker {
+        draft: StickerDraft,
+    },
+}
+impl SendContent {
+    pub fn matches_text(&self, candidate: &str) -> bool {
+        matches!(self, Self::Text { text } | Self::Reply { text, .. } if text == candidate)
+    }
+    pub fn sticker(&self) -> Option<&StickerSource> {
+        match self {
+            Self::Sticker { draft } => Some(&draft.source),
+            Self::Text { .. } | Self::Reply { .. } | Self::Image { .. } => None,
+        }
+    }
+    pub fn body(&self, thread: &str) -> serde_json::Value {
+        match self {
+            Self::Image { source_id, .. } => {
+                serde_json::json!({"kind":"image","threadId":thread,"sourceId":source_id,"imageQuality":"standard"})
+            }
+            Self::Text { text } => {
+                serde_json::json!({"kind":"text", "threadId":thread, "text":text})
+            }
+            Self::Reply { text, draft } => {
+                serde_json::json!({"kind":"text", "threadId":thread, "text":text, "quote":draft.reference})
+            }
+            Self::Sticker { draft } => {
+                serde_json::json!({"kind":"sticker", "threadId":thread, "source":draft.source})
+            }
+        }
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub enum SendStage {
+    Submitting,
+    Pending(String),
+    Accepted,
+    Failed(String),
+    Uncertain(String),
+}
+impl SendStage {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Submitting | Self::Pending(_) => "Sending…",
+            Self::Accepted => "Sent",
+            Self::Failed(_) => "Not sent",
+            Self::Uncertain(_) => "Outcome unknown · check before sending again",
+        }
+    }
+
+    pub fn in_progress(&self) -> bool {
+        matches!(self, Self::Submitting | Self::Pending(_))
+    }
+}
+impl ClientState {
+    /// Dismissal is presentation state. Keep the original key and outcome.
+    pub fn dismiss_unsent(&mut self, key: &str) -> Result<()> {
+        let send = self
+            .outbox
+            .iter_mut()
+            .find(|send| send.key == key)
+            .context("Unknown send key")?;
+        if !matches!(send.stage, SendStage::Uncertain(_) | SendStage::Failed(_)) {
+            bail!("Only failed or uncertain sends can be dismissed");
+        }
+        send.dismissed = true;
+        Ok(())
+    }
+    pub fn load(path: &Path) -> Result<Self> {
+        let mut state: Self = match fs::read(path) {
+            Ok(bytes) => {
+                let mut value: serde_json::Value = serde_json::from_slice(&bytes)
+                    .context("Cannot read client state; the file was preserved")?;
+                // Migrate the first text-only journal without changing its keys
+                // or outcomes. Malformed files are preserved, never reset.
+                if let Some(sends) = value.get_mut("outbox").and_then(|v| v.as_array_mut()) {
+                    for send in sends {
+                        if send.get("content").is_none() {
+                            let text = send
+                                .get("text")
+                                .and_then(|v| v.as_str())
+                                .context("Invalid legacy send record")?
+                                .to_owned();
+                            send["content"] = serde_json::json!({"kind":"text", "text":text});
+                            if let Some(send) = send.as_object_mut() {
+                                send.remove("text");
+                            }
+                        }
+                    }
+                }
+                serde_json::from_value(value)
+                    .context("Cannot read client state; the file was preserved")?
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(e) => return Err(e.into()),
+        };
+        for send in &mut state.outbox {
+            if send.stage == SendStage::Submitting {
+                send.stage = SendStage::Uncertain("Client stopped during submission".into());
+            }
+        }
+        Ok(state)
+    }
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let parent = path.parent().context("State path needs a parent")?;
+        fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+        }
+        let temp = parent.join(format!(".state-{}", Uuid::new_v4()));
+        let result = (|| -> Result<()> {
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&temp)?;
+            file.write_all(&serde_json::to_vec(self)?)?;
+            file.sync_all()?;
+            fs::rename(&temp, path)?;
+            fs::File::open(parent)?.sync_all()?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(temp);
+        }
+        result
+    }
+    pub fn begin_send(
+        &mut self,
+        account: &str,
+        thread: &str,
+        text: &str,
+        key: String,
+    ) -> Result<()> {
+        self.begin_content(
+            account,
+            thread,
+            SendContent::Text { text: text.into() },
+            key,
+        )
+    }
+    pub fn begin_content(
+        &mut self,
+        account: &str,
+        thread: &str,
+        content: SendContent,
+        key: String,
+    ) -> Result<()> {
+        if self.outbox.iter().any(|s| s.key == key) {
+            bail!("Send key already exists");
+        }
+        if matches!(&content, SendContent::Text { text } | SendContent::Reply { text, .. } if text.trim().is_empty())
+        {
+            bail!("Message is empty");
+        }
+        self.outbox
+            .push(PendingSend::new(account, thread, content, key));
+        Ok(())
+    }
+    pub fn resolve(&mut self, key: &str, stage: SendStage) {
+        if let Some(send) = self.outbox.iter_mut().find(|s| s.key == key) {
+            if stage == SendStage::Accepted {
+                match &send.content {
+                    SendContent::Reply { text, draft } => {
+                        if self.replies.get(&send.thread) == Some(draft) {
+                            if self.drafts.get(&send.thread) == Some(text) {
+                                self.drafts.remove(&send.thread);
+                            }
+                            self.replies.remove(&send.thread);
+                        }
+                    }
+                    SendContent::Text { text }
+                        if self.drafts.get(&send.thread) == Some(text)
+                            && !self.replies.contains_key(&send.thread) =>
+                    {
+                        self.drafts.remove(&send.thread);
+                    }
+                    SendContent::Sticker { draft }
+                        if self
+                            .sticker_drafts
+                            .get(&send.thread)
+                            .is_some_and(|d| d.source == draft.source) =>
+                    {
+                        self.sticker_drafts.remove(&send.thread);
+                    }
+                    _ => {}
+                }
+            }
+            send.stage = stage;
+        }
+        // Keep unresolved records; successful history belongs to the backend.
+        while self.outbox.len() > 100 {
+            let Some(index) = self
+                .outbox
+                .iter()
+                .position(|s| s.stage == SendStage::Accepted)
+            else {
+                break;
+            };
+            self.outbox.remove(index);
+        }
+    }
+}
+pub fn default_path() -> Result<PathBuf> {
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .context("HOME or XDG_DATA_HOME is required")?;
+    Ok(base.join("whochats/client.json"))
+}
+
+/// Keep a single writer for this client's drafts and send journal.
+pub fn lease(path: &Path) -> Result<fs::File> {
+    let parent = path.parent().context("State path needs a parent")?;
+    fs::create_dir_all(parent)?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let lock = options.open(parent.join("client.lock"))?;
+    lock.try_lock()
+        .context("Whochats is already using this state directory")?;
+    Ok(lock)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn accepted_send_does_not_clear_a_newer_draft() {
+        let mut s = ClientState::default();
+        s.drafts.insert("chat".into(), "new draft".into());
+        s.begin_send("account", "chat", "old draft", "key".into())
+            .unwrap();
+        s.resolve("key", SendStage::Accepted);
+        assert_eq!(s.drafts["chat"], "new draft");
+    }
+    #[test]
+    fn restart_preserves_key_and_marks_inflight_send_uncertain() {
+        let path = std::env::temp_dir()
+            .join(format!("whochats-test-{}", Uuid::new_v4()))
+            .join("state.json");
+        let mut s = ClientState::default();
+        s.begin_send("account", "chat", "hello", "same-key".into())
+            .unwrap();
+        s.save(&path).unwrap();
+        let loaded = ClientState::load(&path).unwrap();
+        assert_eq!(loaded.outbox[0].key, "same-key");
+        assert!(matches!(loaded.outbox[0].stage, SendStage::Uncertain(_)));
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+    #[test]
+    fn accepted_sticker_keeps_text_draft_and_clears_only_the_matching_sticker() {
+        let source = StickerSource::Saved {
+            sticker_id: "one".into(),
+        };
+        let draft = StickerDraft {
+            source,
+            label: "Hello".into(),
+        };
+        let mut state = ClientState::default();
+        state.drafts.insert("chat".into(), "typed text".into());
+        state.sticker_drafts.insert("chat".into(), draft.clone());
+        state
+            .begin_content(
+                "account",
+                "chat",
+                SendContent::Sticker { draft },
+                "key".into(),
+            )
+            .unwrap();
+        state.resolve("key", SendStage::Accepted);
+        assert_eq!(state.drafts["chat"], "typed text");
+        assert!(!state.sticker_drafts.contains_key("chat"));
+    }
+    #[test]
+    fn dismissal_preserves_the_uncertain_journal_across_restart_and_refuses_other_states() {
+        let mut state = ClientState::default();
+        state
+            .begin_send("account", "chat", "hello", "key".into())
+            .unwrap();
+        assert!(state.dismiss_unsent("key").is_err());
+        state.resolve("key", SendStage::Uncertain("lost response".into()));
+        let original = state.outbox[0].clone();
+        state.dismiss_unsent("key").unwrap();
+        let parent = std::env::temp_dir().join(format!("whochats-dismiss-{}", Uuid::new_v4()));
+        let path = parent.join("client.json");
+        state.save(&path).unwrap();
+        let recovered = ClientState::load(&path).unwrap();
+        let mut expected = original;
+        expected.dismissed = true;
+        assert_eq!(recovered.outbox, vec![expected]);
+        state.resolve("key", SendStage::Accepted);
+        assert!(state.dismiss_unsent("key").is_err());
+        fs::remove_dir_all(parent).unwrap();
+    }
+    #[test]
+    fn legacy_journal_migration_preserves_uncertain_send_keys_and_text() {
+        let parent = std::env::temp_dir().join(format!("whochats-migrate-{}", Uuid::new_v4()));
+        fs::create_dir_all(&parent).unwrap();
+        let path = parent.join("client.json");
+        let old = serde_json::json!({"account":"account","selected":"chat","drafts":{"chat":"hello"},"outbox":[{"key":"original-key","account":"account","thread":"chat","text":"hello","stage":{"Uncertain":"lost reply"}}]});
+        fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+        let state = ClientState::load(&path).unwrap();
+        assert_eq!(state.outbox[0].key, "original-key");
+        assert!(state.outbox[0].content.matches_text("hello"));
+        assert!(matches!(state.outbox[0].stage, SendStage::Uncertain(_)));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&path).unwrap()).unwrap(),
+            old
+        );
+        fs::remove_dir_all(parent).unwrap();
+    }
+}
