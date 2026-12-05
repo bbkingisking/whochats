@@ -1020,8 +1020,10 @@ impl ChatWindow {
 impl Render for ChatWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .id("chat-window")
             .size_full()
             .flex()
+            .on_drop(cx.listener(Self::drop_photo))
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .font_family("Pretendard")

@@ -161,13 +161,6 @@ impl ChatWindow {
         };
         let account = account.id.clone();
         let thread = thread.clone();
-        let title = self
-            .view
-            .chats
-            .iter()
-            .find(|c| c.id == thread)
-            .map(|c| c.title().to_owned())
-            .unwrap_or_else(|| thread.clone());
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -194,62 +187,97 @@ impl ChatWindow {
                 if this.view.account.as_ref().is_none_or(|a| a.id != account) {
                     return;
                 }
-                let filename = path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned();
-                let owner = cx.entity().downgrade();
-                window.open_dialog(cx, move |dialog, _, _| {
-                    let owner = owner.clone();
-                    let account = account.clone();
-                    let thread = thread.clone();
-                    let path = path.clone();
-                    let filename = filename.clone();
-                    dialog
-                        .title("Send photo?")
-                        .child(format!("{filename}\nTo: {title}"))
-                        .footer(Button::new("confirm-photo").label("Send photo").on_click(
-                            move |_, window, cx| {
-                                let _ = owner.update(cx, |this, cx| {
-                                    if this.view.account.as_ref().is_none_or(|a| {
-                                        a.id != account
-                                            || !a.authenticated
-                                            || a.connection != "online"
-                                    }) {
-                                        this.notice = Some(
-                                            "WeChat is disconnected; photo was not sent".into(),
-                                        );
-                                        cx.notify();
-                                        return;
-                                    }
-                                    let key = Uuid::new_v4().to_string();
-                                    if this.command(Command::SendImage {
-                                        thread: thread.clone(),
-                                        path: path.clone(),
-                                        key: key.clone(),
-                                    }) {
-                                        this.show_submission(
-                                            PendingSend::new(
-                                                &account,
-                                                &thread,
-                                                SendContent::Image {
-                                                    source_id: String::new(),
-                                                    filename: filename.clone(),
-                                                    local_path: Some(path.clone()),
-                                                },
-                                                key,
-                                            ),
-                                            cx,
-                                        );
-                                    }
-                                });
-                                window.close_dialog(cx);
-                            },
-                        ))
-                });
+                this.confirm_photo(account, thread, path, window, cx);
             });
         })
         .detach();
+    }
+
+    pub(super) fn drop_photo(
+        &mut self,
+        paths: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Selection::Chat(thread) = &self.selection else {
+            return;
+        };
+        let Some(account) = self.view.account.as_ref() else {
+            return;
+        };
+        let [path] = paths.paths() else {
+            self.notice = Some("Drop one photo at a time".into());
+            cx.notify();
+            return;
+        };
+        self.confirm_photo(account.id.clone(), thread.clone(), path.clone(), window, cx);
+    }
+
+    fn confirm_photo(
+        &mut self,
+        account: String,
+        thread: String,
+        path: std::path::PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let title = self
+            .view
+            .chats
+            .iter()
+            .find(|c| c.id == thread)
+            .map(|c| c.title().to_owned())
+            .unwrap_or_else(|| thread.clone());
+        let filename = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let owner = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let owner = owner.clone();
+            let account = account.clone();
+            let thread = thread.clone();
+            let path = path.clone();
+            let filename = filename.clone();
+            dialog
+                .title("Send photo?")
+                .child(format!("{filename}\nTo: {title}"))
+                .footer(Button::new("confirm-photo").label("Send photo").on_click(
+                    move |_, window, cx| {
+                        let _ = owner.update(cx, |this, cx| {
+                            if this.view.account.as_ref().is_none_or(|a| {
+                                a.id != account || !a.authenticated || a.connection != "online"
+                            }) {
+                                this.notice =
+                                    Some("WeChat is disconnected; photo was not sent".into());
+                                cx.notify();
+                                return;
+                            }
+                            let key = Uuid::new_v4().to_string();
+                            if this.command(Command::SendImage {
+                                thread: thread.clone(),
+                                path: path.clone(),
+                                key: key.clone(),
+                            }) {
+                                this.show_submission(
+                                    PendingSend::new(
+                                        &account,
+                                        &thread,
+                                        SendContent::Image {
+                                            source_id: String::new(),
+                                            filename: filename.clone(),
+                                            local_path: Some(path.clone()),
+                                        },
+                                        key,
+                                    ),
+                                    cx,
+                                );
+                            }
+                        });
+                        window.close_dialog(cx);
+                    },
+                ))
+        });
     }
 }
