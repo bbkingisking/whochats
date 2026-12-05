@@ -87,6 +87,7 @@ pub struct Asset {
 }
 #[derive(Clone, Debug, Serialize, PartialEq, Eq, Hash)]
 pub enum ImageTarget {
+    Avatar(String),
     Sticker(StickerSource),
     Message(String),
     LinkThumbnail(String),
@@ -365,6 +366,11 @@ fn load_cached(
     stopped: &std::sync::atomic::AtomicBool,
     mut cache: Option<&mut cache::Cache>,
 ) -> Result<Pixels> {
+    // Avatars can change: read the backend's current copy instead of persisting
+    // an unversioned contact ID in the frontend's immutable media cache.
+    if let ImageTarget::Avatar(id) = &key.target {
+        return decode_for_key(&backend.avatar(&key.account, id)?, key);
+    }
     let identity = serde_json::to_string(&(&key.account, &key.target))?;
     if let Some(bytes) = cache
         .as_mut()
@@ -375,6 +381,7 @@ fn load_cached(
         }
     }
     let asset = match &key.target {
+        ImageTarget::Avatar(_) => unreachable!(),
         ImageTarget::Sticker(source) => sticker_asset(backend, key, source, stopped)?,
         ImageTarget::LinkThumbnail(id) => message_asset(backend, key, id, "thumbnail", stopped)?,
         ImageTarget::Message(id) => message_asset(backend, key, id, "best", stopped)?,
@@ -408,6 +415,7 @@ fn load_cached(
 }
 fn decode_for_key(bytes: &[u8], key: &ImageKey) -> Result<Pixels> {
     match key.target {
+        ImageTarget::Avatar(_) => decode_bounded(bytes, false, 96),
         ImageTarget::Photo { expanded, .. } => decode_photo(bytes, expanded),
         ImageTarget::LinkThumbnail(_) => decode_bounded(bytes, false, 320),
         _ => decode(bytes, key.animated),
@@ -581,6 +589,29 @@ mod tests {
         assert_eq!(available_asset(&assets, "best").unwrap().id, "standard");
         assert_eq!(available_asset(&assets, "standard").unwrap().id, "standard");
         assert!(available_asset(&assets[..2], "standard").is_none());
+    }
+    #[test]
+    fn avatars_use_account_scoped_backend_bytes_and_bound_decoded_size() {
+        let backend = Backend::stub(|name, args| {
+            assert_eq!(name, "avatar");
+            assert_eq!(args, json!({"account":"fixture", "id":"peer"}));
+            let mut bytes = Cursor::new(Vec::new());
+            image::DynamicImage::new_rgb8(640, 640)
+                .write_to(&mut bytes, image::ImageFormat::Png)
+                .unwrap();
+            Ok(json!(bytes.into_inner()))
+        });
+        let key = ImageKey {
+            account: "fixture".into(),
+            target: ImageTarget::Avatar("peer".into()),
+            animated: false,
+        };
+        let stopped = std::sync::atomic::AtomicBool::new(false);
+        let pixels = load(&backend, &key, &stopped).unwrap();
+        assert_eq!(pixels.frames.len(), 1);
+        assert_eq!(pixels.frames[0].buffer().dimensions(), (96, 96));
+        let missing = Backend::stub(|_, _| bail!("media_not_cached"));
+        assert!(load(&missing, &key, &stopped).is_err());
     }
     #[test]
     fn persistent_original_serves_animation_without_backend_access() {

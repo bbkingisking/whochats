@@ -614,6 +614,15 @@ impl ChatWindow {
             let owner = cx.entity().downgrade();
             let selected = matches!(&self.selection,Selection::Chat(current) if current==&id);
             let initial = chat.title().chars().next().unwrap_or('?').to_string();
+            let avatar = self
+                .image_key(
+                    whochats::stickers::ImageTarget::Avatar(chat.id.clone()),
+                    false,
+                )
+                .and_then(|key| {
+                    self.request_sticker_image(&key);
+                    self.stickers.rendered.get(&key).cloned()
+                });
             div()
                 .id(SharedString::from(format!("chat-{}", chat.id)))
                 .role(Role::Button)
@@ -641,9 +650,16 @@ impl ChatWindow {
                         .items_center()
                         .justify_center()
                         .rounded_lg()
+                        .overflow_hidden()
                         .bg(rgb(self.colors.selected_chat))
                         .text_color(rgb(self.colors.accent))
-                        .child(initial),
+                        .child(match avatar {
+                            Some(image) => img(image)
+                                .size(px(38.))
+                                .object_fit(ObjectFit::Cover)
+                                .into_any_element(),
+                            None => div().child(initial).into_any_element(),
+                        }),
                 )
                 .child(
                     div()

@@ -475,6 +475,10 @@ impl Backend {
         let request = serde_json::from_value(json!({"messageId":id,"quality":quality}))?;
         convert(self.run(self.core.media(account).transfer(request))?)
     }
+    pub fn avatar(&self, account: &str, id: &str) -> Result<Vec<u8>> {
+        test_reply!(self, "avatar", json!({"account":account,"id":id}));
+        self.run(async { Ok(self.core.contact_account(account).avatar(id).await?.bytes) })
+    }
     pub fn media_content(&self, account: &str, id: &str, preview: bool) -> Result<Vec<u8>> {
         test_reply!(
             self,
