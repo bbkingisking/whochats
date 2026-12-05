@@ -145,6 +145,8 @@ fn main() -> Result<()> {
             theme.colors.foreground = rgb(0xffffff).into();
             theme.colors.border = rgb(0x302d2d).into();
             theme.colors.input = rgb(0x211f1f).into();
+            theme.colors.caret = rgb(0xffffff).into();
+            theme.colors.selection = rgb(colors.accent).into();
             theme.colors.primary = rgb(colors.accent).into();
             theme.colors.ring = rgb(colors.accent).into();
             theme.colors.popover = rgb(0x0d0c0c).into();
