@@ -130,15 +130,6 @@ impl ChatWindow {
         let menu_account = self.view.account.as_ref().map(|account| account.id.clone());
         let list = self.chat_list.clone();
         let selected = matches!(&self.selection,Selection::Chat(current) if current==&chat.id);
-        let avatar = self
-            .image_key(
-                whochats::stickers::ImageTarget::Avatar(chat.id.clone()),
-                false,
-            )
-            .and_then(|key| {
-                self.request_sticker_image(&key);
-                self.stickers.rendered.get(&key).cloned()
-            });
         let content = div()
             .h_full()
             .id(SharedString::from(format!("chat-{}", chat.id)))
@@ -156,11 +147,8 @@ impl ChatWindow {
             }))
             .hover(|s| s.bg(rgb(0x252323)))
             .child(
-                Avatar::new()
-                    .name(chat.title().to_owned())
-                    .size(px(38.))
-                    .rounded_lg()
-                    .when_some(avatar, |avatar, image| avatar.src(image)),
+                self.contact_avatar(&chat.id, chat.title(), 38.)
+                    .rounded_lg(),
             )
             .child(
                 div()

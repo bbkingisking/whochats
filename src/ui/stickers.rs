@@ -426,11 +426,11 @@ impl ChatWindow {
             .map(ImageTarget::Sticker)
             .unwrap_or_else(|| ImageTarget::Message(message.id.clone()));
         let Some(key) = self.image_key(target, true) else {
-            return message_row(message, self.colors, self.message_font_weight);
+            return self.message_row(message, self.colors, self.message_font_weight);
         };
         let visual = self.sticker_visual(&key, 160.);
         let retry = key.clone();
-        message_shell(
+        self.message_shell(
             message,
             div().flex().flex_col().gap_1().child(visual).when(
                 matches!(

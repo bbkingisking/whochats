@@ -253,3 +253,248 @@ impl ChatWindow {
             .into_any_element()
     }
 }
+
+impl ChatWindow {
+    pub(super) fn contact_avatar(&self, id: &str, name: &str, edge: f32) -> Avatar {
+        let image = self
+            .image_key(
+                whochats::stickers::ImageTarget::Avatar(id.to_owned()),
+                false,
+            )
+            .and_then(|key| {
+                self.request_sticker_image(&key);
+                self.stickers.rendered.get(&key).cloned()
+            });
+        Avatar::new()
+            .name(name.to_owned())
+            .size(px(edge))
+            .when_some(image, |avatar, image| avatar.src(image))
+    }
+
+    fn message_avatar(&self, message: &Message) -> Avatar {
+        let Some(id) = incoming_sender(message, self.view.selected.as_deref()) else {
+            return Avatar::new().name("Contact").size_8();
+        };
+        let name = self
+            .view
+            .chats
+            .iter()
+            .find(|chat| chat.id == id)
+            .map(|chat| chat.title())
+            .unwrap_or(id);
+        self.contact_avatar(id, name, 32.)
+    }
+
+    pub(super) fn message_shell(&self, message: &Message, content: impl IntoElement) -> AnyElement {
+        self.message_component(message, content)
+    }
+
+    fn message_component(&self, message: &Message, content: impl IntoElement) -> AnyElement {
+        let outgoing = message.direction == "outgoing";
+        let hover: SharedString = format!("message-hover-{}", message.id).into();
+        let row = MessageView::new()
+            .id(SharedString::from(format!("message-{}", message.id)))
+            .role(Role::ListItem)
+            .alignment(if outgoing {
+                MessageAlignment::End
+            } else {
+                MessageAlignment::Start
+            })
+            .px_6()
+            .py_3()
+            .when(!outgoing, |row| row.avatar(self.message_avatar(message)))
+            .content(
+                MessageContent::new().child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .when(outgoing, |row| row.flex_row_reverse())
+                        .child(div().min_w_0().max_w(relative(0.78)).child(content))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .whitespace_nowrap()
+                                .invisible()
+                                .group_hover(&hover, |time| time.visible())
+                                .child(message.time()),
+                        ),
+                ),
+            );
+        div().w_full().group(hover).child(row).into_any_element()
+    }
+    pub(super) fn message_row(
+        &self,
+        message: &Message,
+        colors: Palette,
+        weight: FontWeight,
+    ) -> AnyElement {
+        self.message_row_with_thumbnail(message, colors, weight, None)
+    }
+    pub(super) fn message_row_with_thumbnail(
+        &self,
+        message: &Message,
+        colors: Palette,
+        weight: FontWeight,
+        thumbnail: Option<std::sync::Arc<RenderImage>>,
+    ) -> AnyElement {
+        let outgoing = message.direction == "outgoing";
+        if let Some(link) = message
+            .link
+            .as_ref()
+            .filter(|_| message.kind == 49 && message.recall.is_none())
+        {
+            let url = link.browser_url().map(str::to_owned);
+            let mut tile = div()
+                .id(SharedString::from(format!("shared-link-{}", message.id)))
+                .w(px(320.))
+                .max_w_full()
+                .p_4()
+                .rounded(px(14.))
+                .bg(rgb(if outgoing { colors.outgoing } else { 0x252222 }))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(link.title.clone().unwrap_or_else(|| "Shared link".into())),
+                );
+            if let Some(image) = thumbnail {
+                tile = tile.child(
+                    img(image)
+                        .w_full()
+                        .h(px(160.))
+                        .object_fit(ObjectFit::Contain),
+                );
+            }
+            if let Some(description) = &link.description {
+                tile = tile.child(div().text_sm().child(description.clone()));
+            }
+            let brand = (message.app_message_type == Some(5))
+                .then(|| link.site_brand())
+                .flatten();
+            if url.is_some() || brand.is_some() {
+                let mut footer = div().flex().items_center().justify_between().gap_2();
+                if url.is_some() {
+                    footer = footer.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("Open in browser ↗"),
+                    );
+                }
+                if let Some((name, icon)) = brand {
+                    footer = footer.child(
+                        div()
+                            .ml_auto()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(img(icon).w(px(16.)).h(px(16.)))
+                            .child(div().text_xs().text_color(rgb(MUTED)).child(name)),
+                    );
+                }
+                tile = tile.child(footer);
+            }
+            if let Some(url) = url {
+                tile = tile.cursor_pointer().on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    cx.open_url(&url);
+                });
+            }
+            return self.message_shell(message, tile);
+        }
+        self.message_component(
+            message,
+            Bubble::new()
+                .max_w_full()
+                .with_variant(if outgoing {
+                    BubbleVariant::Tinted
+                } else {
+                    BubbleVariant::Secondary
+                })
+                .content(
+                    BubbleContent::new()
+                        .bg(rgb(if outgoing { colors.outgoing } else { 0x252222 }))
+                        .text_color(rgb(TEXT))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .when_some(message.quote.as_ref(), |bubble, quote| {
+                            bubble.child(quote_block(
+                                quote.sender(),
+                                quote.excerpt(),
+                                colors.accent,
+                            ))
+                        })
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(weight)
+                                .line_height(px(22.))
+                                .child(message.display_body()),
+                        ),
+                ),
+        )
+    }
+}
+
+fn incoming_sender<'a>(message: &'a Message, thread: Option<&'a str>) -> Option<&'a str> {
+    if message.direction == "outgoing" {
+        return None;
+    }
+    message
+        .sender_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .or_else(|| {
+            // A direct chat identifies its incoming sender; a group identifies only the room.
+            thread.filter(|id| !id.ends_with("@chatroom"))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Message, incoming_sender};
+
+    fn message(direction: &str, sender: Option<&str>) -> Message {
+        serde_json::from_value(serde_json::json!({
+            "id": "message", "type": 1, "direction": direction, "senderId": sender
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn direct_chat_can_supply_a_missing_sender_identity() {
+        assert_eq!(
+            incoming_sender(&message("incoming", None), Some("peer")),
+            Some("peer")
+        );
+    }
+
+    #[test]
+    fn group_avatar_uses_the_speaker_and_never_the_room() {
+        assert_eq!(
+            incoming_sender(&message("incoming", Some("member")), Some("room@chatroom")),
+            Some("member")
+        );
+        assert_eq!(
+            incoming_sender(&message("incoming", None), Some("room@chatroom")),
+            None
+        );
+    }
+
+    #[test]
+    fn outgoing_messages_have_no_avatar_identity() {
+        assert_eq!(
+            incoming_sender(&message("outgoing", Some("me")), Some("peer")),
+            None
+        );
+    }
+}

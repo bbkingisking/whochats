@@ -813,15 +813,6 @@ impl ChatWindow {
                 move |index, _, cx| {
                     view.update(cx, |this, cx| match rows.get(index) {
                         Some(Row::Message(message)) => {
-                            let mut displayed = message.clone();
-                            if let Some(sender) = message.sender_id.as_deref() {
-                                if let Some(chat) =
-                                    this.view.chats.iter().find(|chat| chat.id == sender)
-                                {
-                                    displayed.sender_id = Some(chat.title().to_owned());
-                                }
-                            }
-                            let message = &displayed;
                             let bubble = if message.is_sticker() {
                                 this.sticker_message(message, cx)
                             } else if message.kind == 3 {
@@ -834,7 +825,7 @@ impl ChatWindow {
                             {
                                 this.link_message(message)
                             } else {
-                                message_row(message, this.colors, this.message_font_weight)
+                                this.message_row(message, this.colors, this.message_font_weight)
                             };
                             this.message_menu(message, bubble, cx)
                         }
@@ -1021,162 +1012,6 @@ fn empty_state(title: &str, description: &str) -> EmptyState {
         EmptyHeader::new()
             .title(EmptyTitle::new().child(title.to_owned()))
             .description(EmptyDescription::new().child(description.to_owned())),
-    )
-}
-
-fn message_shell(message: &Message, content: impl IntoElement) -> AnyElement {
-    message_component(message, content)
-}
-
-fn message_component(message: &Message, content: impl IntoElement) -> AnyElement {
-    let outgoing = message.direction == "outgoing";
-    let sender = if outgoing {
-        "You"
-    } else {
-        message.sender_id.as_deref().unwrap_or("Contact")
-    };
-    let hover: SharedString = format!("message-hover-{}", message.id).into();
-    let row = MessageView::new()
-        .id(SharedString::from(format!("message-{}", message.id)))
-        .role(Role::ListItem)
-        .alignment(if outgoing {
-            MessageAlignment::End
-        } else {
-            MessageAlignment::Start
-        })
-        .px_6()
-        .py_3()
-        .when(!outgoing, |row| {
-            row.avatar(Avatar::new().name(sender.to_owned()).size_8())
-        })
-        .content(
-            MessageContent::new().child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .when(outgoing, |row| row.flex_row_reverse())
-                    .child(div().min_w_0().max_w(relative(0.78)).child(content))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .whitespace_nowrap()
-                            .invisible()
-                            .group_hover(&hover, |time| time.visible())
-                            .child(message.time()),
-                    ),
-            ),
-        );
-    div().w_full().group(hover).child(row).into_any_element()
-}
-fn message_row(message: &Message, colors: Palette, weight: FontWeight) -> AnyElement {
-    message_row_with_thumbnail(message, colors, weight, None)
-}
-fn message_row_with_thumbnail(
-    message: &Message,
-    colors: Palette,
-    weight: FontWeight,
-    thumbnail: Option<std::sync::Arc<RenderImage>>,
-) -> AnyElement {
-    let outgoing = message.direction == "outgoing";
-    if let Some(link) = message
-        .link
-        .as_ref()
-        .filter(|_| message.kind == 49 && message.recall.is_none())
-    {
-        let url = link.browser_url().map(str::to_owned);
-        let mut tile = div()
-            .id(SharedString::from(format!("shared-link-{}", message.id)))
-            .w(px(320.))
-            .max_w_full()
-            .p_4()
-            .rounded(px(14.))
-            .bg(rgb(if outgoing { colors.outgoing } else { 0x252222 }))
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(link.title.clone().unwrap_or_else(|| "Shared link".into())),
-            );
-        if let Some(image) = thumbnail {
-            tile = tile.child(
-                img(image)
-                    .w_full()
-                    .h(px(160.))
-                    .object_fit(ObjectFit::Contain),
-            );
-        }
-        if let Some(description) = &link.description {
-            tile = tile.child(div().text_sm().child(description.clone()));
-        }
-        let brand = (message.app_message_type == Some(5))
-            .then(|| link.site_brand())
-            .flatten();
-        if url.is_some() || brand.is_some() {
-            let mut footer = div().flex().items_center().justify_between().gap_2();
-            if url.is_some() {
-                footer = footer.child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(MUTED))
-                        .child("Open in browser ↗"),
-                );
-            }
-            if let Some((name, icon)) = brand {
-                footer = footer.child(
-                    div()
-                        .ml_auto()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(img(icon).w(px(16.)).h(px(16.)))
-                        .child(div().text_xs().text_color(rgb(MUTED)).child(name)),
-                );
-            }
-            tile = tile.child(footer);
-        }
-        if let Some(url) = url {
-            tile = tile.cursor_pointer().on_click(move |_, _, cx| {
-                cx.stop_propagation();
-                cx.open_url(&url);
-            });
-        }
-        return message_shell(message, tile);
-    }
-    message_component(
-        message,
-        Bubble::new()
-            .max_w_full()
-            .with_variant(if outgoing {
-                BubbleVariant::Tinted
-            } else {
-                BubbleVariant::Secondary
-            })
-            .content(
-                BubbleContent::new()
-                    .bg(rgb(if outgoing { colors.outgoing } else { 0x252222 }))
-                    .text_color(rgb(TEXT))
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .when_some(message.quote.as_ref(), |bubble, quote| {
-                        bubble.child(quote_block(quote.sender(), quote.excerpt(), colors.accent))
-                    })
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(weight)
-                            .line_height(px(22.))
-                            .child(message.display_body()),
-                    ),
-            ),
     )
 }
 

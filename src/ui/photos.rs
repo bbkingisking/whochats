@@ -13,13 +13,13 @@ impl ChatWindow {
                 self.request_sticker_image(&key);
                 self.stickers.rendered.get(&key).cloned()
             });
-        message_row_with_thumbnail(message, self.colors, self.message_font_weight, thumbnail)
+        self.message_row_with_thumbnail(message, self.colors, self.message_font_weight, thumbnail)
     }
 
     pub(super) fn video_message(&self, message: &Message, cx: &mut Context<Self>) -> AnyElement {
         let Some(key) = self.image_key(ImageTarget::VideoThumbnail(message.id.clone()), false)
         else {
-            return message_row(message, self.colors, self.message_font_weight);
+            return self.message_row(message, self.colors, self.message_font_weight);
         };
         self.request_sticker_image(&key);
         let opening = self.view.opening_videos.contains(&key);
@@ -75,7 +75,7 @@ impl ChatWindow {
                 this.command(Command::StickerImage(key.clone()));
                 cx.notify();
             }));
-        message_shell(message, content)
+        self.message_shell(message, content)
     }
 
     pub(super) fn photo_message(&self, message: &Message, cx: &mut Context<Self>) -> AnyElement {
@@ -86,7 +86,7 @@ impl ChatWindow {
             },
             false,
         ) else {
-            return message_row(message, self.colors, self.message_font_weight);
+            return self.message_row(message, self.colors, self.message_font_weight);
         };
         self.request_sticker_image(&key);
         let failed = matches!(
@@ -156,7 +156,7 @@ impl ChatWindow {
                 this.command(Command::StickerImage(key.clone()));
                 cx.notify();
             }));
-        message_shell(message, content)
+        self.message_shell(message, content)
     }
 
     pub(super) fn finish_photo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
