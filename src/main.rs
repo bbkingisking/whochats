@@ -1,5 +1,7 @@
 mod appearance;
 mod assets;
+#[cfg(target_os = "linux")]
+mod tray;
 mod ui;
 use anyhow::Result;
 use clap::Parser;
@@ -108,9 +110,23 @@ fn main() -> Result<()> {
         state_file,
         account: args.account,
     })?;
+    #[cfg(target_os = "linux")]
+    let _tray = match tray::Service::start() {
+        Ok(service) => Some(service),
+        Err(error) => {
+            eprintln!("Could not start Whochats tray: {error:#}");
+            None
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let unread = _tray.as_ref().map(tray::Service::unread);
     let application = gpui_kit::application().with_assets(assets::Assets);
     application.run(move |cx| {
         gpui_kit::init(cx);
+        #[cfg(target_os = "linux")]
+        if let Some(unread) = unread {
+            cx.set_global(unread);
+        }
         cx.set_app_identity("org.whochats", "Whochats");
         Theme::change(ThemeMode::Dark, None, cx);
         let theme = Theme::global_mut(cx);

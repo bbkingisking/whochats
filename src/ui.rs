@@ -213,6 +213,10 @@ impl ChatWindow {
         }
     }
     fn apply(&mut self, snapshot: Snapshot, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "linux")]
+        if let Some(unread) = cx.try_global::<crate::tray::Unread>() {
+            unread.update(&snapshot.chats);
+        }
         let changed_qr = match (&self.view.login.qr, &snapshot.login.qr) {
             (Some(old), Some(new)) => !std::sync::Arc::ptr_eq(old, new),
             (None, None) => false,

@@ -1,0 +1,26 @@
+{
+  "bootstrap": {
+    "name": "Bootstrap (current)",
+    "source": "https://github.com/twbs/icons/blob/main/icons/wechat.svg",
+    "license": "MIT",
+    "preview_modification": "Monochrome fill set to #ebdbb2; Papirus unchanged."
+  },
+  "simple-icons": {
+    "name": "Simple Icons",
+    "source": "https://github.com/simple-icons/simple-icons/blob/develop/icons/wechat.svg",
+    "license": "CC0-1.0",
+    "preview_modification": "Monochrome fill set to #ebdbb2; Papirus unchanged."
+  },
+  "remix": {
+    "name": "Remix Icon",
+    "source": "https://github.com/Remix-Design/RemixIcon/blob/master/icons/Logos/wechat-fill.svg",
+    "license": "See upstream license",
+    "preview_modification": "Monochrome fill set to #ebdbb2; Papirus unchanged."
+  },
+  "papirus": {
+    "name": "Papirus",
+    "source": "https://github.com/PapirusDevelopmentTeam/papirus-icon-theme/blob/master/Papirus/64x64/apps/wechat.svg",
+    "license": "GPL-3.0",
+    "preview_modification": "Monochrome fill set to #ebdbb2; Papirus unchanged."
+  }
+}
