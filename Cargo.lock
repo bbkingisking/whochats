@@ -5611,6 +5611,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
 
 [[package]]
+name = "pinyin"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e225f595052d9c46045755be4b8d7950b6d9f3c33e0c0b74ba58f11bbfa8c64b"
+
+[[package]]
 name = "piper"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8346,8 +8352,8 @@ dependencies = [
 
 [[package]]
 name = "wechat-api"
-version = "3.9.0"
-source = "git+https://github.com/thisnick/agent-wechat?rev=f0a02da6c19bb121d4cc8bf899152a8e1ff9b411#f0a02da6c19bb121d4cc8bf899152a8e1ff9b411"
+version = "3.10.0"
+source = "git+https://github.com/thisnick/agent-wechat?rev=d770a28272e854a60f7a673b5096e594aac84064#d770a28272e854a60f7a673b5096e594aac84064"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -8365,6 +8371,7 @@ dependencies = [
  "ts-rs",
  "wechat-calls",
  "wechat-core",
+ "wechat-error",
  "wechat-platform",
  "wechat-profile",
  "wechat-store",
@@ -8372,8 +8379,8 @@ dependencies = [
 
 [[package]]
 name = "wechat-call-contracts"
-version = "3.9.0"
-source = "git+https://github.com/thisnick/agent-wechat?rev=f0a02da6c19bb121d4cc8bf899152a8e1ff9b411#f0a02da6c19bb121d4cc8bf899152a8e1ff9b411"
+version = "3.10.0"
+source = "git+https://github.com/thisnick/agent-wechat?rev=d770a28272e854a60f7a673b5096e594aac84064#d770a28272e854a60f7a673b5096e594aac84064"
 dependencies = [
  "schemars",
  "serde",
@@ -8383,8 +8390,8 @@ dependencies = [
 
 [[package]]
 name = "wechat-calls"
-version = "3.9.0"
-source = "git+https://github.com/thisnick/agent-wechat?rev=f0a02da6c19bb121d4cc8bf899152a8e1ff9b411#f0a02da6c19bb121d4cc8bf899152a8e1ff9b411"
+version = "3.10.0"
+source = "git+https://github.com/thisnick/agent-wechat?rev=d770a28272e854a60f7a673b5096e594aac84064#d770a28272e854a60f7a673b5096e594aac84064"
 dependencies = [
  "anyhow",
  "opusic-c",
@@ -8395,17 +8402,21 @@ dependencies = [
 
 [[package]]
 name = "wechat-core"
-version = "3.9.0"
-source = "git+https://github.com/thisnick/agent-wechat?rev=f0a02da6c19bb121d4cc8bf899152a8e1ff9b411#f0a02da6c19bb121d4cc8bf899152a8e1ff9b411"
+version = "3.10.0"
+source = "git+https://github.com/thisnick/agent-wechat?rev=d770a28272e854a60f7a673b5096e594aac84064#d770a28272e854a60f7a673b5096e594aac84064"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
  "chrono",
+ "crc32fast",
+ "flate2",
  "image",
  "jpeg-decoder",
  "libc",
  "md-5",
  "openssl",
+ "pinyin",
+ "quick-xml 0.38.4",
  "roxmltree 0.21.2",
  "schemars",
  "serde",
@@ -8417,6 +8428,7 @@ dependencies = [
  "uuid",
  "wechat-call-contracts",
  "wechat-calls",
+ "wechat-error",
  "wechat-media",
  "wechat-platform",
  "wechat-profile",
@@ -8426,9 +8438,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "wechat-error"
+version = "3.10.0"
+source = "git+https://github.com/thisnick/agent-wechat?rev=d770a28272e854a60f7a673b5096e594aac84064#d770a28272e854a60f7a673b5096e594aac84064"
+dependencies = [
+ "anyhow",
+]
+
+[[package]]
 name = "wechat-media"
-version = "3.9.0"
-source = "git+https://github.com/thisnick/agent-wechat?rev=f0a02da6c19bb121d4cc8bf899152a8e1ff9b411#f0a02da6c19bb121d4cc8bf899152a8e1ff9b411"
+version = "3.10.0"
+source = "git+https://github.com/thisnick/agent-wechat?rev=d770a28272e854a60f7a673b5096e594aac84064#d770a28272e854a60f7a673b5096e594aac84064"
 dependencies = [
  "anyhow",
  "gif 0.14.2",
@@ -8446,8 +8466,8 @@ dependencies = [
 
 [[package]]
 name = "wechat-platform"
-version = "3.9.0"
-source = "git+https://github.com/thisnick/agent-wechat?rev=f0a02da6c19bb121d4cc8bf899152a8e1ff9b411#f0a02da6c19bb121d4cc8bf899152a8e1ff9b411"
+version = "3.10.0"
+source = "git+https://github.com/thisnick/agent-wechat?rev=d770a28272e854a60f7a673b5096e594aac84064#d770a28272e854a60f7a673b5096e594aac84064"
 dependencies = [
  "libc",
  "tempfile",
@@ -8456,8 +8476,8 @@ dependencies = [
 
 [[package]]
 name = "wechat-profile"
-version = "3.9.0"
-source = "git+https://github.com/thisnick/agent-wechat?rev=f0a02da6c19bb121d4cc8bf899152a8e1ff9b411#f0a02da6c19bb121d4cc8bf899152a8e1ff9b411"
+version = "3.10.0"
+source = "git+https://github.com/thisnick/agent-wechat?rev=d770a28272e854a60f7a673b5096e594aac84064#d770a28272e854a60f7a673b5096e594aac84064"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -8486,8 +8506,8 @@ dependencies = [
 
 [[package]]
 name = "wechat-protocol"
-version = "3.9.0"
-source = "git+https://github.com/thisnick/agent-wechat?rev=f0a02da6c19bb121d4cc8bf899152a8e1ff9b411#f0a02da6c19bb121d4cc8bf899152a8e1ff9b411"
+version = "3.10.0"
+source = "git+https://github.com/thisnick/agent-wechat?rev=d770a28272e854a60f7a673b5096e594aac84064#d770a28272e854a60f7a673b5096e594aac84064"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -8507,6 +8527,7 @@ dependencies = [
  "p256",
  "pkcs8",
  "poly1305",
+ "quick-xml 0.38.4",
  "rand_core 0.6.4",
  "reqwest",
  "roxmltree 0.21.2",
@@ -8524,8 +8545,8 @@ dependencies = [
 
 [[package]]
 name = "wechat-simulator"
-version = "3.9.0"
-source = "git+https://github.com/thisnick/agent-wechat?rev=f0a02da6c19bb121d4cc8bf899152a8e1ff9b411#f0a02da6c19bb121d4cc8bf899152a8e1ff9b411"
+version = "3.10.0"
+source = "git+https://github.com/thisnick/agent-wechat?rev=d770a28272e854a60f7a673b5096e594aac84064#d770a28272e854a60f7a673b5096e594aac84064"
 dependencies = [
  "anyhow",
  "axum",
@@ -8533,6 +8554,7 @@ dependencies = [
  "clap",
  "fs2",
  "image",
+ "pinyin",
  "qrcodegen",
  "reqwest",
  "rusqlite",
@@ -8552,8 +8574,8 @@ dependencies = [
 
 [[package]]
 name = "wechat-store"
-version = "3.9.0"
-source = "git+https://github.com/thisnick/agent-wechat?rev=f0a02da6c19bb121d4cc8bf899152a8e1ff9b411#f0a02da6c19bb121d4cc8bf899152a8e1ff9b411"
+version = "3.10.0"
+source = "git+https://github.com/thisnick/agent-wechat?rev=d770a28272e854a60f7a673b5096e594aac84064#d770a28272e854a60f7a673b5096e594aac84064"
 dependencies = [
  "anyhow",
  "chrono",
@@ -8569,6 +8591,7 @@ dependencies = [
  "tempfile",
  "ts-rs",
  "uuid",
+ "wechat-error",
  "wechat-media",
  "wechat-platform",
  "zeroize",

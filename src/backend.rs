@@ -5,6 +5,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::{
     future::Future,
+    io::{Cursor, Read},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -336,7 +337,7 @@ impl Backend {
                     .downcast_ref::<rusqlite::Error>()
                     .is_some_and(|e| matches!(e, rusqlite::Error::QueryReturnedNoRows)) =>
             {
-                convert(self.core.media_job_by_key(account, key)?)
+                convert(self.core.media(account).job_by_key(key)?)
             }
             Err(error) => Err(error),
         }
@@ -345,7 +346,7 @@ impl Backend {
         test_reply!(self, "job", json!({"account":account,"id":id}));
         self.active()?;
         let _entered = self.runtime.enter();
-        convert(self.core.media_job(account, id)?)
+        convert(self.core.media(account).job(id)?)
     }
     pub fn upload_image(&self, account: &str, bytes: Vec<u8>, mime: &str) -> Result<Value> {
         test_reply!(
@@ -353,22 +354,17 @@ impl Backend {
             "upload_image",
             json!({"account":account,"bytes":bytes,"mime":mime})
         );
-        self.active()?;
-        let _entered = self.runtime.enter();
-        let _entered = self.runtime.enter();
-        Ok(serde_json::to_value(
-            self.core.upload_source(account, "photo", mime, &bytes)?,
-        )?)
-    }
-    pub fn collections<T: DeserializeOwned>(&self, account: &str) -> Result<T> {
-        test_reply!(self, "collections", json!({"account":account}));
-        let a = account.to_owned();
         convert(
             self.run(
                 self.core
-                    .read(account, move |core| core.sticker_collections(&a)),
+                    .media(account)
+                    .upload("photo", mime, Cursor::new(bytes)),
             )?,
         )
+    }
+    pub fn collections<T: DeserializeOwned>(&self, account: &str) -> Result<T> {
+        test_reply!(self, "collections", json!({"account":account}));
+        self.run(async { convert(self.core.stickers(account)?.collections().await?) })
     }
     pub fn sticker_items<T: DeserializeOwned>(
         &self,
@@ -462,21 +458,11 @@ impl Backend {
     }
     pub fn media_asset<T: DeserializeOwned>(&self, account: &str, id: &str) -> Result<T> {
         test_reply!(self, "media_asset", json!({"account":account,"id":id}));
-        let a = account.to_owned();
-        let id = id.to_owned();
-        convert(
-            self.run(
-                self.core
-                    .read(account, move |core| core.media_asset(&a, &id)),
-            )?,
-        )
+        convert(self.run(self.core.media(account).asset(id))?)
     }
     pub fn message_media<T: DeserializeOwned>(&self, account: &str, id: &str) -> Result<T> {
         test_reply!(self, "message_media", json!({"account":account,"id":id}));
-        let rows = self.run(
-            self.core
-                .media_assets_concurrent(account, vec![id.to_owned()]),
-        )?;
+        let rows = self.run(self.core.media(account).assets(vec![id.to_owned()]))?;
         let (_, assets) = rows.into_iter().next().context("Missing message media")?;
         convert(json!({"items":assets?}))
     }
@@ -487,15 +473,7 @@ impl Backend {
             json!({"account":account,"id":id,"quality":quality})
         );
         let request = serde_json::from_value(json!({"messageId":id,"quality":quality}))?;
-        self.run(async {
-            let _guard = self.core.lock_account(account).await?;
-            let core = self.core.clone();
-            let a = account.to_owned();
-            convert(
-                tokio::task::spawn_blocking(move || core.start_media_transfer(&a, request))
-                    .await??,
-            )
-        })
+        convert(self.run(self.core.media(account).transfer(request))?)
     }
     pub fn media_content(&self, account: &str, id: &str, preview: bool) -> Result<Vec<u8>> {
         test_reply!(
@@ -504,19 +482,17 @@ impl Backend {
             json!({"account":account,"id":id,"preview":preview})
         );
         self.run(async {
-            let _guard = self.core.lock_account(account).await?;
-            let core = self.core.clone();
-            let a = account.to_owned();
-            let id = id.to_owned();
-            Ok(tokio::task::spawn_blocking(move || {
-                if preview {
-                    core.media_preview_content(&a, &id)
-                } else {
-                    core.media_content(&a, &id)
-                }
+            let media = self.core.media(account);
+            if preview {
+                return Ok(media.preview(id).await?.0.bytes);
+            }
+            let (mut content, _) = media.content(id, |_, _| None).await?;
+            tokio::task::spawn_blocking(move || {
+                let mut bytes = Vec::new();
+                content.body.read_to_end(&mut bytes)?;
+                Ok(bytes)
             })
-            .await??
-            .bytes)
+            .await?
         })
     }
 }
