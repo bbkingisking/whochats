@@ -8827,7 +8827,6 @@ dependencies = [
  "image",
  "jiff",
  "ksni",
- "reqwest",
  "resvg 0.46.0",
  "rusqlite",
  "serde",
@@ -8837,7 +8836,6 @@ dependencies = [
  "uuid",
  "wechat-core",
  "wechat-platform",
- "wechat-protocol",
  "wechat-simulator",
  "wechat-store",
 ]
