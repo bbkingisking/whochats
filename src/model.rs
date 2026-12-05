@@ -62,6 +62,8 @@ pub struct Message {
     pub sender_id: Option<String>,
     #[serde(rename = "type")]
     pub kind: i64,
+    #[serde(default)]
+    pub app_message_type: Option<i64>,
 }
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -121,6 +123,11 @@ impl Quote {
     }
 }
 impl Message {
+    pub fn is_sticker(&self) -> bool {
+        self.recall.is_none()
+            && (self.kind == 47 || (self.kind == 49 && self.app_message_type == Some(8)))
+    }
+
     pub fn copy_text(&self) -> Option<&str> {
         ((self.kind == 1 || (self.kind == 49 && (self.quote.is_some() || self.link.is_some())))
             && self.recall.is_none()
@@ -142,6 +149,9 @@ impl Message {
         })
     }
     pub fn display_body(&self) -> String {
+        if self.is_sticker() {
+            return "Sticker".into();
+        }
         if self.kind == 49 && self.recall.is_none() && self.link.is_some() {
             return self.body.clone();
         }
@@ -228,6 +238,7 @@ mod tests {
             direction: "incoming".into(),
             sender_id: None,
             kind: 1,
+            app_message_type: None,
         }
     }
     #[test]
@@ -275,6 +286,26 @@ mod tests {
         assert!(m.link.as_ref().unwrap().browser_url().is_none());
         m.recall = Some(serde_json::json!({"status":"recalled"}));
         assert!(!m.display_body().contains("https://"));
+    }
+    #[test]
+    fn shared_stickers_use_the_sticker_renderer_without_classifying_other_cards() {
+        for (kind, subtype, expected) in [
+            (47, None, true),
+            (49, Some(8), true),
+            (49, Some(6), false),
+            (49, None, false),
+        ] {
+            let mut m: Message = serde_json::from_value(serde_json::json!({
+                "id":"shared", "type":kind, "appMessageType":subtype
+            }))
+            .unwrap();
+            assert_eq!(m.is_sticker(), expected);
+            if expected {
+                assert_eq!(m.display_body(), "Sticker");
+            }
+            m.recall = Some(serde_json::json!({"status":"recalled"}));
+            assert!(!m.is_sticker());
+        }
     }
     #[test]
     fn unsupported_content_never_leaks_raw_protocol_xml_into_the_timeline() {

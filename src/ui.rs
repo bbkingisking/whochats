@@ -864,7 +864,7 @@ impl ChatWindow {
                 move |index, _, cx| {
                     view.update(cx, |this, cx| match rows.get(index) {
                         Some(Row::Message(message)) => {
-                            let bubble = if message.kind == 47 {
+                            let bubble = if message.is_sticker() {
                                 this.sticker_message(message, cx)
                             } else if message.kind == 3 {
                                 this.photo_message(message, cx)
