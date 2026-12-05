@@ -401,7 +401,9 @@ fn load_cached(
     if let ImageTarget::Avatar(id) = &key.target {
         return decode_for_key(&backend.avatar(&key.account, id)?, key);
     }
-    let identity = serde_json::to_string(&(&key.account, &key.target))?;
+    // Account and message IDs can recur in other stores, especially simulator
+    // workspaces. Scope references to the store's persistent identity.
+    let identity = serde_json::to_string(&(backend.cache_namespace(), &key.account, &key.target))?;
     if let Some(bytes) = cache
         .as_mut()
         .and_then(|cache| cache.read(&identity).ok().flatten())
@@ -426,7 +428,13 @@ fn load_cached(
         )?,
     };
     let preview = asset.content_type.as_deref() == Some("image/x-wxgf") && asset.preview.is_some();
-    let asset_identity = serde_json::to_string(&("asset", &key.account, &asset.id, preview))?;
+    let asset_identity = serde_json::to_string(&(
+        backend.cache_namespace(),
+        "asset",
+        &key.account,
+        &asset.id,
+        preview,
+    ))?;
     let cached = cache
         .as_mut()
         .and_then(|cache| cache.read(&asset_identity).ok().flatten());
@@ -658,9 +666,10 @@ mod tests {
             }),
             animated: false,
         };
-        let identity = serde_json::to_string(&(&key.account, &key.target)).unwrap();
-        cache.write(&identity, &gif()).unwrap();
         let backend = Backend::stub(|name, _| panic!("Cache hit called backend: {name}"));
+        let identity =
+            serde_json::to_string(&(backend.cache_namespace(), &key.account, &key.target)).unwrap();
+        cache.write(&identity, &gif()).unwrap();
         let stopped = std::sync::atomic::AtomicBool::new(false);
         assert_eq!(
             load_cached(&backend, &key, &stopped, Some(&mut cache))
@@ -716,6 +725,49 @@ mod tests {
         let offline = Backend::stub(|name, _| panic!("Cached thumbnail requested backend: {name}"));
         assert!(load_cached(&offline, &key, &stopped, Some(&mut cache)).is_ok());
     }
+    #[test]
+    fn thumbnail_cache_ignores_legacy_and_other_store_references() {
+        let backend = Backend::stub(|name, _| match name {
+            "message_media" => Ok(json!({"items": [
+                {"id":"thumb", "state":"available", "variant":"thumbnail", "contentType":"image/jpeg"}
+            ]})),
+            "media_content" => Ok(json!(
+                include_bytes!("../fixtures/shared-links/xiaohongshu.jpg").as_slice()
+            )),
+            _ => panic!("Unexpected thumbnail request: {name}"),
+        });
+        let key = ImageKey {
+            account: "preview".into(),
+            target: ImageTarget::LinkThumbnail("card".into()),
+            animated: false,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let mut cache = cache::Cache::open(&directory.path().join("images.sqlite3")).unwrap();
+        // Both lookup stages used to trust references from unrelated workspaces.
+        for identity in [
+            serde_json::to_string(&(&key.account, &key.target)).unwrap(),
+            serde_json::to_string(&("asset", &key.account, "thumb", false)).unwrap(),
+            serde_json::to_string(&("other-store", &key.account, &key.target)).unwrap(),
+            serde_json::to_string(&("other-store", "asset", &key.account, "thumb", false)).unwrap(),
+        ] {
+            cache.write(&identity, &gif()).unwrap();
+        }
+        let stopped = std::sync::atomic::AtomicBool::new(false);
+        let actual = load_cached(&backend, &key, &stopped, Some(&mut cache)).unwrap();
+        let expected = decode_for_key(
+            include_bytes!("../fixtures/shared-links/xiaohongshu.jpg"),
+            &key,
+        )
+        .unwrap();
+        assert_eq!(actual.frames[0].buffer(), expected.frames[0].buffer());
+        let identity =
+            serde_json::to_string(&(backend.cache_namespace(), &key.account, &key.target)).unwrap();
+        assert_eq!(
+            cache.read(&identity).unwrap().unwrap(),
+            include_bytes!("../fixtures/shared-links/xiaohongshu.jpg")
+        );
+    }
+
     #[test]
     fn missing_link_thumbnail_does_not_start_a_download() {
         let backend = Backend::stub(|name, _| match name {

@@ -74,6 +74,15 @@ pub struct LinkCard {
     pub source_name: Option<String>,
 }
 impl LinkCard {
+    pub fn site_brand(&self) -> Option<(&'static str, &'static str)> {
+        let url = url::Url::parse(self.browser_url()?).ok()?;
+        let host = url.host_str()?;
+        ["xiaohongshu.com", "xhslink.com"]
+            .iter()
+            .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
+            .then_some(("小红书", "icons/xiaohongshu.png"))
+    }
+
     pub fn browser_url(&self) -> Option<&str> {
         self.url.as_deref().filter(|url| {
             (url.starts_with("https://") || url.starts_with("http://"))
@@ -133,6 +142,13 @@ impl Message {
             && self.recall.is_none()
             && !self.body.is_empty())
         .then_some(self.body.as_str())
+    }
+
+    pub fn copy_url(&self) -> Option<&str> {
+        if self.kind != 49 || self.app_message_type != Some(5) || self.recall.is_some() {
+            return None;
+        }
+        self.link.as_ref()?.browser_url()
     }
 
     pub fn reply_reference(&self) -> Option<crate::replies::Reference> {
@@ -287,6 +303,39 @@ mod tests {
         m.recall = Some(serde_json::json!({"status":"recalled"}));
         assert!(!m.display_body().contains("https://"));
     }
+    #[test]
+    fn copy_url_requires_an_active_subtype_five_card_and_preserves_query() {
+        let request: Value =
+            serde_json::from_str(include_str!("../fixtures/shared-links/xiaohongshu.json"))
+                .unwrap();
+        let mut message: Message = serde_json::from_value(serde_json::json!({
+            "id": "share", "type": 49, "appMessageType": 5,
+            "link": {"url": request["url"]}
+        }))
+        .unwrap();
+        assert_eq!(message.copy_url(), request["url"].as_str());
+        assert_eq!(
+            message.link.as_ref().unwrap().site_brand().unwrap().0,
+            "小红书"
+        );
+        for subtype in [3, 4, 51] {
+            message.app_message_type = Some(subtype);
+            assert!(message.copy_url().is_none());
+        }
+        message.app_message_type = Some(5);
+        message.recall = Some(serde_json::json!({}));
+        assert!(message.copy_url().is_none());
+        message.recall = None;
+        for url in [
+            "file:///tmp/private",
+            "https://xiaohongshu.com.evil.example",
+            "https://xiaohongshu.com@evil.example",
+        ] {
+            message.link.as_mut().unwrap().url = Some(url.into());
+            assert!(message.link.as_ref().unwrap().site_brand().is_none());
+        }
+    }
+
     #[test]
     fn shared_stickers_use_the_sticker_renderer_without_classifying_other_cards() {
         for (kind, subtype, expected) in [

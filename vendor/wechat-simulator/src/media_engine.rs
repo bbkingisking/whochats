@@ -348,6 +348,37 @@ pub(super) fn receive(
     tx.commit()?;
     Ok(())
 }
+pub(super) fn shared_link_thumbnail(
+    db: &Connection,
+    account: &str,
+    peer: &str,
+    key: &str,
+    xml: &str,
+    bytes: &[u8],
+) -> Result<String> {
+    ensure!(
+        !bytes.is_empty() && bytes.len() <= wechat_protocol::media::MAX_LINK_THUMBNAIL_BYTES,
+        "invalid_fixture_thumbnail"
+    );
+    image::load_from_memory(bytes)?;
+    let material = format!("{:x}", Sha256::digest(format!("{account}:{key}")));
+    let prepared = PreparedUpload::with_material(
+        bytes,
+        MediaQuality::Original,
+        "link-preview.jpg",
+        peer,
+        &[7; 16],
+        &material[..32],
+    )?;
+    let thumbnail = fixture_object(db, account, &prepared, MediaQuality::Thumbnail, bytes)?;
+    let attachment = format!("<appattach><cdnthumburl>{}</cdnthumburl><cdnthumbaeskey>{}</cdnthumbaeskey><cdnthumblength>{}</cdnthumblength><cdnthumbmd5>{}</cdnthumbmd5></appattach>",
+        thumbnail.descriptor.file_id, hex(&thumbnail.descriptor.aes_key), bytes.len(), thumbnail.md5);
+    Ok(format!(
+        "<msg>{}</msg>",
+        xml.replace("</appmsg>", &format!("{attachment}</appmsg>"))
+    ))
+}
+
 fn fixture_object(
     db: &Connection,
     account: &str,

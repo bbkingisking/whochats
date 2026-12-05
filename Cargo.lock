@@ -8833,6 +8833,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "url",
  "uuid",
  "wechat-core",
  "wechat-media",

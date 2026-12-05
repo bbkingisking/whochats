@@ -1102,7 +1102,7 @@ fn message_row_with_thumbnail(
             .child(
                 div()
                     .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::MEDIUM)
                     .child(link.title.clone().unwrap_or_else(|| "Shared link".into())),
             );
         if let Some(image) = thumbnail {
@@ -1116,25 +1116,37 @@ fn message_row_with_thumbnail(
         if let Some(description) = &link.description {
             tile = tile.child(div().text_sm().child(description.clone()));
         }
-        if let Some(url) = url {
-            tile = tile
-                .cursor_pointer()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(colors.accent))
-                        .child(url.clone()),
-                )
-                .child(
+        let brand = (message.app_message_type == Some(5))
+            .then(|| link.site_brand())
+            .flatten();
+        if url.is_some() || brand.is_some() {
+            let mut footer = div().flex().items_center().justify_between().gap_2();
+            if url.is_some() {
+                footer = footer.child(
                     div()
                         .text_xs()
                         .text_color(rgb(MUTED))
                         .child("Open in browser ↗"),
-                )
-                .on_click(move |_, _, cx| {
-                    cx.stop_propagation();
-                    cx.open_url(&url);
-                });
+                );
+            }
+            if let Some((name, icon)) = brand {
+                footer = footer.child(
+                    div()
+                        .ml_auto()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(img(icon).w(px(16.)).h(px(16.)))
+                        .child(div().text_xs().text_color(rgb(MUTED)).child(name)),
+                );
+            }
+            tile = tile.child(footer);
+        }
+        if let Some(url) = url {
+            tile = tile.cursor_pointer().on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                cx.open_url(&url);
+            });
         }
         return message_shell(message, tile);
     }

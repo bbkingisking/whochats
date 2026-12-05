@@ -126,6 +126,10 @@ macro_rules! test_reply {
     };
 }
 impl Backend {
+    pub(crate) fn cache_namespace(&self) -> &str {
+        &self.core.store.server_id
+    }
+
     #[cfg(test)]
     pub(crate) fn stub(
         handler: impl Fn(&str, Value) -> Result<Value> + Send + Sync + 'static,
@@ -538,9 +542,13 @@ mod tests {
     fn embedded_engine_preserves_registry_and_exclusive_ownership_without_http_credentials() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("backend");
+        let cache_namespace;
         {
             let engine = Engine::open(&path).unwrap();
             let backend = engine.backend();
+            cache_namespace = backend.cache_namespace().to_owned();
+            let other = Engine::open(&directory.path().join("other-backend")).unwrap();
+            assert_ne!(other.backend().cache_namespace(), cache_namespace);
             let accounts: Value = backend.accounts().unwrap();
             assert_eq!(accounts["items"], json!([]));
             backend.create_account("fixture").unwrap();
@@ -557,6 +565,7 @@ mod tests {
             );
         }
         let engine = Engine::open(&path).unwrap();
+        assert_eq!(engine.backend().cache_namespace(), cache_namespace);
         let accounts: Value = engine.backend().accounts().unwrap();
         assert_eq!(accounts["items"].as_array().unwrap().len(), 1);
     }

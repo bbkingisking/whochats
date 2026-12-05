@@ -265,6 +265,16 @@ impl MetadataKind {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Control {
+    /// Seed a web share and its CDN thumbnail once per account and fixture key.
+    SeedSharedLink {
+        account: String,
+        peer: String,
+        key: String,
+        title: String,
+        description: Option<String>,
+        url: String,
+        thumbnail: Vec<u8>,
+    },
     /// Idempotently seed named direct contacts and conversation history for UI previews.
     SeedContacts {
         account: String,

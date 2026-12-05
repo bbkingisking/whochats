@@ -847,6 +847,48 @@ impl Engine {
                     params![account, kind.name(), count],
                 )?;
             }
+            Control::SeedSharedLink {
+                account,
+                peer,
+                key,
+                title,
+                description,
+                url,
+                thumbnail,
+            } => {
+                seed(&mut db, &account)?;
+                validate_destination(&db, &account, &peer)?;
+                ensure!(!key.is_empty() && key.len() <= 200, "invalid_fixture_key");
+                let xml = wechat_protocol::media_send::share_xml(
+                    &own(&account),
+                    &title,
+                    &url,
+                    description.as_deref(),
+                    None,
+                )?;
+                let tx = db.transaction()?;
+                tx.execute_batch("CREATE TABLE IF NOT EXISTS shared_link_fixtures(account TEXT NOT NULL, key TEXT NOT NULL, PRIMARY KEY(account,key))")?;
+                if tx.execute(
+                    "INSERT OR IGNORE INTO shared_link_fixtures VALUES(?1,?2)",
+                    params![account, key],
+                )? == 1
+                {
+                    let xml =
+                        media::shared_link_thumbnail(&tx, &account, &peer, &key, &xml, &thumbnail)?;
+                    let (_, command) = store_message(
+                        &tx,
+                        &account,
+                        49,
+                        &own(&account),
+                        &peer,
+                        (xml.as_bytes(), "<msgsource/>"),
+                        clock(&tx)?,
+                    )?;
+                    append(&tx, &account, &command)?;
+                    notify(&tx, &account, 1)?;
+                }
+                tx.commit()?;
+            }
             Control::ReceiveMedia {
                 account,
                 peer,

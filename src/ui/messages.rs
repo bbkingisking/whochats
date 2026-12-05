@@ -72,6 +72,29 @@ impl ChatWindow {
                             }),
                     );
                 }
+                if message.copy_url().is_some() {
+                    let copy_owner = owner.clone();
+                    let copy_id = id.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("Copy URL")
+                            .icon(gpui_kit::assets::IconName::Copy)
+                            .on_click(move |_, _, cx| {
+                                let _ = copy_owner.update(cx, |this, cx| {
+                                    if let Some(url) = this
+                                        .view
+                                        .messages
+                                        .iter()
+                                        .find(|m| m.id == copy_id)
+                                        .and_then(Message::copy_url)
+                                    {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            url.to_owned(),
+                                        ));
+                                    }
+                                });
+                            }),
+                    );
+                }
                 let select_owner = owner.clone();
                 let select_id = id.clone();
                 let selected = owner

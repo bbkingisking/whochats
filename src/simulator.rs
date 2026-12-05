@@ -97,7 +97,50 @@ impl Engine {
         )?;
         engine.preview = Some(session);
         engine.login_preview(account)?;
+        engine.seed_preview_link(account)?;
+        engine.runtime.block_on(engine.backend.core.sync(account))?;
+        engine.wait_preview_link(account)?;
         Ok(engine)
+    }
+
+    fn seed_preview_link(&self, account: &str) -> Result<()> {
+        let request: Value =
+            serde_json::from_str(include_str!("../fixtures/shared-links/xiaohongshu.json"))?;
+        self.preview
+            .as_ref()
+            .context("Simulator session is missing")?
+            .upstream
+            .control(serde_json::from_value(json!({
+                "op": "seed_shared_link", "account": account, "peer": "filehelper",
+                "key": "preview-xiaohongshu-dragon-v1", "title": request["title"],
+                "description": request["description"], "url": request["url"],
+                "thumbnail": include_bytes!("../fixtures/shared-links/xiaohongshu.jpg").as_slice(),
+            }))?)?;
+        Ok(())
+    }
+
+    fn wait_preview_link(&self, account: &str) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let messages: Value = self.backend.catalog(
+                account,
+                "messages",
+                Some("filehelper"),
+                Default::default(),
+            )?;
+            if messages["items"].as_array().is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|m| m["link"]["title"] == "这才是龙的基本特征，惊不惊喜，意不意外")
+            }) {
+                return Ok(());
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "Simulator shared link did not sync"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// Populate the temporary upstream fixture, then wait for normal sync projection.
@@ -286,7 +329,35 @@ mod tests {
                 Default::default(),
             )
             .unwrap();
-        assert!(transfers["items"].as_array().unwrap().is_empty());
+        assert_eq!(transfers["items"].as_array().unwrap().len(), 1);
+        assert_eq!(transfers["items"][0]["appMessageType"], 5);
+        assert_eq!(
+            transfers["items"][0]["link"]["title"],
+            "这才是龙的基本特征，惊不惊喜，意不意外"
+        );
+        let backend = engine.backend();
+        let message = transfers["items"][0]["id"].as_str().unwrap();
+        let assets: Value = backend.message_media("preview", message).unwrap();
+        let asset = assets["items"][0]["id"].as_str().unwrap();
+        backend
+            .download_message_media("preview", message, "thumbnail")
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let state: Value = backend.media_asset("preview", asset).unwrap();
+            if state["state"] == "available" {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Thumbnail did not download: {state}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(
+            backend.media_content("preview", asset, false).unwrap(),
+            include_bytes!("../fixtures/shared-links/xiaohongshu.jpg")
+        );
         assert!(root.join("simulator-token").is_file());
         drop(engine);
         assert!(!root.exists());
@@ -302,6 +373,16 @@ mod tests {
         drop(engine);
         let engine = Engine::preview(Some(&root), "preview").unwrap();
         assert_eq!(message_count(&engine), count);
+        let transfers: Value = engine
+            .backend()
+            .catalog(
+                "preview",
+                "messages",
+                Some("filehelper"),
+                Default::default(),
+            )
+            .unwrap();
+        assert_eq!(transfers["items"].as_array().unwrap().len(), 1);
         drop(engine);
         assert!(root.join("hub/registry.sqlite").is_file());
     }
