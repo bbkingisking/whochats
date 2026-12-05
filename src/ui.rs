@@ -7,9 +7,12 @@ mod stickers;
 use gpui_kit::{
     component::{
         Disableable,
+        avatar::Avatar,
+        bubble::{Bubble, BubbleContent, BubbleVariant},
         button::{Button, ButtonVariants},
         input::{InputEvent, Textarea, TextareaState},
         menu::{ContextMenuExt, PopupMenuItem},
+        message::{Message as MessageView, MessageAlignment, MessageContent, MessageFooter},
         message_scroller::{MessageScroller, MessageScrollerState},
     },
     prelude::FluentBuilder,
@@ -466,56 +469,69 @@ impl ChatWindow {
                 .into_any_element(),
         };
         let key = send.key.clone();
-        let row = div().w_full().px_6().py_2().flex().justify_end().child(
-            div()
-                .max_w(relative(0.78))
-                .px_4()
+        let row = div().child(
+            MessageView::new()
+                .id(SharedString::from(format!("pending-{}", send.key)))
+                .role(Role::ListItem)
+                .alignment(MessageAlignment::End)
+                .px_6()
                 .py_3()
-                .rounded(px(18.))
-                .bg(rgb(if settled {
-                    self.colors.outgoing
-                } else {
-                    self.colors.pending
-                }))
-                .border_1()
-                .border_color(rgb(if problem {
-                    0xc4b28a
-                } else {
-                    self.colors.pending_border
-                }))
-                .when(!settled, |bubble| bubble.border_dashed())
-                .flex()
-                .flex_col()
-                .gap_2()
-                .when_some(
-                    match &send.content {
-                        SendContent::Reply { draft, .. } => Some(draft),
-                        _ => None,
-                    },
-                    |bubble, draft| {
-                        bubble.child(quote_block(
-                            &draft.sender,
-                            &draft.preview,
-                            self.colors.accent,
-                        ))
-                    },
-                )
-                .child(content)
-                .child(
-                    div()
-                        .text_xs()
+                .footer(
+                    MessageFooter::new()
                         .text_color(rgb(if problem { 0xc4b28a } else { MUTED }))
                         .child(send.stage.label()),
                 )
-                .when(matches!(send.stage, SendStage::Uncertain(_)), |bubble| {
-                    bubble.child(
-                        button(SharedString::from(format!("lookup-{key}")), "Check outcome")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.command(Command::Lookup(key.clone()));
-                                cx.notify();
-                            })),
-                    )
-                }),
+                .content(
+                    MessageContent::new().bubble(
+                        Bubble::new().with_variant(BubbleVariant::Tinted).content(
+                            BubbleContent::new()
+                                .text_color(rgb(TEXT))
+                                .bg(rgb(if settled {
+                                    self.colors.outgoing
+                                } else {
+                                    self.colors.pending
+                                }))
+                                .border_1()
+                                .border_color(rgb(if problem {
+                                    0xc4b28a
+                                } else {
+                                    self.colors.pending_border
+                                }))
+                                .when(!settled, |bubble| bubble.border_dashed())
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .when_some(
+                                    match &send.content {
+                                        SendContent::Reply { draft, .. } => Some(draft),
+                                        _ => None,
+                                    },
+                                    |bubble, draft| {
+                                        bubble.child(quote_block(
+                                            &draft.sender,
+                                            &draft.preview,
+                                            self.colors.accent,
+                                        ))
+                                    },
+                                )
+                                .child(content)
+                                .when(matches!(send.stage, SendStage::Uncertain(_)), |bubble| {
+                                    bubble.child(
+                                        button(
+                                            SharedString::from(format!("lookup-{key}")),
+                                            "Check outcome",
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.command(Command::Lookup(key.clone()));
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                }),
+                        ),
+                    ),
+                ),
         );
         let text = match &send.content {
             SendContent::Text { text } | SendContent::Reply { text, .. } => Some(text.clone()),
@@ -864,6 +880,15 @@ impl ChatWindow {
                 move |index, _, cx| {
                     view.update(cx, |this, cx| match rows.get(index) {
                         Some(Row::Message(message)) => {
+                            let mut displayed = message.clone();
+                            if let Some(sender) = message.sender_id.as_deref() {
+                                if let Some(chat) =
+                                    this.view.chats.iter().find(|chat| chat.id == sender)
+                                {
+                                    displayed.sender_id = Some(chat.title().to_owned());
+                                }
+                            }
+                            let message = &displayed;
                             let bubble = if message.is_sticker() {
                                 this.sticker_message(message, cx)
                             } else if message.kind == 3 {
@@ -1067,33 +1092,54 @@ fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<
         .hover(|s| s.bg(rgb(0x3c3a36)))
         .child(label.into())
 }
-fn message_shell(message: &Message, bubble: impl IntoElement) -> AnyElement {
+fn message_shell(message: &Message, content: impl IntoElement) -> AnyElement {
+    message_component(message, content)
+}
+
+fn message_component(message: &Message, content: impl IntoElement) -> AnyElement {
     let outgoing = message.direction == "outgoing";
-    let hover: SharedString = format!("message-hover-{}", message.id).into();
-    let timestamp = || {
-        div()
-            .w(px(40.))
-            .flex_none()
-            .text_xs()
-            .whitespace_nowrap()
-            .text_color(rgb(MUTED))
-            .when(outgoing, |time| time.text_right())
-            .invisible()
-            .group_hover(&hover, |time| time.visible())
-            .child(message.time())
+    let sender = if outgoing {
+        "You"
+    } else {
+        message.sender_id.as_deref().unwrap_or("Contact")
     };
-    div()
-        .w_full()
+    let hover: SharedString = format!("message-hover-{}", message.id).into();
+    let row = MessageView::new()
+        .id(SharedString::from(format!("message-{}", message.id)))
+        .role(Role::ListItem)
+        .alignment(if outgoing {
+            MessageAlignment::End
+        } else {
+            MessageAlignment::Start
+        })
         .px_6()
-        .py_2()
-        .flex()
-        .items_center()
-        .gap_2()
-        .group(hover.clone())
-        .when(outgoing, |row| row.justify_end().child(timestamp()))
-        .child(div().min_w_0().max_w(relative(0.78)).child(bubble))
-        .when(!outgoing, |row| row.child(timestamp()))
-        .into_any_element()
+        .py_3()
+        .when(!outgoing, |row| {
+            row.avatar(Avatar::new().name(sender.to_owned()).size_8())
+        })
+        .content(
+            MessageContent::new().child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .when(outgoing, |row| row.flex_row_reverse())
+                    .child(div().min_w_0().max_w(relative(0.78)).child(content))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .whitespace_nowrap()
+                            .invisible()
+                            .group_hover(&hover, |time| time.visible())
+                            .child(message.time()),
+                    ),
+            ),
+        );
+    div().w_full().group(hover).child(row).into_any_element()
 }
 fn message_row(message: &Message, colors: Palette, weight: FontWeight) -> AnyElement {
     message_row_with_thumbnail(message, colors, weight, None)
@@ -1160,25 +1206,32 @@ fn message_row_with_thumbnail(
         }
         return message_shell(message, tile);
     }
-    message_shell(
+    message_component(
         message,
-        div()
-            .px_4()
-            .py_3()
-            .rounded(px(18.))
-            .bg(rgb(if outgoing { colors.outgoing } else { 0x252222 }))
-            .flex()
-            .flex_col()
-            .gap_2()
-            .when_some(message.quote.as_ref(), |bubble, quote| {
-                bubble.child(quote_block(quote.sender(), quote.excerpt(), colors.accent))
+        Bubble::new()
+            .max_w_full()
+            .with_variant(if outgoing {
+                BubbleVariant::Tinted
+            } else {
+                BubbleVariant::Secondary
             })
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(weight)
-                    .line_height(px(22.))
-                    .child(message.display_body()),
+            .content(
+                BubbleContent::new()
+                    .bg(rgb(if outgoing { colors.outgoing } else { 0x252222 }))
+                    .text_color(rgb(TEXT))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .when_some(message.quote.as_ref(), |bubble, quote| {
+                        bubble.child(quote_block(quote.sender(), quote.excerpt(), colors.accent))
+                    })
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(weight)
+                            .line_height(px(22.))
+                            .child(message.display_body()),
+                    ),
             ),
     )
 }
