@@ -8567,6 +8567,7 @@ dependencies = [
 [[package]]
 name = "wechat-simulator"
 version = "3.10.0"
+source = "git+https://github.com/thisnick/agent-wechat?rev=d770a28272e854a60f7a673b5096e594aac84064#d770a28272e854a60f7a673b5096e594aac84064"
 dependencies = [
  "anyhow",
  "axum",

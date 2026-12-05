@@ -51,10 +51,6 @@ struct Args {
         requires = "simulator_address"
     )]
     simulator_token_file: Option<PathBuf>,
-    /// Number of synthetic direct conversations to populate in the self-contained preview.
-    #[cfg(feature = "simulator")]
-    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=500), conflicts_with = "simulator_address")]
-    simulator_contacts: u32,
     /// Preserve simulator data here; otherwise the self-contained preview uses a temporary workspace.
     #[cfg(feature = "simulator")]
     #[arg(long, env = "WHOCHATS_SIMULATOR_DATA_DIR")]
@@ -80,10 +76,6 @@ fn open_engine(args: &Args) -> Result<(whochats::backend::Engine, PathBuf)> {
         let engine = whochats::backend::Engine::preview(
             args.simulator_data_dir.as_deref(),
             args.account.as_deref().unwrap_or("preview"),
-        )?;
-        engine.seed_preview_contacts(
-            args.account.as_deref().unwrap_or("preview"),
-            args.simulator_contacts,
         )?;
         let state_file = engine
             .simulator_directory()
