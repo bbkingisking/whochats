@@ -1,5 +1,6 @@
 mod appearance;
 mod assets;
+mod fonts;
 #[cfg(target_os = "linux")]
 mod tray;
 mod ui;
@@ -122,6 +123,11 @@ fn main() -> Result<()> {
     let unread = _tray.as_ref().map(tray::Service::unread);
     let application = gpui_kit::application().with_assets(assets::Assets);
     application.run(move |cx| {
+        if let Err(error) = fonts::init(cx) {
+            eprintln!("Could not load bundled fonts: {error:#}");
+            cx.quit();
+            return;
+        }
         gpui_kit::init(cx);
         #[cfg(target_os = "linux")]
         if let Some(unread) = unread {
@@ -129,20 +135,19 @@ fn main() -> Result<()> {
         }
         cx.set_app_identity("org.whochats", "Whochats");
         Theme::change(ThemeMode::Dark, None, cx);
-        let theme = Theme::global_mut(cx);
-        theme.font_family = "Pretendard".into();
-        theme.mono_font_family = "IBM Plex Mono".into();
-        theme.colors.background = rgb(0x181616).into();
-        theme.colors.foreground = rgb(0xc5c9c5).into();
-        theme.colors.border = rgb(0x302d2d).into();
-        theme.colors.input = rgb(0x211f1f).into();
-        theme.colors.primary = rgb(colors.accent).into();
-        theme.colors.ring = rgb(colors.accent).into();
-        theme.colors.popover = rgb(0x0d0c0c).into();
-        theme.colors.popover_foreground = rgb(0xc5c9c5).into();
-        theme.colors.accent = rgb(colors.selected_message).into();
-        theme.colors.accent_foreground = rgb(0xc5c9c5).into();
-        theme.colors.muted_foreground = rgb(0xa6a69c).into();
+        Theme::update(cx, |theme| {
+            theme.colors.background = rgb(0x181616).into();
+            theme.colors.foreground = rgb(0xc5c9c5).into();
+            theme.colors.border = rgb(0x302d2d).into();
+            theme.colors.input = rgb(0x211f1f).into();
+            theme.colors.primary = rgb(colors.accent).into();
+            theme.colors.ring = rgb(colors.accent).into();
+            theme.colors.popover = rgb(0x0d0c0c).into();
+            theme.colors.popover_foreground = rgb(0xc5c9c5).into();
+            theme.colors.accent = rgb(colors.selected_message).into();
+            theme.colors.accent_foreground = rgb(0xc5c9c5).into();
+            theme.colors.muted_foreground = rgb(0xa6a69c).into();
+        });
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();

@@ -1039,7 +1039,7 @@ impl Render for ChatWindow {
             .on_drop(cx.listener(Self::drop_attachment))
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
-            .font_family("Pretendard")
+            .font(crate::fonts::ui_font(cx))
             .text_base()
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" {
