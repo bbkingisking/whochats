@@ -22,9 +22,6 @@ struct Args {
     /// Multiply accent saturation while preserving hue and lightness (0 to 3).
     #[arg(long, default_value_t = 1.6, value_parser = parse_saturation)]
     accent_saturation: f32,
-    /// Weight of message body text; surrounding interface typography stays unchanged.
-    #[arg(long, default_value_t = 500, value_parser = clap::value_parser!(u16).range(100..=900))]
-    message_font_weight: u16,
     /// Narrow sidebar and smaller minimum window size for compact desktops.
     #[arg(long)]
     compact: bool,
@@ -192,7 +189,6 @@ fn main() -> Result<()> {
                 ui::ChatWindow::new(
                     connection,
                     colors,
-                    FontWeight(args.message_font_weight as f32),
                     args.compact,
                     args.window_title.clone(),
                     window,

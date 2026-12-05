@@ -60,7 +60,6 @@ enum Submission {
 }
 pub struct ChatWindow {
     colors: Palette,
-    message_font_weight: FontWeight,
     compact: bool,
     title: SharedString,
     draft_mailbox: whochats::drafts::Mailbox,
@@ -92,7 +91,6 @@ impl ChatWindow {
     pub fn new(
         connection: Connection,
         colors: Palette,
-        message_font_weight: FontWeight,
         compact: bool,
         title: String,
         window: &mut Window,
@@ -157,7 +155,6 @@ impl ChatWindow {
         });
         Self {
             colors,
-            message_font_weight,
             compact,
             title: title.into(),
             draft_mailbox: connection.drafts,
@@ -496,7 +493,7 @@ impl ChatWindow {
         let content = match &send.content {
             SendContent::Text { text } | SendContent::Reply { text, .. } => div()
                 .text_sm()
-                .font_weight(self.message_font_weight)
+                .font_weight(FontWeight::MEDIUM)
                 .line_height(px(22.))
                 .child(text.clone())
                 .into_any_element(),
@@ -825,7 +822,7 @@ impl ChatWindow {
                             {
                                 this.link_message(message)
                             } else {
-                                this.message_row(message, this.colors, this.message_font_weight)
+                                this.message_row(message, this.colors)
                             };
                             this.message_menu(message, bubble, cx)
                         }

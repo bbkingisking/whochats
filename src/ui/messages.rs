@@ -327,19 +327,13 @@ impl ChatWindow {
             );
         div().w_full().group(hover).child(row).into_any_element()
     }
-    pub(super) fn message_row(
-        &self,
-        message: &Message,
-        colors: Palette,
-        weight: FontWeight,
-    ) -> AnyElement {
-        self.message_row_with_thumbnail(message, colors, weight, None)
+    pub(super) fn message_row(&self, message: &Message, colors: Palette) -> AnyElement {
+        self.message_row_with_thumbnail(message, colors, None)
     }
     pub(super) fn message_row_with_thumbnail(
         &self,
         message: &Message,
         colors: Palette,
-        weight: FontWeight,
         thumbnail: Option<std::sync::Arc<RenderImage>>,
     ) -> AnyElement {
         let outgoing = message.direction == "outgoing";
@@ -436,7 +430,7 @@ impl ChatWindow {
                         .child(
                             div()
                                 .text_sm()
-                                .font_weight(weight)
+                                .font_weight(FontWeight::MEDIUM)
                                 .line_height(px(22.))
                                 .child(message.display_body()),
                         ),
