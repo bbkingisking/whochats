@@ -256,37 +256,35 @@ impl ChatWindow {
             .iter()
             .find(|c| &c.id == collection)
             .unwrap_or(&fallback);
-        let tabs = collections.iter().map(|tab| {
-            let id = tab.id.clone();
-            button(
-                SharedString::from(format!("collection-{id}")),
-                if id == "saved" {
-                    "Saved".into()
-                } else {
-                    tab.title.clone()
-                },
+        let selected_index = collections
+            .iter()
+            .position(|tab| &tab.id == collection)
+            .unwrap_or(0);
+        let collection_ids: Vec<_> = collections.iter().map(|tab| tab.id.clone()).collect();
+        let tabs = TabBar::new("sticker-collections")
+            .pill()
+            .selected_index(selected_index)
+            .children(
+                collections
+                    .iter()
+                    .map(|tab| Tab::new().label(tab.title.clone())),
             )
-            .bg(rgb(if &id == collection {
-                self.colors.selected_chat
-            } else {
-                0x252222
-            }))
-            .on_click(cx.listener(move |this, _, _, cx| this.choose_collection(id.clone(), cx)))
-        });
+            .on_click(cx.listener(move |this, index: &usize, _, cx| {
+                if let Some(id) = collection_ids.get(*index) {
+                    this.choose_collection(id.clone(), cx);
+                }
+            }));
         let grid = if items.is_empty() {
-            div()
+            let loaded = self.view.stickers.collection() == Some(collection);
+            let description = error.as_deref().unwrap_or(if loaded {
+                "No stickers in this collection"
+            } else {
+                "Loading stickers…"
+            });
+            empty_state("Stickers", description)
                 .flex_1()
                 .min_h_0()
                 .p_4()
-                .text_sm()
-                .text_color(rgb(MUTED))
-                .child(error.unwrap_or_else(|| {
-                    if self.view.stickers.collection() == Some(collection) {
-                        "No stickers in this collection".into()
-                    } else {
-                        "Loading stickers…".into()
-                    }
-                }))
                 .into_any_element()
         } else {
             let current = current.clone();
@@ -344,15 +342,7 @@ impl ChatWindow {
                             })),
                     ),
             )
-            .child(
-                div()
-                    .id("sticker-tabs")
-                    .px_3()
-                    .flex()
-                    .gap_2()
-                    .overflow_x_scroll()
-                    .children(tabs),
-            )
+            .child(div().px_3().child(tabs))
             .child(grid)
             .into_any_element()
     }

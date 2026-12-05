@@ -68,13 +68,9 @@ impl ChatWindow {
                 })),
             );
         }
-        let panel = panel.child(
-            div()
-                .max_w(px(480.))
-                .text_sm()
-                .text_color(rgb(0xc4746e))
-                .child(self.view.error.clone().unwrap_or_default()),
-        );
+        let panel = panel.when_some(self.view.error.clone(), |panel, error| {
+            panel.child(Alert::error("login-error", error).banner().max_w(px(480.)))
+        });
         div()
             .id("login-scroll")
             .flex_1()

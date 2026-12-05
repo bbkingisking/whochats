@@ -54,6 +54,10 @@ struct Args {
         requires = "simulator_address"
     )]
     simulator_token_file: Option<PathBuf>,
+    /// Number of synthetic direct conversations to populate in the self-contained preview.
+    #[cfg(feature = "simulator")]
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=500), conflicts_with = "simulator_address")]
+    simulator_contacts: u32,
     /// Preserve simulator data here; otherwise the self-contained preview uses a temporary workspace.
     #[cfg(feature = "simulator")]
     #[arg(long, env = "WHOCHATS_SIMULATOR_DATA_DIR")]
@@ -79,6 +83,10 @@ fn open_engine(args: &Args) -> Result<(whochats::backend::Engine, PathBuf)> {
         let engine = whochats::backend::Engine::preview(
             args.simulator_data_dir.as_deref(),
             args.account.as_deref().unwrap_or("preview"),
+        )?;
+        engine.seed_preview_contacts(
+            args.account.as_deref().unwrap_or("preview"),
+            args.simulator_contacts,
         )?;
         let state_file = engine
             .simulator_directory()
@@ -147,6 +155,9 @@ fn main() -> Result<()> {
             theme.colors.accent = rgb(colors.selected_message).into();
             theme.colors.accent_foreground = rgb(0xc5c9c5).into();
             theme.colors.muted_foreground = rgb(0xa6a69c).into();
+            theme.colors.scrollbar = rgba(0x18161600).into();
+            theme.colors.scrollbar_thumb = rgb(0x4b4844).into();
+            theme.colors.scrollbar_thumb_hover = rgb(0x716e61).into();
         });
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {

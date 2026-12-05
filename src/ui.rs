@@ -1,19 +1,31 @@
 use crate::appearance::Palette;
 mod activity;
+mod chats;
 mod login;
 mod messages;
 mod photos;
 mod stickers;
 use gpui_kit::{
     component::{
-        Disableable,
+        Disableable, Sizable,
+        alert::Alert,
+        attachment::{
+            Attachment, AttachmentContent, AttachmentDescription, AttachmentMedia,
+            AttachmentStatus, AttachmentTitle,
+        },
         avatar::Avatar,
         bubble::{Bubble, BubbleContent, BubbleVariant},
         button::{Button, ButtonVariants},
-        input::{InputEvent, Textarea, TextareaState},
+        empty::{Empty as EmptyState, EmptyDescription, EmptyHeader, EmptyTitle},
+        input::{
+            InputEvent, InputGroup, InputGroupAddon, InputGroupAddonAlignment, Textarea,
+            TextareaState,
+        },
         menu::{ContextMenuExt, PopupMenuItem},
         message::{Message as MessageView, MessageAlignment, MessageContent, MessageFooter},
         message_scroller::{MessageScroller, MessageScrollerState},
+        tab::{Tab, TabBar},
+        toolbar::Toolbar,
     },
     prelude::FluentBuilder,
     *,
@@ -62,6 +74,9 @@ pub struct ChatWindow {
     selected_messages: HashSet<String>,
     input: Entity<TextareaState>,
     scroller: Entity<MessageScrollerState>,
+    chat_list: Entity<gpui_kit::component::list::ListState<chats::Chats>>,
+    show_contact_search: bool,
+    _chat_events: Subscription,
     activity: activity::Activity,
     rows: std::sync::Arc<Vec<Row>>,
     immediate: Vec<PendingSend>,
@@ -90,6 +105,24 @@ impl ChatWindow {
                 .submit_on_enter(true)
         });
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
+        let owner = cx.entity().downgrade();
+        let chat_list = cx.new(|cx| {
+            gpui_kit::component::list::ListState::new(chats::Chats::new(owner), window, cx)
+        });
+        let chat_events = cx.subscribe_in(&chat_list, window, |this, list, event, window, cx| {
+            use gpui_kit::component::list::ListEvent;
+            if let ListEvent::Select(index) | ListEvent::Confirm(index) = event {
+                let delegate = list.read(cx).delegate();
+                if this.view.account.as_ref().map(|account| &account.id)
+                    == delegate.account.as_ref()
+                {
+                    if let Some(chat) = delegate.items.get(index.row) {
+                        this.select(chat.id.clone(), window, cx);
+                    }
+                }
+            }
+            this.sync_chat_list(window, cx);
+        });
         let events = cx.subscribe_in(
             &input,
             window,
@@ -138,6 +171,9 @@ impl ChatWindow {
             selected_messages: HashSet::new(),
             input,
             scroller,
+            chat_list,
+            show_contact_search: false,
+            _chat_events: chat_events,
             activity: activity::Activity::default(),
             rows: Default::default(),
             immediate: Vec::new(),
@@ -216,6 +252,8 @@ impl ChatWindow {
         }
     }
     fn apply(&mut self, snapshot: Snapshot, window: &mut Window, cx: &mut Context<Self>) {
+        let initialize_list =
+            matches!(self.selection, Selection::Initial) && snapshot.account.is_some();
         #[cfg(target_os = "linux")]
         if let Some(unread) = cx.try_global::<crate::tray::Unread>() {
             unread.update(&snapshot.chats);
@@ -308,6 +346,10 @@ impl ChatWindow {
                 .any(|known| known.key == send.key)
         });
         self.view = snapshot;
+        self.sync_chat_list(window, cx);
+        if initialize_list {
+            self.chat_list.update(cx, |list, cx| list.focus(window, cx));
+        }
         if changed_chat {
             self.pending_photo = None;
         }
@@ -459,14 +501,28 @@ impl ChatWindow {
                 .child(text.clone())
                 .into_any_element(),
             SendContent::Sticker { draft } => self.pending_sticker(draft),
-            SendContent::Video { filename, .. } => div()
-                .text_sm()
-                .child(format!("Video · {filename}"))
-                .into_any_element(),
-            SendContent::Image { filename, .. } => div()
-                .text_sm()
-                .child(format!("Photo · {filename}"))
-                .into_any_element(),
+            SendContent::Video { filename, .. } | SendContent::Image { filename, .. } => {
+                Attachment::new()
+                    .status(if settled {
+                        AttachmentStatus::Complete
+                    } else if matches!(send.stage, SendStage::Failed(_)) {
+                        AttachmentStatus::Failed
+                    } else {
+                        AttachmentStatus::Pending
+                    })
+                    .content(
+                        AttachmentContent::new()
+                            .title(AttachmentTitle::new(filename.clone()))
+                            .description(AttachmentDescription::new(
+                                if matches!(send.content, SendContent::Video { .. }) {
+                                    "Video"
+                                } else {
+                                    "Photo"
+                                },
+                            )),
+                    )
+                    .into_any_element()
+            }
         };
         let key = send.key.clone();
         let row = div().child(
@@ -635,137 +691,6 @@ impl ChatWindow {
         cx.notify();
     }
     fn sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let rows = self.view.chats.iter().map(|chat| {
-            let id = chat.id.clone();
-            let menu_thread = chat.id.clone();
-            let owner = cx.entity().downgrade();
-            let selected = matches!(&self.selection,Selection::Chat(current) if current==&id);
-            let initial = chat.title().chars().next().unwrap_or('?').to_string();
-            let avatar = self
-                .image_key(
-                    whochats::stickers::ImageTarget::Avatar(chat.id.clone()),
-                    false,
-                )
-                .and_then(|key| {
-                    self.request_sticker_image(&key);
-                    self.stickers.rendered.get(&key).cloned()
-                });
-            div()
-                .id(SharedString::from(format!("chat-{}", chat.id)))
-                .role(Role::Button)
-                .aria_label(SharedString::from(chat.title().to_owned()))
-                .w_full()
-                .p_3()
-                .flex()
-                .gap_3()
-                .items_center()
-                .cursor_pointer()
-                .rounded_md()
-                .bg(rgb(if selected {
-                    self.colors.selected_chat
-                } else {
-                    PANEL
-                }))
-                .hover(|s| s.bg(rgb(0x252323)))
-                .on_click(
-                    cx.listener(move |this, _, window, cx| this.select(id.clone(), window, cx)),
-                )
-                .child(
-                    div()
-                        .size(px(38.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded_lg()
-                        .overflow_hidden()
-                        .bg(rgb(self.colors.selected_chat))
-                        .text_color(rgb(self.colors.accent))
-                        .child(match avatar {
-                            Some(image) => img(image)
-                                .size(px(38.))
-                                .object_fit(ObjectFit::Cover)
-                                .into_any_element(),
-                            None => div().child(initial).into_any_element(),
-                        }),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(rgb(TEXT))
-                                .truncate()
-                                .child(chat.title().to_owned()),
-                        )
-                        .child(
-                            div().text_xs().text_color(rgb(MUTED)).truncate().child(
-                                chat.last_message
-                                    .as_ref()
-                                    .map(|m| m.text.clone())
-                                    .unwrap_or_else(|| "No messages yet".into()),
-                            ),
-                        ),
-                )
-                .when(chat.unread_count > 0, |row| {
-                    row.child(
-                        div()
-                            .px_2()
-                            .py_1()
-                            .rounded_full()
-                            .bg(rgb(self.colors.accent))
-                            .text_color(rgb(PANEL))
-                            .text_xs()
-                            .child(chat.unread_count.to_string()),
-                    )
-                })
-                .context_menu(move |menu, _, cx| {
-                    // Resolve the target at opening time, independently of selection.
-                    let state = owner
-                        .update(cx, |this, _| {
-                            let account = this.view.account.as_ref()?.id.clone();
-                            let chat =
-                                this.view.chats.iter().find(|chat| chat.id == menu_thread)?;
-                            Some((account, chat.unread_count, chat.read_state_version.clone()))
-                        })
-                        .ok()
-                        .flatten();
-                    let enabled = state
-                        .as_ref()
-                        .is_some_and(|(_, unread, version)| *unread > 0 && version.is_some());
-                    let target = menu_thread.clone();
-                    let owner = owner.clone();
-                    menu.min_w(px(200.)).item(
-                        PopupMenuItem::new("Mark as read")
-                            .icon(gpui_kit::assets::IconName::CircleCheck)
-                            .disabled(!enabled)
-                            .on_click(move |_, _, cx| {
-                                let Some((account, _, Some(version))) = &state else {
-                                    return;
-                                };
-                                let _ = owner.update(cx, |this, cx| {
-                                    if this
-                                        .view
-                                        .account
-                                        .as_ref()
-                                        .is_some_and(|current| &current.id == account)
-                                    {
-                                        this.command(Command::MarkRead {
-                                            account: account.clone(),
-                                            thread: target.clone(),
-                                            version: version.clone(),
-                                        });
-                                        cx.notify();
-                                    }
-                                });
-                            }),
-                    )
-                })
-        });
         div()
             .w(px(if self.compact { 188. } else { 288. }))
             .h_full()
@@ -787,83 +712,91 @@ impl ChatWindow {
                 div()
                     .px_5()
                     .py_2()
-                    .text_xs()
-                    .text_color(rgb(0x938aa9))
-                    .child("CONVERSATIONS"),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(MUTED))
+                            .child("Conversations"),
+                    )
+                    .child(
+                        Button::new("toggle-contact-search")
+                            .icon(gpui_kit::assets::IconName::Search)
+                            .ghost()
+                            .xsmall()
+                            .text_color(rgb(MUTED))
+                            .tooltip(if self.show_contact_search {
+                                "Hide contact search"
+                            } else {
+                                "Search contacts"
+                            })
+                            .accessibility_label(if self.show_contact_search {
+                                "Hide contact search"
+                            } else {
+                                "Search contacts"
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.show_contact_search = !this.show_contact_search;
+                                this.chat_list.update(cx, |list, cx| {
+                                    list.set_searchable(this.show_contact_search, cx);
+                                    if !this.show_contact_search {
+                                        list.set_query("", window, cx);
+                                    }
+                                    list.focus(window, cx);
+                                });
+                                this.sync_chat_list(window, cx);
+                                cx.notify();
+                            })),
+                    ),
             )
             .child(
-                div()
-                    .id("chat-list")
+                gpui_kit::component::list::List::new(&self.chat_list)
+                    .search_placeholder("Search contacts…")
+                    .small()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .px_2()
-                    .children(rows),
+                    .px_4(),
             )
             .into_any_element()
     }
     fn conversation(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.view.needs_profile {
-            return div()
-                .flex_1()
-                .h_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_4()
-                .child(div().text_2xl().child("Welcome to Whochats"))
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(MUTED))
-                        .child("Create a local profile, then sign in with your phone."),
-                )
-                .child(
-                    button("create-profile", "Create local profile").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.command(Command::CreateProfile);
-                            cx.notify();
-                        },
-                    )),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(0xc4746e))
-                        .child(self.view.error.clone().unwrap_or_default()),
-                )
-                .into_any_element();
+            return empty_state(
+                "Welcome to Whochats",
+                "Create a local profile, then sign in with your phone.",
+            )
+            .flex_1()
+            .h_full()
+            .child(
+                button("create-profile", "Create local profile").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.command(Command::CreateProfile);
+                        cx.notify();
+                    },
+                )),
+            )
+            .when_some(self.view.error.clone(), |pane, error| {
+                pane.child(Alert::error("profile-error", error).banner())
+            })
+            .into_any_element();
         }
         if self.view.account.as_ref().is_some_and(|a| !a.authenticated) {
             return self.login_panel(cx);
         }
         let Selection::Chat(id) = &self.selection else {
-            return div()
-                .flex_1()
-                .h_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_3()
-                .child(div().text_2xl().child("Your conversations, quietly."))
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(MUTED))
-                        .child("Choose a chat to read and reply."),
-                )
-                .child(
-                    div()
-                        .mt_4()
-                        .px_6()
-                        .max_w(px(520.))
-                        .text_sm()
-                        .text_color(rgb(0xc4746e))
-                        .child(self.view.error.clone().unwrap_or_default()),
-                )
-                .into_any_element();
+            return empty_state(
+                "Your conversations, quietly.",
+                "Choose a chat to read and reply.",
+            )
+            .flex_1()
+            .h_full()
+            .when_some(self.view.error.clone(), |pane, error| {
+                pane.child(Alert::error("conversation-error", error).banner())
+            })
+            .into_any_element();
         };
         let title = self
             .view
@@ -961,16 +894,7 @@ impl ChatWindow {
                     .clone()
                     .or(self.view.persistence_error.clone())
                     .or(self.view.error.clone()),
-                |pane, error| {
-                    pane.child(
-                        div()
-                            .px_6()
-                            .py_2()
-                            .text_xs()
-                            .text_color(rgb(0xc4746e))
-                            .child(error),
-                    )
-                },
+                |pane, error| pane.child(Alert::error("chat-error", error).banner()),
             )
             .child(
                 div()
@@ -978,78 +902,88 @@ impl ChatWindow {
                     .border_color(rgb(BORDER))
                     .px_4()
                     .py_3()
-                    .flex()
-                    .items_center()
-                    .gap_3()
                     .child(
-                        Button::new("attach-media")
-                            .icon(gpui_kit::assets::IconName::Plus)
-                            .ghost()
-                            .w(px(40.))
-                            .h(px(40.))
-                            .text_color(rgb(MUTED))
-                            .tooltip("Attach image or video")
-                            .accessibility_label("Attach image or video")
-                            .disabled(
-                                !ready
-                                    || self.replies.contains_key(id)
-                                    || !matches!(self.submission, Submission::Idle),
+                        InputGroup::new("composer")
+                            .w_full()
+                            .disabled(!ready)
+                            .input(Textarea::new(&self.input).min_h(px(40.)))
+                            .addon(
+                                InputGroupAddon::new("composer-actions")
+                                    .child(
+                                        Button::new("attach-media")
+                                            .icon(gpui_kit::assets::IconName::Plus)
+                                            .ghost()
+                                            .w(px(40.))
+                                            .h(px(40.))
+                                            .text_color(rgb(MUTED))
+                                            .tooltip("Attach image or video")
+                                            .accessibility_label("Attach image or video")
+                                            .disabled(
+                                                !ready
+                                                    || self.replies.contains_key(id)
+                                                    || !matches!(self.submission, Submission::Idle),
+                                            )
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.choose_attachment(window, cx)
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("stickers-toggle")
+                                            .icon(gpui_kit::assets::IconName::Sticker)
+                                            .ghost()
+                                            .w(px(40.))
+                                            .h(px(40.))
+                                            .text_color(rgb(MUTED))
+                                            .tooltip("Stickers")
+                                            .accessibility_label("Stickers")
+                                            .disabled(!ready || self.replies.contains_key(id))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_stickers(cx)
+                                            })),
+                                    ),
                             )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.choose_attachment(window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("stickers-toggle")
-                            .icon(gpui_kit::assets::IconName::Sticker)
-                            .ghost()
-                            .w(px(40.))
-                            .h(px(40.))
-                            .text_color(rgb(MUTED))
-                            .tooltip("Stickers")
-                            .accessibility_label("Stickers")
-                            .disabled(!ready || self.replies.contains_key(id))
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_stickers(cx))),
-                    )
-                    .child(
-                        div().flex_1().min_w_0().px_3().child(
-                            Textarea::new(&self.input)
-                                .appearance(false)
-                                .bordered(false)
-                                .disabled(!ready)
-                                .w_full(),
-                        ),
-                    )
-                    .child(
-                        if !self.input.read(cx).value().trim().is_empty()
-                            || matches!(self.submission, Submission::Sending { .. })
-                        {
-                            let label = if matches!(self.submission, Submission::Sending { .. }) {
-                                "Sending…"
-                            } else {
-                                "Send message"
-                            };
-                            Button::new("send")
-                                .icon(gpui_kit::assets::IconName::Send)
-                                .ghost()
-                                .w(px(40.))
-                                .h(px(40.))
-                                .text_color(rgb(self.colors.accent))
-                                .tooltip(label)
-                                .accessibility_label(label)
-                                .disabled(!can_send)
-                                .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
-                        } else {
-                            Button::new("voice-message")
-                                .icon(gpui_kit::assets::IconName::Mic)
-                                .ghost()
-                                .w(px(40.))
-                                .h(px(40.))
-                                .text_color(rgb(MUTED))
-                                .tooltip("Voice messages aren’t available yet")
-                                .accessibility_label("Voice messages aren’t available yet")
-                                .disabled(true)
-                        },
+                            .addon(
+                                InputGroupAddon::new("composer-submit")
+                                    .align(InputGroupAddonAlignment::InlineEnd)
+                                    .child(
+                                        if !self.input.read(cx).value().trim().is_empty()
+                                            || matches!(self.submission, Submission::Sending { .. })
+                                        {
+                                            let label = if matches!(
+                                                self.submission,
+                                                Submission::Sending { .. }
+                                            ) {
+                                                "Sending…"
+                                            } else {
+                                                "Send message"
+                                            };
+                                            Button::new("send")
+                                                .icon(gpui_kit::assets::IconName::Send)
+                                                .ghost()
+                                                .w(px(40.))
+                                                .h(px(40.))
+                                                .text_color(rgb(self.colors.accent))
+                                                .tooltip(label)
+                                                .accessibility_label(label)
+                                                .disabled(!can_send)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.send(window, cx)
+                                                }))
+                                        } else {
+                                            Button::new("voice-message")
+                                                .icon(gpui_kit::assets::IconName::Mic)
+                                                .ghost()
+                                                .w(px(40.))
+                                                .h(px(40.))
+                                                .text_color(rgb(MUTED))
+                                                .tooltip("Voice messages aren’t available yet")
+                                                .accessibility_label(
+                                                    "Voice messages aren’t available yet",
+                                                )
+                                                .disabled(true)
+                                        },
+                                    ),
+                            ),
                     ),
             )
             .into_any_element()
@@ -1078,20 +1012,18 @@ impl Render for ChatWindow {
             .child(self.conversation(cx))
     }
 }
-fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
-    div()
-        .id(id)
-        .role(Role::Button)
-        .px_3()
-        .py_2()
-        .rounded_md()
-        .text_xs()
-        .cursor_pointer()
-        .bg(rgb(0x302e2e))
-        .text_color(rgb(TEXT))
-        .hover(|s| s.bg(rgb(0x3c3a36)))
-        .child(label.into())
+fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
+    Button::new(id).label(label).small()
 }
+
+fn empty_state(title: &str, description: &str) -> EmptyState {
+    EmptyState::new().header(
+        EmptyHeader::new()
+            .title(EmptyTitle::new().child(title.to_owned()))
+            .description(EmptyDescription::new().child(description.to_owned())),
+    )
+}
+
 fn message_shell(message: &Message, content: impl IntoElement) -> AnyElement {
     message_component(message, content)
 }

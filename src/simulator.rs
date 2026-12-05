@@ -100,6 +100,72 @@ impl Engine {
         Ok(engine)
     }
 
+    /// Populate the temporary upstream fixture, then wait for normal sync projection.
+    pub fn seed_preview_contacts(&self, account: &str, count: u32) -> Result<()> {
+        ensure!(count <= 500, "Simulator contact count must be at most 500");
+        if count == 0 {
+            return Ok(());
+        }
+        let session = self
+            .preview
+            .as_ref()
+            .context("Contact seeding requires a self-contained simulator")?;
+        eprintln!("Seeding {count} simulator contacts and conversations…");
+        session.upstream.control(serde_json::from_value(json!({
+            "op": "seed_contacts", "account": account, "count": count,
+        }))?)?;
+        let backend = self.backend();
+        let deadline = Instant::now() + Duration::from_secs(180);
+        let mut reported = None;
+        loop {
+            let mut cursor = None;
+            let mut loaded = 0;
+            loop {
+                let page: Value = backend.catalog(
+                    account,
+                    "threads",
+                    None,
+                    wechat_core::CatalogQuery {
+                        limit: Some(200),
+                        cursor,
+                        ..Default::default()
+                    },
+                )?;
+                for chat in page["items"]
+                    .as_array()
+                    .context("Invalid simulator chat list")?
+                {
+                    if chat["id"]
+                        .as_str()
+                        .is_some_and(|id| id.starts_with("preview_contact_"))
+                        && chat["displayName"].as_str().is_some_and(|name| {
+                            !name.is_empty() && !name.starts_with("preview_contact_")
+                        })
+                    {
+                        loaded += 1;
+                    }
+                }
+                cursor = page["nextCursor"].as_str().map(str::to_owned);
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            if reported != Some(loaded) {
+                eprintln!("Synced {loaded}/{count} preview conversations");
+                reported = Some(loaded);
+            }
+            if loaded >= count {
+                break;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "Simulator contact sync timed out ({loaded}/{count})"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        Ok(())
+    }
+
     pub fn simulator_directory(&self) -> Option<&Path> {
         self.preview.as_ref().map(|session| session.root.as_path())
     }
@@ -238,5 +304,95 @@ mod tests {
         assert_eq!(message_count(&engine), count);
         drop(engine);
         assert!(root.join("hub/registry.sqlite").is_file());
+    }
+    #[test]
+    fn bulk_direct_contacts_sync_across_pages_accept_replies_and_seed_only_once() {
+        let scratch = tempfile::tempdir().unwrap();
+        let directory = scratch.path().join("preview");
+        let engine = Engine::preview(Some(&directory), "preview").unwrap();
+        engine.seed_preview_contacts("preview", 205).unwrap();
+        let backend = engine.backend();
+        let page: Value = backend
+            .catalog(
+                "preview",
+                "threads",
+                None,
+                wechat_core::CatalogQuery {
+                    limit: Some(200),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(page["items"].as_array().unwrap().len(), 200);
+        assert!(page["nextCursor"].is_string());
+        let messages = || -> Value {
+            backend
+                .catalog(
+                    "preview",
+                    "messages",
+                    Some("preview_contact_0001"),
+                    Default::default(),
+                )
+                .unwrap()
+        };
+        let before = messages();
+        assert_eq!(before["items"].as_array().unwrap().len(), 6);
+        assert!(
+            before["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| message["direction"] == "outgoing")
+        );
+        engine.seed_preview_contacts("preview", 205).unwrap();
+        assert_eq!(messages()["items"], before["items"]);
+        let receipt = backend
+            .send(
+                "preview",
+                "preview_contact_0001",
+                &crate::state::SendContent::Text {
+                    text: "A reply to the seeded contact".into(),
+                },
+                "preview-contact-reply",
+            )
+            .unwrap();
+        assert!(matches!(
+            crate::model::send_outcome(&receipt),
+            Some("queued" | "accepted")
+        ));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let receipt: Value = backend
+                .send_by_key("preview", "preview-contact-reply")
+                .unwrap();
+            if crate::model::send_outcome(&receipt) == Some("accepted")
+                && messages()["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|message| message["body"] == "A reply to the seeded contact")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Seeded contact reply did not sync"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        drop(backend);
+        drop(engine);
+        let engine = Engine::preview(Some(&directory), "preview").unwrap();
+        engine.seed_preview_contacts("preview", 205).unwrap();
+        let messages: Value = engine
+            .backend()
+            .catalog(
+                "preview",
+                "messages",
+                Some("preview_contact_0001"),
+                Default::default(),
+            )
+            .unwrap();
+        assert_eq!(messages["items"].as_array().unwrap().len(), 7);
     }
 }

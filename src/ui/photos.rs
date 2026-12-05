@@ -27,84 +27,54 @@ impl ChatWindow {
             self.view.sticker_images.get(&key),
             Some(ImageLoad::Failed(_))
         );
-        let group: SharedString = format!("video-hover-{}", message.id).into();
-        let thumbnail = if let Some(image) = self.stickers.rendered.get(&key) {
-            img(image.clone())
-                .w_full()
-                .h_full()
-                .object_fit(ObjectFit::Contain)
-                .into_any_element()
+        let image = self.stickers.rendered.get(&key).cloned();
+        let status = if failed {
+            AttachmentStatus::Failed
+        } else if image.is_some() {
+            AttachmentStatus::Complete
         } else {
-            div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(rgb(MUTED))
-                .child(if failed {
-                    "Video"
-                } else {
-                    "Loading preview…"
-                })
-                .into_any_element()
+            AttachmentStatus::Processing
         };
+        let media = AttachmentMedia::new()
+            .size_full()
+            .when_some(image, |media, image| {
+                media.child(img(image).size_full().object_fit(ObjectFit::Contain))
+            })
+            .overlay(if opening {
+                gpui_kit::component::spinner::Spinner::new()
+                    .small()
+                    .into_any_element()
+            } else {
+                gpui_kit::component::Icon::new(gpui_kit::assets::IconName::Play).into_any_element()
+            });
         let action_key = key.clone();
-        let mut content = div().flex().flex_col().gap_2().child(
-            div()
-                .id(SharedString::from(format!("video-{}", message.id)))
-                .role(Role::Button)
-                .group(group.clone())
-                .relative()
-                .w(px(280.))
-                .h(px(180.))
-                .rounded(px(18.))
-                .overflow_hidden()
-                .bg(rgb(PANEL))
-                .cursor_pointer()
-                .child(thumbnail)
-                .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(rgba(0x181616dd))
-                        .text_sm()
-                        .text_color(rgb(TEXT))
-                        .when(!opening, |overlay| {
-                            overlay
-                                .invisible()
-                                .group_hover(&group, |overlay| overlay.visible())
-                        })
-                        .child(if opening {
-                            "Opening video…"
-                        } else {
-                            "Open in external player"
-                        }),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if !this.selected_messages.is_empty()
-                        || this.view.opening_videos.contains(&action_key)
-                    {
-                        return;
-                    }
-                    this.command(Command::OpenVideo(action_key.clone()));
-                    cx.notify();
-                })),
-        );
-        if failed {
-            content = content.child(
-                button(
-                    SharedString::from(format!("retry-video-preview-{}", message.id)),
-                    "Retry preview",
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.command(Command::StickerImage(key.clone()));
-                    cx.notify();
-                })),
-            );
-        }
+        let content = Attachment::new()
+            .id(SharedString::from(format!("video-{}", message.id)))
+            .axis(Axis::Vertical)
+            .w(px(280.))
+            .h(px(180.))
+            .max_w_full()
+            .bg(rgb(PANEL))
+            .status(status)
+            .tooltip(if opening {
+                "Opening video…"
+            } else {
+                "Open in external player"
+            })
+            .media(media)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.selected_messages.is_empty()
+                    || this.view.opening_videos.contains(&action_key)
+                {
+                    return;
+                }
+                this.command(Command::OpenVideo(action_key.clone()));
+                cx.notify();
+            }))
+            .on_retry(cx.listener(move |this, _, _, cx| {
+                this.command(Command::StickerImage(key.clone()));
+                cx.notify();
+            }));
         message_shell(message, content)
     }
 
@@ -123,87 +93,69 @@ impl ChatWindow {
             self.view.sticker_images.get(&key),
             Some(ImageLoad::Failed(_))
         );
-        let mut content = div().flex().flex_col().gap_2();
-        if let Some(image) = self.stickers.rendered.get(&key) {
-            let dimensions = match self.view.sticker_images.get(&key) {
-                Some(ImageLoad::Ready(p)) => p.frames[0].buffer().dimensions(),
-                _ => (240, 180),
-            };
-            let scale = (280. / dimensions.0 as f32)
-                .min(220. / dimensions.1 as f32)
-                .min(1.);
-            let message_id = message.id.clone();
-            content = content.child(
-                div()
-                    .id(SharedString::from(format!("photo-{}", message.id)))
-                    .cursor_pointer()
-                    .rounded(px(18.))
-                    .overflow_hidden()
-                    .child(
-                        img(image.clone())
-                            .w(px(dimensions.0 as f32 * scale))
-                            .h(px(dimensions.1 as f32 * scale))
-                            .object_fit(ObjectFit::Contain),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if !this.selected_messages.is_empty() {
-                            return;
-                        }
-                        if let Some(key) = this.image_key(
-                            ImageTarget::Photo {
-                                message: message_id.clone(),
-                                expanded: true,
-                            },
-                            false,
-                        ) {
-                            this.pending_photo = Some(key.clone());
-                            this.command(Command::StickerImage(key));
-                            this.finish_photo(window, cx);
-                            cx.notify();
-                        }
-                    })),
-            );
-        } else {
-            content = content.child(
-                div()
-                    .w(px(240.))
-                    .h(px(160.))
-                    .rounded(px(18.))
-                    .bg(rgb(0x252222))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_sm()
-                    .text_color(rgb(MUTED))
-                    .child(if failed {
-                        "Photo unavailable"
-                    } else {
-                        "Loading photo…"
-                    }),
-            );
-        }
-        if failed {
-            content = content.child(
-                button(
-                    SharedString::from(format!("retry-photo-{}", message.id)),
-                    "Retry photo",
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.command(Command::StickerImage(key.clone()));
-                    cx.notify();
-                })),
-            );
-        }
-        if self.pending_photo.as_ref().is_some_and(
+        let image = self.stickers.rendered.get(&key).cloned();
+        let dimensions = match self.view.sticker_images.get(&key) {
+            Some(ImageLoad::Ready(p)) => p.frames[0].buffer().dimensions(),
+            _ => (240, 160),
+        };
+        let scale = (280. / dimensions.0 as f32)
+            .min(220. / dimensions.1 as f32)
+            .min(1.);
+        let opening = self.pending_photo.as_ref().is_some_and(
             |k| matches!(&k.target, ImageTarget::Photo {message: id, ..} if id == &message.id),
-        ) {
-            content = content.child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child("Opening photo…"),
-            );
-        }
+        );
+        let status = if failed {
+            AttachmentStatus::Failed
+        } else if image.is_some() {
+            AttachmentStatus::Complete
+        } else {
+            AttachmentStatus::Processing
+        };
+        let available = image.is_some();
+        let message_id = message.id.clone();
+        let content = Attachment::new()
+            .id(SharedString::from(format!("photo-{}", message.id)))
+            .axis(Axis::Vertical)
+            .w(px(dimensions.0 as f32 * scale))
+            .h(px(dimensions.1 as f32 * scale))
+            .max_w_full()
+            .status(status)
+            .tooltip(if opening {
+                "Opening photo…"
+            } else {
+                "Open photo"
+            })
+            .media(
+                AttachmentMedia::new()
+                    .size_full()
+                    .when_some(image, |media, image| media.src(image))
+                    .when(opening, |media| {
+                        media.overlay(gpui_kit::component::spinner::Spinner::new().small())
+                    }),
+            )
+            .when(available, |content| {
+                content.on_click(cx.listener(move |this, _, window, cx| {
+                    if !this.selected_messages.is_empty() {
+                        return;
+                    }
+                    if let Some(key) = this.image_key(
+                        ImageTarget::Photo {
+                            message: message_id.clone(),
+                            expanded: true,
+                        },
+                        false,
+                    ) {
+                        this.pending_photo = Some(key.clone());
+                        this.command(Command::StickerImage(key));
+                        this.finish_photo(window, cx);
+                        cx.notify();
+                    }
+                }))
+            })
+            .on_retry(cx.listener(move |this, _, _, cx| {
+                this.command(Command::StickerImage(key.clone()));
+                cx.notify();
+            }));
         message_shell(message, content)
     }
 

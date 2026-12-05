@@ -189,7 +189,7 @@ impl ChatWindow {
             return div().into_any_element();
         }
         let text = self.selected_text();
-        div()
+        Toolbar::new("message-selection")
             .px_6()
             .py_2()
             .border_b_1()
@@ -197,7 +197,7 @@ impl ChatWindow {
             .flex()
             .items_center()
             .gap_3()
-            .child(
+            .content(
                 div()
                     .flex_1()
                     .text_sm()

@@ -1,0 +1,48 @@
+# Temporary direct-contact preview extension of agent-wechat d770a28272e854a60f7a673b5096e594aac84064.
+[package]
+name = "wechat-simulator"
+version = "3.10.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+
+[features]
+default = ["calls-fixture"]
+calls-fixture = ["wechat-api/experimental-calls", "wechat-core/experimental-calls", "tokio/io-std"]
+
+[[bin]]
+name = "wx-dev"
+path = "src/main.rs"
+
+[[bin]]
+name = "wx-calls-fixture"
+path = "src/calls_fixture.rs"
+required-features = ["calls-fixture"]
+
+[dependencies]
+anyhow = { version = "1" }
+axum = { version = "0.8" }
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net", "process", "io-util"] }
+rusqlite = { version = "0.32", features = ["bundled-sqlcipher-vendored-openssl"] }
+sha2 = { version = "0.10" }
+subtle = "2"
+fs2 = { version = "0.4" }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+wechat-profile = { git = "https://github.com/thisnick/agent-wechat", rev = "d770a28272e854a60f7a673b5096e594aac84064" }
+wechat-core = { git = "https://github.com/thisnick/agent-wechat", rev = "d770a28272e854a60f7a673b5096e594aac84064" }
+wechat-api = { git = "https://github.com/thisnick/agent-wechat", rev = "d770a28272e854a60f7a673b5096e594aac84064" }
+wechat-store = { git = "https://github.com/thisnick/agent-wechat", rev = "d770a28272e854a60f7a673b5096e594aac84064" }
+wechat-protocol = { git = "https://github.com/thisnick/agent-wechat", rev = "d770a28272e854a60f7a673b5096e594aac84064", default-features = false, features = ["voice-silk", "pure-rust-crypto"] }
+wechat-platform = { git = "https://github.com/thisnick/agent-wechat", rev = "d770a28272e854a60f7a673b5096e594aac84064" }
+qrcodegen = "1.8.0"
+base64 = { version = "0.22" }
+pinyin = { version = "0.11" }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+rqrr = { version = "0.11.0", default-features = false }
