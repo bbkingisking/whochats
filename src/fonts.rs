@@ -14,15 +14,14 @@ pub fn init(cx: &mut App) -> anyhow::Result<()> {
         };
     }
     let mut fonts = embedded!["pretendard", "Pretendard";
-        "Thin", "ExtraLight", "Light", "Regular", "Medium", "SemiBold",
-        "Bold", "ExtraBold", "Black",
+        "Regular", "Medium", "SemiBold",
     ];
     // Pinned upstream releases: @ibm/plex-sans-sc@1.1.0 and @ibm/plex-sans-tc@1.1.1.
     fonts.extend(embedded!["ibm-plex-sans-sc", "IBMPlexSansSC";
-        "Thin", "ExtraLight", "Light", "Regular", "Text", "Medium", "SemiBold", "Bold",
+        "Regular", "Medium", "SemiBold",
     ]);
     fonts.extend(embedded!["ibm-plex-sans-tc", "IBMPlexSansTC";
-        "Thin", "ExtraLight", "Light", "Regular", "Text", "Medium", "SemiBold", "Bold",
+        "Regular", "Medium", "SemiBold",
     ]);
     cx.text_system().add_fonts(fonts)?;
 
