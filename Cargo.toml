@@ -32,5 +32,7 @@ ksni = { version = "0.3.6", features = ["blocking"] }
 resvg = { version = "0.46", default-features = false }
 
 [patch.crates-io]
-# Quill's Wayland keymap fixes: shinycake/quill@4791f6b12cbd2aece1a55a4363dc2d64bdc6f164.
-gpui-pre-linux = { path = "third_party/gpui-pre-linux" }
+# Exact 0.3.14 snapshots: Quill's Wayland safeguards, upstream color fix #67539,
+# and role-aware non-Latin fallback loading from pending upstream PR #67137.
+gpui-pre-linux = { git = "https://github.com/bbkingisking/gpui-pre", rev = "c2f679a7de83e18a182bd5b18560a1ec932bf1a7" }
+gpui-pre-wgpu = { git = "https://github.com/bbkingisking/gpui-pre", rev = "c2f679a7de83e18a182bd5b18560a1ec932bf1a7" }

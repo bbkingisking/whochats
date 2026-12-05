@@ -3011,6 +3011,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-linux"
 version = "0.3.14"
+source = "git+https://github.com/bbkingisking/gpui-pre?rev=c2f679a7de83e18a182bd5b18560a1ec932bf1a7#c2f679a7de83e18a182bd5b18560a1ec932bf1a7"
 dependencies = [
  "accesskit",
  "accesskit_unix",
@@ -3265,8 +3266,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-wgpu"
 version = "0.3.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bbfee2ae183cf4bf5b1ee3a73f2b8fd726f0b78861b0c950308f6e9d0a33f2c"
+source = "git+https://github.com/bbkingisking/gpui-pre?rev=c2f679a7de83e18a182bd5b18560a1ec932bf1a7#c2f679a7de83e18a182bd5b18560a1ec932bf1a7"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -3283,6 +3283,7 @@ dependencies = [
  "raw-window-handle",
  "smallvec",
  "swash",
+ "ttf-parser",
  "unicode-bidi",
  "unicode-segmentation",
  "web-sys",
