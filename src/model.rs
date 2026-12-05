@@ -305,15 +305,13 @@ mod tests {
     }
     #[test]
     fn copy_url_requires_an_active_subtype_five_card_and_preserves_query() {
-        let request: Value =
-            serde_json::from_str(include_str!("../fixtures/shared-links/xiaohongshu.json"))
-                .unwrap();
+        let url = "https://www.xiaohongshu.com/discovery/item/test?source=share&lang=zh";
         let mut message: Message = serde_json::from_value(serde_json::json!({
             "id": "share", "type": 49, "appMessageType": 5,
-            "link": {"url": request["url"]}
+            "link": {"url": url}
         }))
         .unwrap();
-        assert_eq!(message.copy_url(), request["url"].as_str());
+        assert_eq!(message.copy_url(), Some(url));
         assert_eq!(
             message.link.as_ref().unwrap().site_brand().unwrap().0,
             "小红书"

@@ -727,13 +727,17 @@ mod tests {
     }
     #[test]
     fn thumbnail_cache_ignores_legacy_and_other_store_references() {
-        let backend = Backend::stub(|name, _| match name {
+        let mut encoded = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::new(32, 24))
+            .write_to(&mut encoded, image::ImageFormat::Jpeg)
+            .unwrap();
+        let thumbnail = encoded.into_inner();
+        let remote_thumbnail = thumbnail.clone();
+        let backend = Backend::stub(move |name, _| match name {
             "message_media" => Ok(json!({"items": [
                 {"id":"thumb", "state":"available", "variant":"thumbnail", "contentType":"image/jpeg"}
             ]})),
-            "media_content" => Ok(json!(
-                include_bytes!("../fixtures/shared-links/xiaohongshu.jpg").as_slice()
-            )),
+            "media_content" => Ok(json!(remote_thumbnail)),
             _ => panic!("Unexpected thumbnail request: {name}"),
         });
         let key = ImageKey {
@@ -754,18 +758,11 @@ mod tests {
         }
         let stopped = std::sync::atomic::AtomicBool::new(false);
         let actual = load_cached(&backend, &key, &stopped, Some(&mut cache)).unwrap();
-        let expected = decode_for_key(
-            include_bytes!("../fixtures/shared-links/xiaohongshu.jpg"),
-            &key,
-        )
-        .unwrap();
+        let expected = decode_for_key(&thumbnail, &key).unwrap();
         assert_eq!(actual.frames[0].buffer(), expected.frames[0].buffer());
         let identity =
             serde_json::to_string(&(backend.cache_namespace(), &key.account, &key.target)).unwrap();
-        assert_eq!(
-            cache.read(&identity).unwrap().unwrap(),
-            include_bytes!("../fixtures/shared-links/xiaohongshu.jpg")
-        );
+        assert_eq!(cache.read(&identity).unwrap().unwrap(), thumbnail);
     }
 
     #[test]
