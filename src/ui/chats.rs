@@ -176,13 +176,10 @@ impl ChatWindow {
             .when(chat.unread_count > 0, |row| {
                 row.child(
                     div()
-                        .px_2()
-                        .py_1()
+                        .size(px(8.))
+                        .flex_shrink_0()
                         .rounded_full()
-                        .bg(rgb(self.colors.accent))
-                        .text_color(rgb(PANEL))
-                        .text_xs()
-                        .child(chat.unread_count.to_string()),
+                        .bg(rgb(0xe46876)),
                 )
             })
             .context_menu(move |menu, _, cx| {

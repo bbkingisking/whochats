@@ -119,7 +119,11 @@ pub(super) fn contact(db: &Connection, account: &str, username: &str) -> Result<
     }
     fields.push(p::bytes(6, &p::buffer(b"")));
     fields.push(p::bytes(2, &p::bytes(1, name.as_bytes())));
-    if !is_self {
+    let without_avatar: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM fixture_avatars WHERE account=?1 AND username=?2 AND data IS NULL)",
+        params![account, username], |r| r.get(0),
+    )?;
+    if !is_self && !without_avatar {
         fields.push(p::bytes(
             40,
             format!("agentwechat-simulator://avatar/{username}").as_bytes(),

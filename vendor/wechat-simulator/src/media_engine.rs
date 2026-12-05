@@ -14,6 +14,22 @@ pub(super) fn request(
     check_session(db, session)?;
     match input {
         MediaRequest::Sticker { descriptor } => {
+            let custom: Option<Vec<u8>> = db
+                .query_row(
+                    "SELECT data FROM fixture_stickers WHERE account=?1 AND url=?2",
+                    params![session.account, descriptor.url],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(bytes) = custom {
+                ensure!(
+                    descriptor.expected_bytes == bytes.len() as u64
+                        && descriptor.expected_md5 == hex(&wechat_protocol::crypto::md5(&bytes))
+                        && descriptor.expires_at.is_none(),
+                    "simulator_sticker_not_found"
+                );
+                return Ok(json!(STANDARD.encode(bytes)));
+            }
             let bytes = include_bytes!("../fixtures/sticker.gif");
             ensure!(
                 descriptor.url == sticker_url(&session.account)

@@ -145,16 +145,16 @@ fn main() -> Result<()> {
         Theme::change(ThemeMode::Dark, None, cx);
         Theme::update(cx, |theme| {
             theme.colors.background = rgb(0x181616).into();
-            theme.colors.foreground = rgb(0xc5c9c5).into();
+            theme.colors.foreground = rgb(0xffffff).into();
             theme.colors.border = rgb(0x302d2d).into();
             theme.colors.input = rgb(0x211f1f).into();
             theme.colors.primary = rgb(colors.accent).into();
             theme.colors.ring = rgb(colors.accent).into();
             theme.colors.popover = rgb(0x0d0c0c).into();
-            theme.colors.popover_foreground = rgb(0xc5c9c5).into();
+            theme.colors.popover_foreground = rgb(0xffffff).into();
             theme.colors.accent = rgb(colors.selected_message).into();
-            theme.colors.accent_foreground = rgb(0xc5c9c5).into();
-            theme.colors.muted_foreground = rgb(0xa6a69c).into();
+            theme.colors.accent_foreground = rgb(0xffffff).into();
+            theme.colors.muted_foreground = rgb(0xffffff).into();
             theme.colors.scrollbar = rgba(0x18161600).into();
             theme.colors.scrollbar_thumb = rgb(0x4b4844).into();
             theme.colors.scrollbar_thumb_hover = rgb(0x716e61).into();

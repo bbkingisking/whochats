@@ -494,7 +494,34 @@ impl Backend {
     }
     pub fn avatar(&self, account: &str, id: &str) -> Result<Vec<u8>> {
         test_reply!(self, "avatar", json!({"account":account,"id":id}));
-        self.run(async { Ok(self.core.contact_account(account).avatar(id).await?.bytes) })
+        self.run(async {
+            let contacts = self.core.contact_account(account);
+            match contacts.avatar(id).await {
+                Ok(cached) => return Ok(cached.bytes),
+                Err(error) if has_code(&error, "requested bytes are not cached") => {}
+                Err(error) => return Err(error),
+            }
+            // Reading an avatar only consults the profile cache. Populate it through
+            // the normal metadata operation before asking the reader again.
+            let operation = contacts.refresh_avatar(id.to_owned(), None)?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                let current =
+                    serde_json::to_value(self.core.store.operation(account, &operation.id)?)?;
+                match current["state"].as_str() {
+                    Some("succeeded") => return Ok(contacts.avatar(id).await?.bytes),
+                    Some("failed" | "expired" | "rejected" | "cancelled" | "needs_login") => {
+                        anyhow::bail!("Avatar refresh failed: {}", current["result"]);
+                    }
+                    _ => {}
+                }
+                ensure!(
+                    std::time::Instant::now() < deadline,
+                    "Avatar refresh timed out"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
     }
     pub fn copy_media(&self, account: &str, id: &str, mut file: std::fs::File) -> Result<()> {
         #[cfg(test)]

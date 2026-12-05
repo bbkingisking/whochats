@@ -46,8 +46,8 @@ use whochats::{
 const BG: u32 = 0x181616;
 const PANEL: u32 = 0x0d0c0c;
 const BORDER: u32 = 0x302d2d;
-const TEXT: u32 = 0xc5c9c5;
-const MUTED: u32 = 0xa6a69c;
+const TEXT: u32 = 0xffffff;
+const MUTED: u32 = 0xffffff;
 
 enum Selection {
     Initial,

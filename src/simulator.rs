@@ -122,18 +122,17 @@ impl Engine {
     fn wait_preview_link(&self, account: &str) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            let messages: Value = self.backend.catalog(
-                account,
-                "messages",
-                Some("filehelper"),
-                Default::default(),
-            )?;
-            if messages["items"].as_array().is_some_and(|items| {
-                items
-                    .iter()
-                    .any(|m| m["link"]["title"] == "这才是龙的基本特征，惊不惊喜，意不意外")
-            }) {
-                return Ok(());
+            for peer in ["filehelper", "sim_mei"] {
+                let messages: Value =
+                    self.backend
+                        .catalog(account, "messages", Some(peer), Default::default())?;
+                if messages["items"].as_array().is_some_and(|items| {
+                    items
+                        .iter()
+                        .any(|m| m["link"]["title"] == "这才是龙的基本特征，惊不惊喜，意不意外")
+                }) {
+                    return Ok(());
+                }
             }
             ensure!(
                 Instant::now() < deadline,
@@ -312,6 +311,15 @@ mod tests {
         let root = session.root.clone();
         let address = session.address;
         assert_eq!(message_count(&engine), 1);
+        let avatar = engine.backend().avatar("preview", "sim_mei").unwrap();
+        assert_eq!(
+            image::guess_format(&avatar).unwrap(),
+            image::ImageFormat::Png
+        );
+        assert_eq!(
+            engine.backend().avatar("preview", "sim_mei").unwrap(),
+            avatar
+        );
         let messages: Value = engine
             .backend()
             .catalog("preview", "messages", Some("sim_mei"), Default::default())

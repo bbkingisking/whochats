@@ -82,6 +82,8 @@ impl Engine {
         CREATE TABLE IF NOT EXISTS contact_settings(account TEXT NOT NULL, username TEXT NOT NULL, remark TEXT NOT NULL DEFAULT '', privacy INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account,username));
         CREATE TABLE IF NOT EXISTS metadata_faults(account TEXT NOT NULL, kind TEXT NOT NULL, remaining INTEGER NOT NULL, PRIMARY KEY(account,kind));
         INSERT OR IGNORE INTO groups(account,room,name,members) SELECT account,room,name,members FROM group_creations;")?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS fixture_avatars(account TEXT NOT NULL,username TEXT NOT NULL,data BLOB,PRIMARY KEY(account,username));
+        CREATE TABLE IF NOT EXISTS fixture_stickers(account TEXT NOT NULL,url TEXT NOT NULL,data BLOB NOT NULL,PRIMARY KEY(account,url));")?;
         // Member and detail versions advance when another member changes a group.
         let versioned: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('groups') WHERE name='version')",
@@ -248,6 +250,17 @@ impl Engine {
             Request::Avatar { session, username } => {
                 check_session(&db, &session)?;
                 validate_destination(&db, &session.account, &username)?;
+                if let Some(data) = db
+                    .query_row(
+                        "SELECT data FROM fixture_avatars WHERE account=?1 AND username=?2",
+                        params![session.account, username],
+                        |r| r.get::<_, Option<Vec<u8>>>(0),
+                    )
+                    .optional()?
+                    .flatten()
+                {
+                    return Ok(serde_json::to_value(data)?);
+                }
                 let color = Sha256::digest(username.as_bytes());
                 let image = image::RgbImage::from_fn(64, 64, |x, y| {
                     if (x / 12 + y / 12) % 2 == 0 {
@@ -1479,6 +1492,68 @@ mod tests {
             generation: u64::from_le_bytes(reply.state.cookie.as_slice().try_into().unwrap()),
         }
     }
+    #[test]
+    fn custom_fixture_assets_are_account_bound_and_allow_missing_avatars() {
+        let temp = wechat_platform::private_tempdir("sim-custom-assets-").unwrap();
+        let engine = Engine::open(&temp.path().join("state.sqlite")).unwrap();
+        let session = login(&engine, "first");
+        let other = login(&engine, "other");
+        let bytes = include_bytes!("../fixtures/sticker.gif").to_vec();
+        let url = "https://snsvideo.c2c.wechat.com/agentwechat-simulator/custom.gif";
+        {
+            let db = engine.db.lock().unwrap();
+            db.execute(
+                "INSERT INTO fixture_avatars VALUES('first','sim_mei',?1)",
+                [&bytes],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO fixture_avatars VALUES('first','sim_daniel',NULL)",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO fixture_stickers VALUES('first',?1,?2)",
+                params![url, bytes],
+            )
+            .unwrap();
+            let with = p::decode(&groups::contact(&db, "first", "sim_mei").unwrap()).unwrap();
+            let without = p::decode(&groups::contact(&db, "first", "sim_daniel").unwrap()).unwrap();
+            assert!(with.iter().any(|f| f.number == 40));
+            assert!(!without.iter().any(|f| f.number == 40));
+        }
+        let avatar: Vec<u8> = serde_json::from_value(
+            engine
+                .request(Request::Avatar {
+                    session: session.clone(),
+                    username: "sim_mei".into(),
+                })
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(avatar, bytes);
+        let descriptor = wechat_protocol::media::StickerDescriptor {
+            url: url.into(),
+            expected_bytes: bytes.len() as u64,
+            expected_md5: wechat_protocol::crypto::md5(&bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+            expires_at: None,
+        };
+        let fetch = |session: Session, descriptor| {
+            engine.request(Request::Media {
+                session,
+                request: MediaRequest::Sticker { descriptor },
+            })
+        };
+        assert!(fetch(session.clone(), descriptor.clone()).is_ok());
+        assert!(fetch(other, descriptor.clone()).is_err());
+        let mut bad = descriptor;
+        bad.expected_bytes += 1;
+        assert!(fetch(session, bad).is_err());
+    }
+
     fn send(session: &Session, client_id: u32) -> Request {
         Request::SendText {
             session: Session {
