@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
+default = ["bundled-fonts"]
+bundled-fonts = []
 simulator = ["dep:wechat-simulator", "dep:axum", "dep:wechat-platform"]
 x11 = ["gpui-kit/x11"]
 

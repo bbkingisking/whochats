@@ -1,11 +1,13 @@
 use gpui_kit::{App, Font, FontFallbacks, Global, component::Theme, font};
+#[cfg(feature = "bundled-fonts")]
 use std::borrow::Cow;
 
 struct UiFont(Font);
 
 impl Global for UiFont {}
 
-pub fn init(cx: &mut App) -> anyhow::Result<()> {
+#[cfg(feature = "bundled-fonts")]
+fn load_bundled_fonts(cx: &mut App) -> anyhow::Result<()> {
     macro_rules! embedded {
         ($directory:literal, $family:literal; $($weight:literal),+ $(,)?) => {
             vec![$(Cow::Borrowed(include_bytes!(concat!(
@@ -23,24 +25,42 @@ pub fn init(cx: &mut App) -> anyhow::Result<()> {
     fonts.extend(embedded!["ibm-plex-sans-tc", "IBMPlexSansTC";
         "Regular", "Medium", "SemiBold",
     ]);
-    cx.text_system().add_fonts(fonts)?;
+    cx.text_system().add_fonts(fonts)
+}
+
+pub fn init(cx: &mut App) -> anyhow::Result<()> {
+    #[cfg(feature = "bundled-fonts")]
+    load_bundled_fonts(cx)?;
 
     let installed = cx.text_system().all_font_names();
-    let mut ui_font = font("Pretendard");
-    // Preserve color emoji, then prefer bundled Chinese faces over host fonts.
+    let available = |family: &str| installed.iter().any(|name| name == family);
+    let family = if available("Pretendard") {
+        "Pretendard"
+    } else {
+        ".SystemUIFont"
+    };
+    let mut ui_font = font(family);
+    // Preserve color emoji, then prefer the requested Chinese families when available.
     // SC is the default for untagged chat text; TC covers its remaining gaps.
-    let mut fallbacks: Vec<String> = ["Apple Color Emoji", "Noto Color Emoji", "Segoe UI Emoji"]
-        .into_iter()
-        .filter(|family| installed.iter().any(|name| name == family))
-        .map(str::to_owned)
-        .collect();
-    fallbacks.extend(["IBM Plex Sans SC".to_owned(), "IBM Plex Sans TC".to_owned()]);
-    ui_font.fallbacks = Some(FontFallbacks::from_fonts(fallbacks));
+    let fallbacks: Vec<String> = [
+        "Apple Color Emoji",
+        "Noto Color Emoji",
+        "Segoe UI Emoji",
+        "IBM Plex Sans SC",
+        "IBM Plex Sans TC",
+    ]
+    .into_iter()
+    .filter(|family| available(family))
+    .map(str::to_owned)
+    .collect();
+    if !fallbacks.is_empty() {
+        ui_font.fallbacks = Some(FontFallbacks::from_fonts(fallbacks));
+    }
     cx.set_global(UiFont(ui_font));
 
     // Seed the theme before component initialization probes its defaults.
     let mut theme = Theme::default();
-    theme.font_family = "Pretendard".into();
+    theme.font_family = family.into();
     theme.mono_font_family = [
         "IBM Plex Mono",
         "Noto Sans Mono",
@@ -50,9 +70,9 @@ pub fn init(cx: &mut App) -> anyhow::Result<()> {
         "Consolas",
     ]
     .into_iter()
-    .find(|family| installed.iter().any(|name| name == family))
-    .unwrap_or("Pretendard")
-    .into();
+    .find(|family| available(family))
+    .map(Into::into)
+    .unwrap_or_else(|| theme.mono_font_family.clone());
     cx.set_global(theme);
     Ok(())
 }
