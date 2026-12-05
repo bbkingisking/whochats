@@ -2,6 +2,7 @@
 //! decoded off the UI thread.
 use crate::backend::Backend;
 mod cache;
+mod video;
 use anyhow::{Context, Result, bail};
 use image::{
     AnimationDecoder, Frame, ImageDecoder, ImageReader,
@@ -91,6 +92,7 @@ pub enum ImageTarget {
     Sticker(StickerSource),
     Message(String),
     LinkThumbnail(String),
+    VideoThumbnail(String),
     Photo { message: String, expanded: bool },
 }
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -137,8 +139,12 @@ pub struct MediaRequest {
     pub backend: Backend,
     pub key: ImageKey,
 }
+enum Request {
+    Image(MediaRequest),
+    OpenVideo(MediaRequest),
+}
 pub struct Pool {
-    tx: Option<SyncSender<MediaRequest>>,
+    tx: Option<SyncSender<Request>>,
     threads: Vec<thread::JoinHandle<()>>,
     stopped: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -147,7 +153,7 @@ impl Pool {
         reply: SyncSender<crate::worker::Command>,
         stopped: Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<Self> {
-        let (tx, rx) = mpsc::sync_channel::<MediaRequest>(48);
+        let (tx, rx) = mpsc::sync_channel::<Request>(48);
         let rx = Arc::new(Mutex::new(rx));
         let mut threads = Vec::new();
         let cache_path = cache::default_path();
@@ -170,6 +176,7 @@ impl Pool {
                                         None
                                     }
                                 });
+                        let mut videos = std::collections::HashMap::new();
                         loop {
                             let request = match rx.lock() {
                                 Ok(rx) => rx.recv(),
@@ -181,17 +188,34 @@ impl Pool {
                             if stopped.load(std::sync::atomic::Ordering::Acquire) {
                                 break;
                             }
-                            let result = load_cached(
-                                &request.backend,
-                                &request.key,
-                                &stopped,
-                                cache.as_mut(),
-                            )
-                            .map(Arc::new)
-                            .map_err(|e| e.to_string());
-                            let mut response = crate::worker::Command::StickerImageFinished {
-                                key: request.key,
-                                result,
+                            let mut response = match request {
+                                Request::Image(request) => {
+                                    let result = load_cached(
+                                        &request.backend,
+                                        &request.key,
+                                        &stopped,
+                                        cache.as_mut(),
+                                    )
+                                    .map(Arc::new)
+                                    .map_err(|e| e.to_string());
+                                    crate::worker::Command::StickerImageFinished {
+                                        key: request.key,
+                                        result,
+                                    }
+                                }
+                                Request::OpenVideo(request) => {
+                                    let result = video::open(
+                                        &request.backend,
+                                        &request.key,
+                                        &stopped,
+                                        &mut videos,
+                                    )
+                                    .map_err(|e| e.to_string());
+                                    crate::worker::Command::VideoOpened {
+                                        key: request.key,
+                                        result,
+                                    }
+                                }
                             };
                             loop {
                                 if stopped.load(std::sync::atomic::Ordering::Acquire) {
@@ -216,6 +240,12 @@ impl Pool {
         })
     }
     pub fn request(&self, request: MediaRequest) -> Result<()> {
+        self.enqueue(Request::Image(request))
+    }
+    pub fn open_video(&self, request: MediaRequest) -> Result<()> {
+        self.enqueue(Request::OpenVideo(request))
+    }
+    fn enqueue(&self, request: Request) -> Result<()> {
         self.tx
             .as_ref()
             .context("Preview worker stopped")?
@@ -383,7 +413,9 @@ fn load_cached(
     let asset = match &key.target {
         ImageTarget::Avatar(_) => unreachable!(),
         ImageTarget::Sticker(source) => sticker_asset(backend, key, source, stopped)?,
-        ImageTarget::LinkThumbnail(id) => message_asset(backend, key, id, "thumbnail", stopped)?,
+        ImageTarget::LinkThumbnail(id) | ImageTarget::VideoThumbnail(id) => {
+            message_asset(backend, key, id, "thumbnail", stopped)?
+        }
         ImageTarget::Message(id) => message_asset(backend, key, id, "best", stopped)?,
         ImageTarget::Photo { message, expanded } => message_asset(
             backend,
@@ -417,7 +449,9 @@ fn decode_for_key(bytes: &[u8], key: &ImageKey) -> Result<Pixels> {
     match key.target {
         ImageTarget::Avatar(_) => decode_bounded(bytes, false, 96),
         ImageTarget::Photo { expanded, .. } => decode_photo(bytes, expanded),
-        ImageTarget::LinkThumbnail(_) => decode_bounded(bytes, false, 320),
+        ImageTarget::LinkThumbnail(_) | ImageTarget::VideoThumbnail(_) => {
+            decode_bounded(bytes, false, 320)
+        }
         _ => decode(bytes, key.animated),
     }
 }
@@ -727,5 +761,43 @@ mod tests {
         };
         let pixels = load(&backend, &key, &std::sync::atomic::AtomicBool::new(false)).unwrap();
         assert_eq!(pixels.frames[0].buffer().dimensions(), (32, 32));
+    }
+    #[test]
+    fn video_preview_downloads_only_the_thumbnail_and_reuses_cached_bytes() {
+        let downloaded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let status = downloaded.clone();
+        let backend = Backend::stub(move |name, args| match name {
+            "message_media" => Ok(json!({"items":[
+                {"id":"video","state":"available","variant":"normal","contentType":"video/mp4"},
+                {"id":"thumb","state":if status.load(std::sync::atomic::Ordering::Acquire) {"available"} else {"remote"},"variant":"thumbnail","contentType":"image/png"}
+            ]})),
+            "download_message_media" => {
+                assert_eq!(args["quality"], "thumbnail");
+                status.store(true, std::sync::atomic::Ordering::Release);
+                Ok(json!({"id":"download","state":"available"}))
+            }
+            "media_content" => {
+                assert_eq!(args["id"], "thumb");
+                let mut bytes = Cursor::new(Vec::new());
+                image::DynamicImage::ImageRgb8(image::RgbImage::new(640, 400))
+                    .write_to(&mut bytes, image::ImageFormat::Png)
+                    .unwrap();
+                Ok(json!(bytes.into_inner()))
+            }
+            _ => panic!("Unexpected link thumbnail request: {name}"),
+        });
+        let key = ImageKey {
+            account: "fixture".into(),
+            target: ImageTarget::VideoThumbnail("card".into()),
+            animated: false,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let mut cache = cache::Cache::open(&directory.path().join("images.sqlite3")).unwrap();
+        let stopped = std::sync::atomic::AtomicBool::new(false);
+        let pixels = load_cached(&backend, &key, &stopped, Some(&mut cache)).unwrap();
+        assert_eq!(pixels.frames[0].buffer().dimensions(), (320, 200));
+        assert!(downloaded.load(std::sync::atomic::Ordering::Acquire));
+        let offline = Backend::stub(|name, _| panic!("Cached thumbnail requested backend: {name}"));
+        assert!(load_cached(&offline, &key, &stopped, Some(&mut cache)).is_ok());
     }
 }

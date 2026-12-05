@@ -29,6 +29,12 @@ pub enum Command {
         key: String,
         new_key: String,
     },
+    SendVideo {
+        thread: String,
+        path: PathBuf,
+        quality: wechat_core::media_types::VideoSendQuality,
+        key: String,
+    },
     SendImage {
         thread: String,
         path: PathBuf,
@@ -76,6 +82,11 @@ pub enum Command {
         draft: StickerDraft,
         key: String,
     },
+    OpenVideo(ImageKey),
+    VideoOpened {
+        key: ImageKey,
+        result: Result<(), String>,
+    },
     StickerImage(ImageKey),
     StickerImageFinished {
         key: ImageKey,
@@ -103,6 +114,7 @@ pub struct Snapshot {
     pub persistence_error: Option<String>,
     pub stickers: Library,
     pub sticker_images: Arc<HashMap<ImageKey, ImageLoad>>,
+    pub opening_videos: Arc<std::collections::HashSet<ImageKey>>,
 }
 pub struct Connection {
     pub drafts: crate::drafts::Mailbox,
@@ -511,6 +523,12 @@ impl Worker {
                 }
                 Ok(())
             }
+            Command::SendVideo {
+                thread,
+                path,
+                quality,
+                key,
+            } => self.send_video(thread, path, quality, key),
             Command::SendImage { thread, path, key } => self.send_image(thread, path, key),
             Command::SendReply {
                 thread,
@@ -546,6 +564,19 @@ impl Worker {
             }
             Command::SendSticker { thread, draft, key } => {
                 self.send_content(thread, SendContent::Sticker { draft }, key)
+            }
+            Command::OpenVideo(key) => self.open_video(key),
+            Command::VideoOpened { key, result } => {
+                Arc::make_mut(&mut self.view.opening_videos).remove(&key);
+                if self
+                    .view
+                    .account
+                    .as_ref()
+                    .is_some_and(|a| a.id == key.account)
+                {
+                    result.map_err(anyhow::Error::msg)?;
+                }
+                Ok(())
             }
             Command::StickerImage(key) => self.sticker_image(key),
             Command::StickerImageFinished { key, result } => {
@@ -645,15 +676,26 @@ impl Worker {
             source_id,
             local_path,
             ..
+        }
+        | SendContent::Video {
+            source_id,
+            local_path,
+            ..
         } = &send.content
         {
             anyhow::ensure!(
                 !source_id.is_empty() || local_path.is_some(),
-                "Choose the photo again; the original upload did not finish"
+                "Choose the attachment again; the original upload did not finish"
             );
         }
         self.view.local.dismiss_unsent(key)?;
         match send.content {
+            SendContent::Video {
+                source_id,
+                local_path: Some(path),
+                quality,
+                ..
+            } if source_id.is_empty() => self.send_video(send.thread, path, quality, new_key),
             SendContent::Image {
                 source_id,
                 local_path: Some(path),
@@ -760,7 +802,7 @@ impl Worker {
             .find(|send| send.key == key)
             .context("Unknown send key")?;
         let value: Value = if let (
-            SendContent::Sticker { .. } | SendContent::Image { .. },
+            SendContent::Sticker { .. } | SendContent::Image { .. } | SendContent::Video { .. },
             SendStage::Pending(id),
         ) = (&send.content, &send.stage)
         {

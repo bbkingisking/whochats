@@ -805,3 +805,35 @@ fn closing_session_joins_workers_and_flushes_pending_drafts() {
     // The state lease must be released before the embedded engine is stopped.
     let _lease = crate::state::lease(&state_file).unwrap();
 }
+
+#[test]
+fn video_send_persists_uploaded_source_and_follows_job_without_clearing_draft() {
+    let content = SendContent::Video {
+        source_id: "owned-source".into(),
+        filename: "holiday.mp4".into(),
+        quality: wechat_core::media_types::VideoSendQuality::Original,
+        local_path: None,
+    };
+    let (mut worker, directory) = submission_content(
+        Some(r#"{"id":"photo-job","state":"queued"}"#),
+        content.clone(),
+    );
+    let persisted = ClientState::load(&worker.settings.state_file).unwrap();
+    assert_eq!(persisted.outbox[0].content, content);
+    let (backend, peer) = scripted_backend(vec![(
+        call!("job", {"id":"photo-job"}),
+        200,
+        json!({"state":"accepted","serverMessageId":"photo-server-id","result":{"messageIds":["photo-history"]}}),
+    )]);
+    worker.view.local = persisted;
+    worker.backend = Some(backend);
+    worker.recover().unwrap();
+    assert_eq!(worker.view.local.outbox[0].stage, SendStage::Accepted);
+    assert_eq!(
+        worker.view.local.outbox[0].message_id.as_deref(),
+        Some("photo-history")
+    );
+    assert_eq!(worker.view.local.drafts["test-chat"], "hello");
+    peer.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}

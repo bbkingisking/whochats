@@ -8835,6 +8835,7 @@ dependencies = [
  "tokio",
  "uuid",
  "wechat-core",
+ "wechat-media",
  "wechat-platform",
  "wechat-simulator",
  "wechat-store",

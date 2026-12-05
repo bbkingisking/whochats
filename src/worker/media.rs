@@ -1,4 +1,5 @@
 use super::*;
+use crate::stickers::ImageTarget;
 impl Worker {
     pub(super) fn sticker_collection(&mut self, collection: String) -> Result<()> {
         Arc::make_mut(&mut self.view.sticker_images)
@@ -59,6 +60,34 @@ impl Worker {
                 error: error.to_string(),
             },
         };
+        Ok(())
+    }
+    pub(super) fn open_video(&mut self, key: ImageKey) -> Result<()> {
+        anyhow::ensure!(
+            matches!(&key.target, ImageTarget::VideoThumbnail(_)),
+            "Not a video message"
+        );
+        if self
+            .view
+            .account
+            .as_ref()
+            .is_none_or(|a| a.id != key.account)
+            || self.view.opening_videos.contains(&key)
+        {
+            return Ok(());
+        }
+        self.media
+            .as_ref()
+            .context("Media worker unavailable")?
+            .open_video(stickers::MediaRequest {
+                backend: self
+                    .backend
+                    .as_ref()
+                    .context("Backend unavailable")?
+                    .clone(),
+                key: key.clone(),
+            })?;
+        Arc::make_mut(&mut self.view.opening_videos).insert(key);
         Ok(())
     }
     pub(super) fn sticker_image(&mut self, key: ImageKey) -> Result<()> {
@@ -138,6 +167,62 @@ impl Worker {
 }
 
 impl Worker {
+    pub(super) fn send_video(
+        &mut self,
+        thread: String,
+        path: PathBuf,
+        quality: wechat_core::media_types::VideoSendQuality,
+        key: String,
+    ) -> Result<()> {
+        let account = self.view.account.clone().context("Backend unavailable")?;
+        let mut content = SendContent::Video {
+            source_id: String::new(),
+            filename: path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            local_path: Some(path.clone()),
+            quality,
+        };
+        let result = (|| -> Result<String> {
+            anyhow::ensure!(
+                account.authenticated && account.connection == "online",
+                "WeChat is disconnected; video was not sent"
+            );
+            anyhow::ensure!(
+                !self.view.local.outbox.iter().any(|s| s.key == key),
+                "Send key already exists"
+            );
+            let source = self
+                .backend
+                .as_ref()
+                .context("Backend unavailable")?
+                .upload_video(&account.id, &path)?;
+            Ok(source["id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .context("Upload returned no source ID")?
+                .to_owned())
+        })();
+        match result {
+            Ok(id) => {
+                if let SendContent::Video { source_id, .. } = &mut content {
+                    *source_id = id;
+                }
+                self.send_content(thread, content, key)
+            }
+            Err(error) => {
+                self.view
+                    .local
+                    .begin_content(&account.id, &thread, content, key.clone())?;
+                self.view
+                    .local
+                    .resolve(&key, SendStage::Failed(error.to_string()));
+                self.save()
+            }
+        }
+    }
     pub(super) fn send_image(&mut self, thread: String, path: PathBuf, key: String) -> Result<()> {
         use std::io::Read;
         let account = self.view.account.clone().context("Backend unavailable")?;

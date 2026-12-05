@@ -456,6 +456,10 @@ impl ChatWindow {
                 .child(text.clone())
                 .into_any_element(),
             SendContent::Sticker { draft } => self.pending_sticker(draft),
+            SendContent::Video { filename, .. } => div()
+                .text_sm()
+                .child(format!("Video · {filename}"))
+                .into_any_element(),
             SendContent::Image { filename, .. } => div()
                 .text_sm()
                 .child(format!("Photo · {filename}"))
@@ -515,7 +519,9 @@ impl ChatWindow {
         );
         let text = match &send.content {
             SendContent::Text { text } | SendContent::Reply { text, .. } => Some(text.clone()),
-            SendContent::Sticker { .. } | SendContent::Image { .. } => None,
+            SendContent::Sticker { .. } | SendContent::Image { .. } | SendContent::Video { .. } => {
+                None
+            }
         };
         let uncertain = matches!(send.stage, SendStage::Uncertain(_));
         let failed = matches!(send.stage, SendStage::Failed(_));
@@ -591,7 +597,12 @@ impl ChatWindow {
         }
         if matches!(&send.content, SendContent::Image { source_id, local_path: None, .. } if source_id.is_empty())
         {
-            self.choose_photo(window, cx);
+            self.choose_attachment(window, cx);
+            return;
+        }
+        if matches!(&send.content, SendContent::Video { source_id, local_path: None, .. } if source_id.is_empty())
+        {
+            self.choose_attachment(window, cx);
             return;
         }
         let new_key = Uuid::new_v4().to_string();
@@ -857,6 +868,8 @@ impl ChatWindow {
                                 this.sticker_message(message, cx)
                             } else if message.kind == 3 {
                                 this.photo_message(message, cx)
+                            } else if matches!(message.kind, 43 | 62) {
+                                this.video_message(message, cx)
                             } else if message.kind == 49
                                 && message.link.is_some()
                                 && message.recall.is_none()
@@ -944,22 +957,22 @@ impl ChatWindow {
                     .items_center()
                     .gap_3()
                     .child(
-                        Button::new("attach-photo")
-                            .icon(gpui_kit::assets::IconName::Image)
+                        Button::new("attach-media")
+                            .icon(gpui_kit::assets::IconName::Plus)
                             .ghost()
                             .w(px(40.))
                             .h(px(40.))
                             .text_color(rgb(MUTED))
-                            .tooltip("Send photo")
-                            .accessibility_label("Send photo")
+                            .tooltip("Attach image or video")
+                            .accessibility_label("Attach image or video")
                             .disabled(
                                 !ready
                                     || self.replies.contains_key(id)
                                     || !matches!(self.submission, Submission::Idle),
                             )
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.choose_photo(window, cx)),
-                            ),
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.choose_attachment(window, cx)
+                            })),
                     )
                     .child(
                         Button::new("stickers-toggle")
@@ -1023,7 +1036,7 @@ impl Render for ChatWindow {
             .id("chat-window")
             .size_full()
             .flex()
-            .on_drop(cx.listener(Self::drop_photo))
+            .on_drop(cx.listener(Self::drop_attachment))
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .font_family("Pretendard")

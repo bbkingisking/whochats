@@ -317,7 +317,7 @@ impl Backend {
                     let stickers = self.core.stickers(account)?;
                     Ok(serde_json::to_value(stickers.send(key, request).await?)?)
                 }
-                SendContent::Image { .. } => {
+                SendContent::Image { .. } | SendContent::Video { .. } => {
                     let request = serde_json::from_value(content.body(thread))?;
                     Ok(serde_json::to_value(
                         self.core.send_media(account, key, request)?,
@@ -347,6 +347,19 @@ impl Backend {
         self.active()?;
         let _entered = self.runtime.enter();
         convert(self.core.media(account).job(id)?)
+    }
+    pub fn upload_video(&self, account: &str, path: &std::path::Path) -> Result<Value> {
+        test_reply!(self, "upload_video", json!({"account":account,"path":path}));
+        let mut file = std::fs::File::open(path).context("Cannot open video")?;
+        anyhow::ensure!(file.metadata()?.is_file(), "Choose a video file");
+        let length = file.metadata()?.len();
+        anyhow::ensure!(length <= 512 * 1024 * 1024, "Video exceeds 512 MiB");
+        let mime = wechat_media::inspect_video_reader(&mut file, length)
+            .context("Choose a valid MP4 or MOV video")?;
+        use std::io::{Seek, SeekFrom};
+        file.seek(SeekFrom::Start(0))?;
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        convert(self.run(self.core.media(account).upload(&name, mime, file))?)
     }
     pub fn upload_image(&self, account: &str, bytes: Vec<u8>, mime: &str) -> Result<Value> {
         test_reply!(
@@ -479,6 +492,22 @@ impl Backend {
         test_reply!(self, "avatar", json!({"account":account,"id":id}));
         self.run(async { Ok(self.core.contact_account(account).avatar(id).await?.bytes) })
     }
+    pub fn copy_media(&self, account: &str, id: &str, mut file: std::fs::File) -> Result<()> {
+        #[cfg(test)]
+        if self.stub.is_some() {
+            use std::io::Write;
+            file.write_all(&self.media_content(account, id, false)?)?;
+            return Ok(());
+        }
+        self.run(async {
+            let (mut content, _) = self.core.media(account).content(id, |_, _| None).await?;
+            tokio::task::spawn_blocking(move || {
+                std::io::copy(&mut content.body, &mut file)?;
+                Ok(())
+            })
+            .await?
+        })
+    }
     pub fn media_content(&self, account: &str, id: &str, preview: bool) -> Result<Vec<u8>> {
         test_reply!(
             self,
@@ -553,6 +582,39 @@ mod tests {
             .unwrap();
         let error = backend.qr("fixture", "login", Some(1)).unwrap_err();
         assert!(has_code(&error, "login_challenge_superseded"));
+    }
+
+    #[test]
+    fn video_upload_validates_container_and_streams_into_owned_store() {
+        let directory = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&directory.path().join("backend")).unwrap();
+        let backend = engine.backend();
+        backend.create_account("fixture").unwrap();
+        let path = directory.path().join("movie.mp4");
+        std::fs::write(&path, b"invalid").unwrap();
+        assert!(backend.upload_video("fixture", &path).is_err());
+        let mut bytes = Vec::new();
+        for (kind, body) in [
+            (b"ftyp", b"isom\0\0\0\0".as_slice()),
+            (b"moov", b"metadata".as_slice()),
+            (b"mdat", b"media".as_slice()),
+        ] {
+            bytes.extend_from_slice(&((body.len() + 8) as u32).to_be_bytes());
+            bytes.extend_from_slice(kind);
+            bytes.extend_from_slice(body);
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        let source = backend.upload_video("fixture", &path).unwrap();
+        assert!(source["id"].as_str().is_some_and(|id| !id.is_empty()));
+        assert_eq!(source["mediaType"], "video/mp4");
+        assert!(
+            backend
+                .core
+                .store
+                .queued_sends("fixture")
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

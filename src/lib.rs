@@ -1,4 +1,5 @@
 pub mod animation;
+pub mod attachments;
 pub mod backend;
 pub mod drafts;
 pub mod login;

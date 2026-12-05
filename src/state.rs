@@ -68,6 +68,12 @@ impl PendingSend {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SendContent {
+    Video {
+        source_id: String,
+        filename: String,
+        local_path: Option<PathBuf>,
+        quality: wechat_core::media_types::VideoSendQuality,
+    },
     Image {
         source_id: String,
         filename: String,
@@ -92,11 +98,18 @@ impl SendContent {
     pub fn sticker(&self) -> Option<&StickerSource> {
         match self {
             Self::Sticker { draft } => Some(&draft.source),
-            Self::Text { .. } | Self::Reply { .. } | Self::Image { .. } => None,
+            Self::Text { .. } | Self::Reply { .. } | Self::Image { .. } | Self::Video { .. } => {
+                None
+            }
         }
     }
     pub fn body(&self, thread: &str) -> serde_json::Value {
         match self {
+            Self::Video {
+                source_id, quality, ..
+            } => {
+                serde_json::json!({"kind":"video", "threadId":thread, "sourceId":source_id, "videoQuality":quality})
+            }
             Self::Image { source_id, .. } => {
                 serde_json::json!({"kind":"image","threadId":thread,"sourceId":source_id,"imageQuality":"standard"})
             }
