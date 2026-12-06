@@ -1071,6 +1071,82 @@ fn previously_empty_conversation_acquires_pagination_when_messages_arrive() {
 }
 
 #[test]
+fn ui_can_switch_cached_conversations_before_worker_processes_commands() {
+    let (mut worker, directory) = submission(Some(r#"{"state":"accepted"}"#));
+    let first = Arc::new(vec![cached_message("first-message")]);
+    let second = Arc::new(vec![cached_message("second-message")]);
+    worker.view.selected = Some("first".into());
+    worker.view.messages = first.clone();
+    worker.history.push_back(CachedHistory {
+        thread: "second".into(),
+        messages: second.clone(),
+        cursor: Some("second-older".into()),
+    });
+    worker.snapshot_history();
+    let mut displayed = worker.view.clone();
+    assert!(displayed.select_cached("second"));
+    assert_eq!(displayed.selected.as_deref(), Some("second"));
+    assert!(Arc::ptr_eq(&displayed.messages, &second));
+    assert!(displayed.older);
+    // Rapidly returning to the worker's still-active conversation is cached, too.
+    assert!(displayed.select_cached("first"));
+    assert!(Arc::ptr_eq(&displayed.messages, &first));
+    assert_eq!(worker.view.selected.as_deref(), Some("first"));
+    assert!(!displayed.select_cached("never-loaded"));
+    assert_eq!(displayed.selected.as_deref(), Some("first"));
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn queued_snapshots_do_not_replace_a_displayed_cache_hit_with_loading() {
+    let (mut worker, directory) = submission(Some(r#"{"state":"accepted"}"#));
+    worker.view.selected = Some("first".into());
+    let cached = Arc::new(vec![cached_message("cached")]);
+    worker.history.push_back(CachedHistory {
+        thread: "second".into(),
+        messages: cached.clone(),
+        cursor: None,
+    });
+    // A snapshot can have been queued before the target entered the cache.
+    let mut queued = worker.view.clone();
+    worker.snapshot_history();
+    let mut displayed = worker.view.clone();
+    assert!(displayed.select_cached("second"));
+    queued.retain_selection("second", &displayed);
+    assert_eq!(queued.selected.as_deref(), Some("second"));
+    assert!(Arc::ptr_eq(&queued.messages, &cached));
+    // Fresh worker data still replaces the cached copy normally.
+    worker.view.selected = Some("second".into());
+    worker.view.messages = Arc::new(vec![cached_message("fresh")]);
+    let mut fresh = worker.view.clone();
+    fresh.retain_selection("second", &queued);
+    assert_eq!(fresh.messages[0].id, "fresh");
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn queued_snapshots_use_updated_inactive_history_and_respect_account_changes() {
+    let (mut worker, directory) = submission(Some(r#"{"state":"accepted"}"#));
+    let previous = worker.view.clone();
+    worker.view.selected = Some("first".into());
+    worker.history.push_back(CachedHistory {
+        thread: "second".into(),
+        messages: Arc::new(vec![cached_message("updated")]),
+        cursor: None,
+    });
+    worker.snapshot_history();
+    let mut queued = worker.view.clone();
+    queued.retain_selection("second", &previous);
+    assert_eq!(queued.selected.as_deref(), Some("second"));
+    assert_eq!(queued.messages[0].id, "updated");
+    let mut other_account = Snapshot::default();
+    other_account.retain_selection("second", &queued);
+    assert!(other_account.selected.is_none());
+    assert!(other_account.messages.is_empty());
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn automatic_login_is_admitted_once_and_network_failure_does_not_force_qr() {
     let (mut worker, directory) = submission(Some(r#"{"state":"accepted"}"#));
     worker.view.account.as_mut().unwrap().authenticated = false;

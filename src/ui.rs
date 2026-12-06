@@ -256,7 +256,7 @@ impl ChatWindow {
             cx.notify();
         }
     }
-    fn apply(&mut self, snapshot: Snapshot, window: &mut Window, cx: &mut Context<Self>) {
+    fn apply(&mut self, mut snapshot: Snapshot, window: &mut Window, cx: &mut Context<Self>) {
         let initialize_list =
             matches!(self.selection, Selection::Initial) && snapshot.account.is_some();
         #[cfg(target_os = "linux")]
@@ -339,6 +339,9 @@ impl ChatWindow {
             {
                 self.replies.remove(&send.thread);
             }
+        }
+        if let Selection::Chat(thread) = &self.selection {
+            snapshot.retain_selection(thread, &self.view);
         }
         self.selected_messages
             .retain(|id| snapshot.messages.iter().any(|message| &message.id == id));
@@ -459,8 +462,14 @@ impl ChatWindow {
             return;
         }
         if self.command(Command::Select(id.clone())) {
+            self.save_reading_position(cx);
+            let cached = self.view.select_cached(&id);
             self.selected_messages.clear();
             self.selection = Selection::Chat(id.clone());
+            self.pending_photo = None;
+            if cached {
+                self.sync_rows(true, cx);
+            }
             self.notice = None;
             let draft = self.drafts.get(&id).cloned().unwrap_or_default();
             self.input

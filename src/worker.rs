@@ -109,6 +109,7 @@ pub struct Snapshot {
     pub chats: Vec<Chat>,
     pub selected: Option<String>,
     pub messages: Arc<Vec<Message>>,
+    cached_history: Arc<Vec<CachedHistory>>,
     pub older: bool,
     pub local: ClientState,
     pub error: Option<String>,
@@ -116,6 +117,33 @@ pub struct Snapshot {
     pub stickers: Library,
     pub sticker_images: Arc<HashMap<ImageKey, ImageLoad>>,
     pub opening_videos: Arc<std::collections::HashSet<ImageKey>>,
+}
+impl Snapshot {
+    /// Restore a cached conversation synchronously, before the worker handles selection.
+    pub fn select_cached(&mut self, thread: &str) -> bool {
+        if self.selected.as_deref() == Some(thread) {
+            return true;
+        }
+        let Some(cached) = self.cached_history.iter().find(|h| h.thread == thread) else {
+            return false;
+        };
+        self.selected = Some(thread.to_owned());
+        self.messages = cached.messages.clone();
+        self.older = cached.cursor.is_some();
+        true
+    }
+
+    /// Keep a displayed cache hit while snapshots for earlier selections drain.
+    pub fn retain_selection(&mut self, thread: &str, previous: &Self) {
+        if self.account.as_ref().map(|a| &a.id) != previous.account.as_ref().map(|a| &a.id) {
+            return;
+        }
+        if !self.select_cached(thread) && previous.selected.as_deref() == Some(thread) {
+            self.selected = previous.selected.clone();
+            self.messages = previous.messages.clone();
+            self.older = previous.older;
+        }
+    }
 }
 pub struct Connection {
     pub drafts: crate::drafts::Mailbox,
@@ -272,6 +300,7 @@ pub fn start_with<G: Send + 'static>(
                             };
                     }
                 }
+                worker.snapshot_history();
                 if matches!(
                     tx.try_send(worker.view.clone()),
                     Err(mpsc::TrySendError::Disconnected(_))
@@ -315,6 +344,7 @@ struct Worker {
 }
 const HISTORY_CONVERSATIONS: usize = 50;
 const HISTORY_MESSAGES: usize = 10_000;
+#[derive(Clone)]
 struct CachedHistory {
     thread: String,
     messages: Arc<Vec<Message>>,
@@ -471,6 +501,18 @@ impl Worker {
         }
         self.view.chats = items;
         Ok(())
+    }
+    fn snapshot_history(&mut self) {
+        // Share message Arcs with the UI; it must not wait on the worker to switch.
+        let mut history: Vec<_> = self.history.iter().cloned().collect();
+        if let Some(thread) = self.view.selected.clone() {
+            history.push(CachedHistory {
+                thread,
+                messages: self.view.messages.clone(),
+                cursor: self.cursor.clone(),
+            });
+        }
+        self.view.cached_history = Arc::new(history);
     }
     fn cache_current(&mut self) {
         if let Some(thread) = self.view.selected.clone() {
