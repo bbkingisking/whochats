@@ -1,6 +1,5 @@
 use super::*;
-use std::time::Instant;
-use whochats::loading_animation::{Animation, view::element};
+use whochats::sign_in_visual::{Visual, element};
 
 pub(super) enum Source {
     Startup(Connection),
@@ -16,8 +15,7 @@ pub(super) struct LoginWindow {
     view: Snapshot,
     fallback_image: Option<std::sync::Arc<RenderImage>>,
     _pump: Option<Task<()>>,
-    loading: Animation,
-    loading_started: Instant,
+    visual: Visual,
 }
 
 impl LoginWindow {
@@ -50,40 +48,45 @@ impl LoginWindow {
             view: Snapshot::default(),
             fallback_image: None,
             _pump: pump,
-            loading: Animation::default(),
-            loading_started: Instant::now(),
+            visual: Visual::default(),
         };
         view.set_snapshot(snapshot, cx);
         view
     }
 
     pub(super) fn set_snapshot(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
-        let changed = match (&self.view.login.qr, &snapshot.login.qr) {
-            (Some(old), Some(new)) => !std::sync::Arc::ptr_eq(old, new),
-            (None, None) => false,
-            _ => true,
-        };
-        if changed {
-            // Preserve the idle loop for the first handoff. A refreshed or removed
-            // challenge must discard all geometry belonging to its predecessor.
-            if self.view.login.qr.is_some() {
-                self.loading.reset();
-                self.loading_started = Instant::now();
-            }
-            self.fallback_image = None;
-            if let Some(qr) = &snapshot.login.native_qr {
-                self.loading
-                    .handoff(qr.clone(), self.loading_started.elapsed());
-            } else {
-                self.fallback_image = snapshot
+        let challenge = snapshot.login.qr.as_ref().map(|_| {
+            (
+                snapshot
                     .login
-                    .qr
+                    .operation
                     .as_ref()
-                    .map(|pixels| std::sync::Arc::new(RenderImage::new(pixels.frames.clone())));
-            }
-        } else if waiting_for_sign_in(&snapshot) && !waiting_for_sign_in(&self.view) {
-            self.loading_started = Instant::now();
-        }
+                    .map(|op| op.id.clone())
+                    .unwrap_or_default(),
+                snapshot.login.generation,
+            )
+        });
+        self.visual.update(
+            challenge,
+            snapshot.login.qr_matrix.as_deref(),
+            waiting_for_sign_in(&snapshot) && !waiting_for_sign_in(&self.view),
+        );
+        self.fallback_image = if snapshot.login.qr_matrix.is_none() {
+            snapshot.login.qr.as_ref().map(|pixels| {
+                self.fallback_image
+                    .clone()
+                    .filter(|_| {
+                        self.view
+                            .login
+                            .qr
+                            .as_ref()
+                            .is_some_and(|old| std::sync::Arc::ptr_eq(old, pixels))
+                    })
+                    .unwrap_or_else(|| std::sync::Arc::new(RenderImage::new(pixels.frames.clone())))
+            })
+        } else {
+            None
+        };
         self.view = snapshot;
         cx.notify();
     }
@@ -173,10 +176,8 @@ impl LoginWindow {
                 ),
             );
         }
-        if waiting_for_sign_in(&self.view) || self.view.login.native_qr.is_some() {
-            let frame = self
-                .loading
-                .frame(self.loading_started.elapsed(), cx.reduce_motion());
+        if waiting_for_sign_in(&self.view) || self.view.login.qr_matrix.is_some() {
+            let frame = self.visual.frame(cx.reduce_motion());
             panel = panel.child(
                 div()
                     .w(px(320.))

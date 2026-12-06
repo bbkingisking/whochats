@@ -136,7 +136,7 @@ impl Worker {
             self.view.login.qr = Some(Arc::new(
                 crate::stickers::decode_qr(&bytes).map_err(Error::Media)?,
             ));
-            self.view.login.native_qr = match crate::login::prepare_qr_png(&bytes) {
+            self.view.login.qr_matrix = match crate::qr::prepare_png(&bytes) {
                 Ok(qr) => Some(Arc::new(qr)),
                 Err(error) => {
                     eprintln!("Using original QR image: {error}");

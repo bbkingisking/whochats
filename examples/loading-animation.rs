@@ -11,8 +11,9 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use std::time::Instant;
-use whochats::loading_animation::{Animation, BACKGROUND, DEMO_PAYLOAD, INK, view::element};
+use whochats::sign_in_visual::{BACKGROUND, INK, Visual, element};
+
+const DEMO_PAYLOAD: &str = "https://example.com/loader/demo/0123456789a";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Outcome {
@@ -95,8 +96,7 @@ impl SelectItem for Outcome {
 }
 
 struct Preview {
-    animation: Animation,
-    started: Instant,
+    visual: Visual,
     outcome: Option<Outcome>,
     selected: Outcome,
     picker: Entity<SelectState<Vec<Outcome>>>,
@@ -115,18 +115,22 @@ impl Preview {
             return;
         }
         if matches!(self.selected, Outcome::Qr | Outcome::NeedsLogin) {
-            if let Err(error) = self.animation.finish(DEMO_PAYLOAD, self.started.elapsed()) {
-                self.error = Some(error.to_string());
-                cx.notify();
-                return;
-            }
+            let qr = match whochats::qr::Matrix::from_payload(DEMO_PAYLOAD.as_bytes()) {
+                Ok(qr) => qr,
+                Err(error) => {
+                    self.error = Some(error.to_string());
+                    cx.notify();
+                    return;
+                }
+            };
+            self.visual
+                .update(Some(("preview".into(), Some(1))), Some(&qr), false);
         }
         self.outcome = Some(self.selected);
         cx.notify();
     }
     fn reset(&mut self, cx: &mut Context<Self>) {
-        self.animation.reset();
-        self.started = Instant::now();
+        self.visual.reset();
         self.outcome = None;
         self.error = None;
         cx.notify();
@@ -135,7 +139,7 @@ impl Preview {
 impl Render for Preview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let reduced_motion = cx.reduce_motion();
-        let frame = self.animation.frame(self.started.elapsed(), reduced_motion);
+        let frame = self.visual.frame(reduced_motion);
         let status = match self.outcome {
             None => "Loading…",
             Some(Outcome::Qr | Outcome::NeedsLogin) if !frame.complete => "Handing off…",
@@ -174,7 +178,7 @@ impl Render for Preview {
         };
         let detail = match self.outcome {
             Some(Outcome::Qr | Outcome::NeedsLogin) => self
-                .animation
+                .visual
                 .module_count()
                 .map(|n| format!("{n} × {n} modules · level H"))
                 .unwrap_or_default(),
@@ -341,8 +345,7 @@ fn main() {
                             },
                         );
                         Preview {
-                            animation: Animation::default(),
-                            started: Instant::now(),
+                            visual: Visual::default(),
                             outcome: None,
                             selected: Outcome::Qr,
                             picker,

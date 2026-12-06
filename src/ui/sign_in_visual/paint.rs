@@ -55,7 +55,7 @@ pub fn paint(frame: &Frame, bounds: Bounds<Pixels>, window: &mut Window) {
         ));
     }
     if frame.logo_border_opacity > 0. {
-        // SVG group opacity affects both the dark backing and the thin border.
+        // Fade the dark backing and thin border together.
         window.paint_quad(quad(
             transform.bounds(122., 122., 56., 56.),
             px(8. * transform.scale),
@@ -124,7 +124,7 @@ fn paint_logo(stage: Transform, window: &mut Window) {
     eye(19.5, 22., 2.5, window);
     eye(34.5, 22., 2.5, window);
     // The stage is uniformly dark inside the exclusion zone, so overpainting
-    // reproduces the SVG mask without a texture or an offscreen raster surface.
+    // cuts out the rear bubble without a texture or an offscreen raster surface.
     window.paint_path(bubble(logo, true, true), rgb(BACKGROUND));
     window.paint_path(bubble(logo, true, false), rgb(LOGO));
     eye(35., 38.75, 2.25, window);

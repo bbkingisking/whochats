@@ -1,15 +1,15 @@
 //! Procedural Bagua loader and QR handoff in a 300 × 300 coordinate space.
-//! Based on the supplied bagua-qr browser design; no UI or backend state lives here.
-pub mod view;
+//! Geometry and playback use explicit elapsed time and have no UI dependencies.
 
-use qrcodegen::{QrCode, QrCodeEcc, QrSegment, Version};
+use crate::qr::Matrix;
 use std::{sync::Arc, time::Duration};
 
 pub const BACKGROUND: u32 = 0x181616;
 pub const INK: u32 = 0xede9e3;
 pub const LOGO: u32 = 0x07c160;
 pub const VIEWBOX: f64 = 300.;
-pub const DEMO_PAYLOAD: &str = "https://example.com/loader/demo/0123456789a";
+#[cfg(test)]
+const DEMO_PAYLOAD: &str = "https://example.com/loader/demo/0123456789a";
 const FPS: f64 = 60.;
 const LOOP: f64 = 240.;
 const STEP: f64 = 30.;
@@ -76,16 +76,11 @@ pub struct PreparedQr {
 impl PreparedQr {
     pub fn from_payload(payload: &[u8]) -> anyhow::Result<Self> {
         anyhow::ensure!(!payload.is_empty(), "QR payload cannot be empty");
-        // Match the browser's UTF-8 byte segments, smallest fitting version, and level H.
-        let code = QrCode::encode_segments_advanced(
-            &[QrSegment::make_bytes(payload)],
-            QrCodeEcc::High,
-            Version::MIN,
-            Version::MAX,
-            None,
-            false,
-        )
-        .map_err(|error| anyhow::anyhow!("QR payload does not fit: {error}"))?;
+        let code = Matrix::from_payload(payload)?;
+        Ok(Self::from_matrix(&code))
+    }
+
+    pub fn from_matrix(code: &Matrix) -> Self {
         let modules = code.size();
         let unit = 264. / f64::from(modules);
         let mut cells: [Vec<Row>; 8] = std::array::from_fn(|_| Vec::new());
@@ -164,7 +159,7 @@ impl PreparedQr {
                 };
             }
         }
-        Ok(Self { cells, modules })
+        Self { cells, modules }
     }
 }
 
@@ -277,7 +272,7 @@ impl Animation {
         Ok(())
     }
 
-    /// Prepared off the UI thread; the handoff preserves the current loader pose.
+    /// Attach prepared geometry while preserving the current loader pose.
     pub fn handoff(&mut self, qr: Arc<PreparedQr>, elapsed: Duration) {
         if self.trigger.is_none() {
             self.qr = Some(qr);
@@ -429,7 +424,7 @@ mod tests {
     }
 
     #[test]
-    fn timing_matches_the_browser_reference() {
+    fn easing_and_acceleration_follow_the_integrated_speed_ramp() {
         let expected = [
             0.,
             0.019722138288123307,

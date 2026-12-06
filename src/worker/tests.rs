@@ -1314,7 +1314,7 @@ fn qr_conversion_is_cached_per_generation_with_png_fallback_and_stale_code_clean
     ]);
     worker.backend = Some(backend);
     worker.poll_login().unwrap();
-    assert!(worker.view.login.native_qr.is_none());
+    assert!(worker.view.login.qr_matrix.is_none());
     let fallback = worker.view.login.qr.clone().expect("fallback PNG retained");
     worker.poll_login().unwrap();
     assert!(Arc::ptr_eq(
@@ -1325,23 +1325,23 @@ fn qr_conversion_is_cached_per_generation_with_png_fallback_and_stale_code_clean
     let native = worker
         .view
         .login
-        .native_qr
+        .qr_matrix
         .clone()
         .expect("native QR prepared");
     assert_eq!(worker.view.login.generation, Some(2));
     worker.poll_login().unwrap();
     assert!(Arc::ptr_eq(
         &native,
-        worker.view.login.native_qr.as_ref().unwrap()
+        worker.view.login.qr_matrix.as_ref().unwrap()
     ));
     assert!(worker.poll_login().is_err());
-    assert!(worker.view.login.native_qr.is_none());
+    assert!(worker.view.login.qr_matrix.is_none());
     assert!(worker.view.login.qr.is_none());
     worker.poll_login().unwrap();
-    assert!(worker.view.login.native_qr.is_none());
+    assert!(worker.view.login.qr_matrix.is_none());
     assert!(worker.view.login.qr.is_none());
     worker.poll_login().unwrap();
-    assert!(worker.view.login.native_qr.is_none());
+    assert!(worker.view.login.qr_matrix.is_none());
     assert!(worker.view.local.login.is_none());
     script.join().unwrap();
     fs::remove_dir_all(directory).unwrap();
