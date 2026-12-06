@@ -60,7 +60,7 @@ pub(super) fn open_sign_in(
 }
 
 pub(super) fn open_conversations(
-    connection: Connection,
+    connection: &mut Option<Connection>,
     snapshot: whochats::worker::Snapshot,
     sign_in: AnyWindowHandle,
     cx: &mut App,
@@ -78,6 +78,9 @@ pub(super) fn open_conversations(
                 true
             });
             let view = cx.new(|cx| {
+                // GPUI calls this builder only after the native window opens.
+                // Leave the connection with sign-in if opening the window fails.
+                let connection = connection.take().expect("startup owns its connection");
                 let mut view = ChatWindow::new(connection, crate::appearance::PALETTE, window, cx);
                 view.apply(snapshot, window, cx);
                 view

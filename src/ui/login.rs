@@ -117,9 +117,8 @@ impl LoginWindow {
             .as_ref()
             .is_some_and(|account| account.authenticated)
         {
-            let connection = self.connection.take().expect("startup owns its connection");
             if let Err(error) = super::window::open_conversations(
-                connection,
+                &mut self.connection,
                 self.view.clone(),
                 window.window_handle(),
                 cx,
