@@ -20,11 +20,10 @@ impl ChatWindow {
             .gap_4()
             .child(div().text_2xl().child("Sign in to WeChat"))
             .child(
-                div().text_sm().text_color(rgb(MUTED)).child(
-                    operation
-                        .map(|op| op.label())
-                        .unwrap_or("Use your saved session or scan a QR code with your phone."),
-                ),
+                div()
+                    .text_sm()
+                    .text_color(rgb(MUTED))
+                    .child(operation.map(|op| op.label()).unwrap_or("Signing in…")),
             );
         if let Some(qr) = &self.login_image {
             panel = panel.child(
@@ -37,28 +36,28 @@ impl ChatWindow {
             );
         }
         if !busy {
+            let qr = operation.is_some_and(|op| {
+                matches!(
+                    op.state.as_str(),
+                    "expired" | "rejected" | "cancelled" | "needs_login"
+                )
+            });
             panel = panel.child(
                 button(
-                    "login-auto",
+                    "login-retry",
                     if uncertain {
-                        "Resume sign-in request"
+                        "Resume sign-in"
+                    } else if qr {
+                        "Get a new QR code"
                     } else {
-                        "Sign in"
+                        "Try again"
                     },
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.command(Command::Login { qr: false });
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.command(Command::Login { qr });
                     cx.notify();
                 })),
             );
-            if !uncertain {
-                panel = panel.child(button("login-qr", "Use a QR code").on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.command(Command::Login { qr: true });
-                        cx.notify();
-                    },
-                )));
-            }
         }
         if busy {
             panel = panel.child(

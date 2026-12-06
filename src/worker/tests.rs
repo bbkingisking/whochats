@@ -32,7 +32,9 @@ fn scripted_backend(script: Vec<(Expected, u16, Value)>) -> (Backend, Script) {
             .pop_front()
             .expect("Unexpected core call");
         assert_eq!(name, expected.name);
-        if name != "accounts" {
+        if name == "create_account" {
+            assert_eq!(args["id"], "test-account");
+        } else if name != "accounts" {
             assert_eq!(args["account"], "test-account");
         }
         for (key, value) in expected.args.as_object().unwrap() {
@@ -102,6 +104,7 @@ fn submission_content(response: Option<&'static str>, content: SendContent) -> (
         media: None,
         image_order: VecDeque::new(),
         initialized: false,
+        automatic_login_started: true,
         history: VecDeque::new(),
         refresh_selected: false,
     };
@@ -1065,4 +1068,91 @@ fn previously_empty_conversation_acquires_pagination_when_messages_arrive() {
     assert!(worker.view.older);
     peer.join().unwrap();
     fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn automatic_login_is_admitted_once_and_network_failure_does_not_force_qr() {
+    let (mut worker, directory) = submission(Some(r#"{"state":"accepted"}"#));
+    worker.view.account.as_mut().unwrap().authenticated = false;
+    worker.automatic_login_started = false;
+    let (backend, script) = scripted_backend(vec![(
+        call!("login", {"qr":false}),
+        503,
+        json!({"error":{"code":"network_unavailable"}}),
+    )]);
+    worker.backend = Some(backend);
+    assert!(worker.sign_in_automatically().is_err());
+    let attempt = worker.view.local.login.clone().unwrap();
+    assert!(!attempt.qr);
+    assert!(attempt.operation.is_none());
+    worker.sign_in_automatically().unwrap();
+    assert_eq!(worker.view.local.login.as_ref().unwrap().key, attempt.key);
+    script.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn empty_store_creates_its_account_and_starts_login_without_a_ui_command() {
+    let (mut worker, directory) = submission(Some(r#"{"state":"accepted"}"#));
+    worker.view.local.account = Some("test-account".into());
+    worker.automatic_login_started = false;
+    let operation = json!({"id":"automatic-login","accountId":"test-account","kind":"login","state":"resuming","result":{}});
+    let (backend, script) = scripted_backend(vec![
+        (call!("accounts", {}), 200, json!({"items":[]})),
+        (call!("create_account", {}), 200, Value::Null),
+        (
+            call!("accounts", {}),
+            200,
+            json!({"items":[{"id":"test-account","authenticated":false,"connection":"disconnected"}]}),
+        ),
+        (call!("login", {"qr":false}), 200, operation.clone()),
+        (
+            call!("operation", {"id":"automatic-login"}),
+            200,
+            operation.clone(),
+        ),
+        (
+            call!("accounts", {}),
+            200,
+            json!({"items":[{"id":"test-account","authenticated":false,"connection":"disconnected"}]}),
+        ),
+        (call!("operation", {"id":"automatic-login"}), 200, operation),
+    ]);
+    worker.backend = Some(backend);
+    worker.poll().unwrap();
+    worker.poll().unwrap();
+    assert!(!worker.view.needs_profile);
+    assert_eq!(
+        worker.view.login.operation.as_ref().unwrap().state,
+        "resuming"
+    );
+    assert!(
+        ClientState::load(&worker.settings.state_file)
+            .unwrap()
+            .login
+            .is_some()
+    );
+    script.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn deferred_backend_initialization_does_not_block_the_caller_and_reports_failure() {
+    let (release, wait) = mpsc::channel();
+    let (connection, session) = start_with(move || {
+        wait.recv().unwrap();
+        Err::<(Settings, ()), _>(anyhow::anyhow!("initialization failed"))
+    })
+    .unwrap();
+    assert!(matches!(
+        connection.updates.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+    release.send(()).unwrap();
+    let snapshot = connection
+        .updates
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    assert!(snapshot.error.unwrap().contains("initialization failed"));
+    drop(session);
 }

@@ -813,25 +813,14 @@ impl ChatWindow {
             .into_any_element()
     }
     fn conversation(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.view.needs_profile {
-            return empty_state(
-                "Welcome to Whochats",
-                "Create a local profile, then sign in with your phone.",
-            )
-            .flex_1()
-            .h_full()
-            .child(
-                button("create-profile", "Create local profile").on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.command(Command::CreateProfile);
-                        cx.notify();
-                    },
-                )),
-            )
-            .when_some(self.view.error.clone(), |pane, error| {
-                pane.child(Alert::error("profile-error", error).banner())
-            })
-            .into_any_element();
+        if self.view.account.is_none() {
+            return empty_state("Starting Whochats…", "Preparing sign-in…")
+                .flex_1()
+                .h_full()
+                .when_some(self.view.error.clone(), |pane, error| {
+                    pane.child(Alert::error("startup-error", error).banner())
+                })
+                .into_any_element();
         }
         if self.view.account.as_ref().is_some_and(|a| !a.authenticated) {
             return self.login_panel(cx);

@@ -50,24 +50,25 @@ pub(crate) fn run() -> Result<()> {
 pub(crate) struct App {
     #[cfg(target_os = "linux")]
     tray: Option<crate::tray::Service>,
-    // Fields drop in declaration order: join the worker before stopping its backend.
+    // The worker retains the engine and stops it after draining local edits.
     _session: Session,
-    _engine: Engine,
 }
 
 impl App {
     pub(crate) fn open() -> Result<(Self, Connection)> {
-        let (engine, state_file) = open_engine()?;
-        let (connection, session) = worker::start(Settings {
-            backend: engine.backend(),
-            state_file,
+        let (connection, session) = worker::start_with(|| {
+            let (engine, state_file) = open_engine()?;
+            let settings = Settings {
+                backend: engine.backend(),
+                state_file,
+            };
+            Ok((settings, engine))
         })?;
         Ok((
             Self {
                 #[cfg(target_os = "linux")]
                 tray: crate::tray::Service::start_optional(),
                 _session: session,
-                _engine: engine,
             },
             connection,
         ))

@@ -245,17 +245,24 @@ impl Backend {
             "qr",
             json!({"account":account,"id":id,"generation":generation})
         );
-        // Hold the same account gate as the login worker while checking and reading the challenge.
-        self.run(async {
-            let _guard = self.core.lock_account(account).await?;
+        self.active()?;
+        // Login owns the account gate until the phone responds. Challenge reads
+        // must remain available during that wait. Refresh is manual: each new
+        // request has its own operation ID, and generations are checked on both
+        // sides of the read to reject a superseded challenge.
+        let check_generation = || -> Result<()> {
             if let Some(expected) = generation
                 && self.core.store.operation(account, id)?.result["qrGeneration"].as_u64()
                     != Some(expected)
             {
                 return Err(Error::LoginChallengeSuperseded);
             }
-            Ok::<_, Error>(self.core.qr(account, id)?)
-        })
+            Ok(())
+        };
+        check_generation()?;
+        let bytes = self.core.qr(account, id)?;
+        check_generation()?;
+        Ok(bytes)
     }
     pub fn mark_read(&self, account: &str, thread: &str, version: &str) -> Result<()> {
         test_reply!(
@@ -636,6 +643,40 @@ mod tests {
             .unwrap();
         let error = backend.qr("fixture", "login", Some(1)).unwrap_err();
         assert!(matches!(error, Error::LoginChallengeSuperseded));
+    }
+
+    #[test]
+    fn qr_remains_readable_while_login_holds_the_account_gate() {
+        let directory = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&directory.path().join("backend")).unwrap();
+        let backend = engine.backend();
+        backend.create_account("fixture").unwrap();
+        backend
+            .core
+            .store
+            .save_operation(&wechat_store::Operation {
+                id: "login".into(),
+                account_id: "fixture".into(),
+                kind: "login".into(),
+                state: "awaiting_scan".into(),
+                result: json!({"qrGeneration":1}),
+                created_at: "2026-12-01T10:00:00Z".into(),
+                updated_at: "2026-12-01T10:00:00Z".into(),
+            })
+            .unwrap();
+        let guard = engine
+            .runtime
+            .block_on(backend.core.lock_account("fixture"))
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let _ = tx.send(backend.qr("fixture", "login", Some(1)));
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(2));
+        drop(guard);
+        reader.join().unwrap();
+        let error = result.expect("QR read blocked behind login").unwrap_err();
+        assert!(has_code(&error, "login_challenge_unavailable"));
     }
 
     #[test]

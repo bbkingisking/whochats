@@ -1,4 +1,4 @@
-//! Login admission is explicit and journaled; polling never creates an attempt.
+//! Login attempts are journaled before admission and resumed using their original key.
 use crate::stickers::Pixels;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -36,6 +36,7 @@ impl Operation {
             "rejected" => "Sign-in was declined on your phone.",
             "cancelled" => "Sign-in cancelled.",
             "failed" | "needs_login" => "Sign-in did not finish. You can try again.",
+            "resuming" => "Signing in…",
             _ => "Preparing sign-in…",
         }
     }

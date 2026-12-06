@@ -143,18 +143,43 @@ impl Drop for Session {
     }
 }
 pub fn start(settings: Settings) -> Result<(Connection, Session)> {
-    let lease = crate::state::lease(&settings.state_file)?;
+    start_with(move || Ok((settings, ())))
+}
+
+/// Initialize storage and the backend on the worker, retaining its owner until exit.
+pub fn start_with<G: Send + 'static>(
+    initialize: impl FnOnce() -> anyhow::Result<(Settings, G)> + Send + 'static,
+) -> Result<(Connection, Session)> {
     let (commands, rx) = mpsc::sync_channel(128);
     let (tx, updates) = mpsc::sync_channel(8);
     let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop = stopped.clone();
-    let media = stickers::Pool::new(commands.clone(), stopped.clone()).map_err(Error::Media)?;
+    let media_commands = commands.clone();
+    let media_stop = stopped.clone();
     let drafts = crate::drafts::Mailbox::default();
     let inbox = drafts.clone();
     let worker_thread = thread::Builder::new()
         .name("whochats-backend".into())
         .spawn(move || {
-            let _lease = lease;
+            let initialized = (|| {
+                let (settings, owner) = initialize()?;
+                let lease = crate::state::lease(&settings.state_file)?;
+                let media = stickers::Pool::new(media_commands, media_stop)?;
+                Ok::<_, anyhow::Error>((settings, owner, lease, media))
+            })();
+            let (settings, _owner, _lease, media) = match initialized {
+                Ok(initialized) => initialized,
+                Err(error) => {
+                    let _ = tx.send(Snapshot {
+                        error: Some(format!("Could not start Whochats: {error:#}")),
+                        ..Snapshot::default()
+                    });
+                    return;
+                }
+            };
+            if stop.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
             let local = match ClientState::load(&settings.state_file) {
                 Ok(local) => local,
                 Err(error) => {
@@ -177,6 +202,7 @@ pub fn start(settings: Settings) -> Result<(Connection, Session)> {
                 media: Some(media),
                 image_order: VecDeque::new(),
                 initialized: false,
+                automatic_login_started: false,
                 history: VecDeque::new(),
                 refresh_selected: false,
             };
@@ -282,6 +308,7 @@ struct Worker {
     media: Option<stickers::Pool>,
     image_order: VecDeque<ImageKey>,
     initialized: bool,
+    automatic_login_started: bool,
     // Oldest visited first. The active conversation lives only in `view`.
     history: VecDeque<CachedHistory>,
     refresh_selected: bool,
@@ -330,7 +357,7 @@ impl Worker {
         self.view.needs_profile = page.items.is_empty();
         if self.view.needs_profile {
             self.view.account = None;
-            return Ok(());
+            return self.create_profile();
         }
         if page.items.len() != 1 || page.next_cursor.is_some() {
             return Err(Error::MultipleAccounts);
@@ -350,6 +377,7 @@ impl Worker {
         self.view.account = Some(account);
         self.poll_login()?;
         if self.view.account.as_ref().is_some_and(|a| !a.authenticated) {
+            self.sign_in_automatically()?;
             return Ok(());
         }
         // Refresh authoritative summaries periodically, including after application restart.

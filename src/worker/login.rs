@@ -1,6 +1,26 @@
 use super::*;
 use crate::login::{Attempt, Operation};
 impl Worker {
+    pub(super) fn sign_in_automatically(&mut self) -> Result<()> {
+        if self.automatic_login_started {
+            return Ok(());
+        }
+        self.automatic_login_started = true;
+        // Resume admitted operations by polling. An uncertain admission retains its
+        // original key and options; replay it once at startup, never on every poll.
+        if self
+            .view
+            .local
+            .login
+            .as_ref()
+            .is_some_and(|a| a.operation.is_some())
+            || self.view.login.operation.is_some()
+        {
+            return Ok(());
+        }
+        self.begin_login(false)
+    }
+
     pub(super) fn cancel_login(&mut self) -> Result<()> {
         let account = self.view.account.as_ref().ok_or(Error::NoAccount)?;
         let attempt = self.view.local.login.as_ref().ok_or(Error::NoLogin)?;
@@ -52,8 +72,7 @@ impl Worker {
                 operation: None,
             });
         }
-        // A lost admission response is retried only by an explicit action,
-        // using exactly the original options and idempotency key.
+        // Replaying a lost admission response must use the original options and key.
         self.save()?;
         let attempt = self.view.local.login.as_ref().ok_or(Error::NoLogin)?;
         if attempt.account != account.id {
