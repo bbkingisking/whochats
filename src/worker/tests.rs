@@ -102,6 +102,8 @@ fn submission_content(response: Option<&'static str>, content: SendContent) -> (
         media: None,
         image_order: VecDeque::new(),
         initialized: false,
+        history: VecDeque::new(),
+        refresh_selected: false,
     };
     worker
         .view
@@ -315,6 +317,11 @@ fn expired_event_cursor_reloads_history_without_leaving_recovery_stuck() {
     worker.initialized = true;
     worker.view.selected = Some("test-chat".into());
     worker.events = Some("expired".into());
+    worker.history.push_back(CachedHistory {
+        thread: "inactive".into(),
+        messages: Arc::new(vec![cached_message("stale")]),
+        cursor: None,
+    });
     let (backend, peer) = scripted_backend(vec![
         (
             call!("accounts", {}),
@@ -340,6 +347,7 @@ fn expired_event_cursor_reloads_history_without_leaving_recovery_stuck() {
     worker.backend = Some(backend);
     worker.poll().unwrap();
     assert!(worker.events.is_none());
+    assert!(worker.history.is_empty());
     assert!(!worker.view.local.outbox[0].awaiting_history);
     assert_eq!(worker.view.messages[0].id, "fresh");
     peer.join().unwrap();
@@ -888,6 +896,173 @@ fn video_send_persists_uploaded_source_and_follows_job_without_clearing_draft() 
         Some("photo-history")
     );
     assert_eq!(worker.view.local.drafts["test-chat"], "hello");
+    peer.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+fn cached_message(id: &str) -> Message {
+    serde_json::from_value(json!({"id":id,"body":id,"type":1})).unwrap()
+}
+
+#[test]
+fn switching_back_restores_loaded_history_and_cursor_before_refresh() {
+    let (mut worker, directory) = submission(Some(r#"{"state":"accepted"}"#));
+    worker.view.local.outbox.clear();
+    worker.view.selected = Some("first".into());
+    let loaded = Arc::new(vec![cached_message("old"), cached_message("recent")]);
+    worker.view.messages = loaded.clone();
+    worker.cursor = Some("older-first".into());
+    let (backend, peer) = scripted_backend(vec![(
+        call!("catalog", {"kind":"messages","subject":"second","limit":50}),
+        200,
+        json!({"items":[{"id":"second-message","type":1}]}),
+    )]);
+    worker.backend = Some(backend);
+    worker.select("second".into()).unwrap();
+    worker.select("first".into()).unwrap();
+    assert!(Arc::ptr_eq(&loaded, &worker.view.messages));
+    assert_eq!(worker.cursor.as_deref(), Some("older-first"));
+    assert!(worker.view.older);
+    assert!(worker.refresh_selected);
+    // Selecting the active conversation is a no-op, without another fetch.
+    worker.select("first".into()).unwrap();
+    assert_eq!(worker.history.len(), 1);
+    assert_eq!(worker.history[0].thread, "second");
+    peer.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn history_cache_evicts_least_recently_visited_and_obeys_message_budget() {
+    let (mut worker, directory) = submission(Some(r#"{"state":"accepted"}"#));
+    for index in 0..59 {
+        worker.view.selected = Some(index.to_string());
+        worker.cache_current();
+    }
+    assert_eq!(worker.history.len(), HISTORY_CONVERSATIONS - 1);
+    assert_eq!(worker.history.front().unwrap().thread, "10");
+    worker.view.selected = Some("59".into());
+    // Restoring an entry promotes it; the former active entry becomes newest.
+    worker.select("10".into()).unwrap();
+    assert_eq!(worker.history.front().unwrap().thread, "11");
+    assert_eq!(worker.history.back().unwrap().thread, "59");
+    worker.view.messages = Arc::new(vec![cached_message("large"); HISTORY_MESSAGES + 1]);
+    worker.cache_current();
+    assert!(worker.history.is_empty());
+    assert_eq!(worker.view.messages.len(), HISTORY_MESSAGES + 1);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn refreshing_cached_history_bridges_new_pages_and_preserves_older_pagination() {
+    let (mut worker, directory) = submission(Some(r#"{"state":"accepted"}"#));
+    worker.view.local.outbox.clear();
+    worker.view.selected = Some("test-chat".into());
+    worker.view.messages = Arc::new(vec![cached_message("a"), cached_message("b")]);
+    worker.cursor = Some("older-than-a".into());
+    let (backend, peer) = scripted_backend(vec![
+        (
+            call!("catalog", {"kind":"messages","subject":"test-chat","cursor":null}),
+            200,
+            json!({"items":[{"id":"d","type":1}],"nextCursor":"gap"}),
+        ),
+        (
+            call!("catalog", {"kind":"messages","subject":"test-chat","cursor":"gap"}),
+            200,
+            json!({"items":[{"id":"b","body":"updated","type":1},{"id":"c","type":1}],"nextCursor":"unused"}),
+        ),
+    ]);
+    worker.backend = Some(backend);
+    worker.latest(false).unwrap();
+    assert_eq!(
+        worker
+            .view
+            .messages
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a", "b", "c", "d"]
+    );
+    assert_eq!(worker.view.messages[1].body, "updated");
+    assert_eq!(worker.cursor.as_deref(), Some("older-than-a"));
+    peer.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn failed_background_refresh_keeps_cached_history_and_cursor() {
+    let (mut worker, directory) = submission(Some(r#"{"state":"accepted"}"#));
+    worker.view.selected = Some("test-chat".into());
+    let loaded = Arc::new(vec![cached_message("saved")]);
+    worker.view.messages = loaded.clone();
+    worker.cursor = Some("saved-cursor".into());
+    let (backend, peer) = scripted_backend(vec![(
+        call!("catalog", {"kind":"messages"}),
+        503,
+        json!({"error":{"code":"unavailable"}}),
+    )]);
+    worker.backend = Some(backend);
+    assert!(worker.latest(false).is_err());
+    assert!(Arc::ptr_eq(&loaded, &worker.view.messages));
+    assert_eq!(worker.cursor.as_deref(), Some("saved-cursor"));
+    peer.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn events_update_recalled_messages_in_inactive_history() {
+    let (mut worker, directory) = submission(Some(r#"{"state":"accepted"}"#));
+    worker.view.local.outbox.clear();
+    worker.initialized = true;
+    worker.history.push_back(CachedHistory {
+        thread: "inactive".into(),
+        messages: Arc::new(vec![cached_message("recalled")]),
+        cursor: None,
+    });
+    let (backend, peer) = scripted_backend(vec![
+        (
+            call!("accounts", {}),
+            200,
+            json!({"items":[{"id":"test-account","authenticated":true,"connection":"online"}]}),
+        ),
+        (
+            call!("catalog", {"kind":"threads"}),
+            200,
+            json!({"items":[]}),
+        ),
+        (
+            call!("events", {}),
+            200,
+            json!({"items":[{"data":{"messageId":"recalled"}}],"nextCursor":"event-next"}),
+        ),
+        (
+            call!("message", {"id":"recalled"}),
+            200,
+            json!({"id":"recalled","type":1,"body":"","recall":{"state":"recalled"}}),
+        ),
+    ]);
+    worker.backend = Some(backend);
+    worker.poll().unwrap();
+    assert!(worker.history[0].messages[0].recall.is_some());
+    assert!(worker.history[0].messages[0].body.is_empty());
+    peer.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn previously_empty_conversation_acquires_pagination_when_messages_arrive() {
+    let (mut worker, directory) = submission(Some(r#"{"state":"accepted"}"#));
+    worker.view.local.outbox.clear();
+    worker.view.selected = Some("empty".into());
+    let (backend, peer) = scripted_backend(vec![(
+        call!("catalog", {"kind":"messages","subject":"empty"}),
+        200,
+        json!({"items":[{"id":"arrived","type":1}],"nextCursor":"older-arrivals"}),
+    )]);
+    worker.backend = Some(backend);
+    worker.latest(false).unwrap();
+    assert_eq!(worker.cursor.as_deref(), Some("older-arrivals"));
+    assert!(worker.view.older);
     peer.join().unwrap();
     fs::remove_dir_all(directory).unwrap();
 }

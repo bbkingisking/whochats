@@ -32,7 +32,7 @@ use gpui_kit::{
     *,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::mpsc::{Receiver, SyncSender, TryRecvError},
     time::Duration,
 };
@@ -54,6 +54,22 @@ enum Submission {
     Idle,
     Sending { key: String },
 }
+#[derive(PartialEq, Eq)]
+enum RowIdentity {
+    Message(String),
+    Local(String),
+}
+struct ReadingPosition {
+    thread: String,
+    row: RowIdentity,
+    offset: Pixels,
+}
+fn row_identity(row: &Row) -> RowIdentity {
+    match row {
+        Row::Message(message) => RowIdentity::Message(message.id.clone()),
+        Row::Local(send) => RowIdentity::Local(send.key.clone()),
+    }
+}
 pub struct ChatWindow {
     colors: Palette,
     draft_mailbox: whochats::drafts::Mailbox,
@@ -67,6 +83,7 @@ pub struct ChatWindow {
     selected_messages: HashSet<String>,
     input: Entity<TextareaState>,
     scroller: Entity<MessageScrollerState>,
+    reading_positions: VecDeque<ReadingPosition>,
     chat_list: Entity<gpui_kit::component::list::ListState<chats::Chats>>,
     show_contact_search: bool,
     _chat_events: Subscription,
@@ -158,6 +175,7 @@ impl ChatWindow {
             selected_messages: HashSet::new(),
             input,
             scroller,
+            reading_positions: VecDeque::new(),
             chat_list,
             show_contact_search: false,
             _chat_events: chat_events,
@@ -325,6 +343,11 @@ impl ChatWindow {
         self.selected_messages
             .retain(|id| snapshot.messages.iter().any(|message| &message.id == id));
         let changed_chat = self.view.selected != snapshot.selected;
+        if self.view.account.as_ref().map(|a| &a.id) != snapshot.account.as_ref().map(|a| &a.id) {
+            self.reading_positions.clear();
+        } else if changed_chat {
+            self.save_reading_position(cx);
+        }
         self.immediate.retain(|send| {
             !snapshot
                 .local
@@ -343,6 +366,30 @@ impl ChatWindow {
         self.finish_photo(window, cx);
         self.sync_rows(changed_chat, cx);
     }
+    fn save_reading_position(&mut self, cx: &App) {
+        // Intermediate snapshots during rapid switching may never have rendered rows.
+        if self.rows.is_empty() {
+            return;
+        }
+        let Some(thread) = self.view.selected.clone() else {
+            return;
+        };
+        self.reading_positions.retain(|p| p.thread != thread);
+        let scroller = self.scroller.read(cx);
+        let top = scroller.logical_scroll_top();
+        if !scroller.is_following_tail()
+            && let Some(row) = self.rows.get(top.item_ix)
+        {
+            self.reading_positions.push_back(ReadingPosition {
+                thread,
+                row: row_identity(row),
+                offset: top.offset_in_item,
+            });
+        }
+        while self.reading_positions.len() > 50 {
+            self.reading_positions.pop_front();
+        }
+    }
     fn sync_rows(&mut self, reset: bool, cx: &mut Context<Self>) {
         let next = match (&self.selection, &self.view.account) {
             (Selection::Chat(thread), Some(account))
@@ -359,9 +406,25 @@ impl ChatWindow {
             _ => Vec::new(),
         };
         if reset {
+            let position = self
+                .reading_positions
+                .iter()
+                .find(|p| Some(&p.thread) == self.view.selected.as_ref())
+                .and_then(|p| {
+                    next.iter()
+                        .position(|row| row_identity(row) == p.row)
+                        .map(|item_ix| ListOffset {
+                            item_ix,
+                            offset_in_item: p.offset,
+                        })
+                });
             self.scroller.update(cx, |s, cx| {
                 s.reset(next.len(), cx);
-                s.scroll_to_end(cx);
+                if let Some(position) = position {
+                    s.scroll_to_offset(position, cx);
+                } else {
+                    s.scroll_to_end(cx);
+                }
             });
         } else if *self.rows != next {
             let old = &self.rows;

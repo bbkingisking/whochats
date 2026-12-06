@@ -177,6 +177,8 @@ pub fn start(settings: Settings) -> Result<(Connection, Session)> {
                 media: Some(media),
                 image_order: VecDeque::new(),
                 initialized: false,
+                history: VecDeque::new(),
+                refresh_selected: false,
             };
             let mut next_poll = Instant::now();
             let mut save_due: Option<Instant> = None;
@@ -210,6 +212,10 @@ pub fn start(settings: Settings) -> Result<(Connection, Session)> {
                             save_due = Some(Instant::now() + Duration::from_millis(300));
                         }
                         let result = worker.command(command);
+                        if worker.refresh_selected {
+                            next_poll = Instant::now();
+                            worker.refresh_selected = false;
+                        }
                         if let Err(error) = result {
                             worker.view.error = Some(error.to_string());
                         }
@@ -276,6 +282,16 @@ struct Worker {
     media: Option<stickers::Pool>,
     image_order: VecDeque<ImageKey>,
     initialized: bool,
+    // Oldest visited first. The active conversation lives only in `view`.
+    history: VecDeque<CachedHistory>,
+    refresh_selected: bool,
+}
+const HISTORY_CONVERSATIONS: usize = 50;
+const HISTORY_MESSAGES: usize = 10_000;
+struct CachedHistory {
+    thread: String,
+    messages: Arc<Vec<Message>>,
+    cursor: Option<String>,
 }
 impl Worker {
     fn retain_edit(&mut self, command: Command) {
@@ -367,6 +383,7 @@ impl Worker {
                 Ok(events) => events,
                 Err(error) if crate::backend::has_code(&error, "event_cursor_expired") => {
                     self.events = None;
+                    self.history.clear();
                     if self.view.selected.is_some() {
                         self.latest(true)?;
                     }
@@ -375,12 +392,25 @@ impl Worker {
                 Err(error) => return Err(error.into()),
             };
         for event in &events.items {
-            // Fetch changes to already loaded older messages (e.g. recalls), too.
+            // Recalls and edits can affect loaded history in inactive conversations.
             if let Some(id) = event.pointer("/data/messageId").and_then(Value::as_str)
-                && self.view.messages.iter().any(|m| m.id == id)
+                && (self.view.messages.iter().any(|m| m.id == id)
+                    || self
+                        .history
+                        .iter()
+                        .any(|h| h.messages.iter().any(|m| m.id == id)))
                 && let Ok(message) = self.backend()?.message::<Message>(&account_id, id)
             {
-                self.view.messages = Arc::new(merge_messages(&self.view.messages, vec![message]));
+                if self.view.messages.iter().any(|m| m.id == id) {
+                    self.view.messages =
+                        Arc::new(merge_messages(&self.view.messages, vec![message.clone()]));
+                }
+                for history in &mut self.history {
+                    if history.messages.iter().any(|m| m.id == id) {
+                        history.messages =
+                            Arc::new(merge_messages(&history.messages, vec![message.clone()]));
+                    }
+                }
             }
         }
         self.events = events.next_cursor;
@@ -414,17 +444,50 @@ impl Worker {
         self.view.chats = items;
         Ok(())
     }
+    fn cache_current(&mut self) {
+        if let Some(thread) = self.view.selected.clone() {
+            self.history.push_back(CachedHistory {
+                thread,
+                messages: self.view.messages.clone(),
+                cursor: self.cursor.clone(),
+            });
+        }
+        while self.history.len() >= HISTORY_CONVERSATIONS
+            || self.history.iter().map(|h| h.messages.len()).sum::<usize>() > HISTORY_MESSAGES
+        {
+            self.history.pop_front();
+        }
+    }
     fn select(&mut self, thread: String) -> Result<()> {
+        if self.view.selected.as_ref() == Some(&thread) {
+            return Ok(());
+        }
+        let cached = self
+            .history
+            .iter()
+            .position(|h| h.thread == thread)
+            .and_then(|index| self.history.remove(index));
+        self.cache_current();
         self.view.selected = Some(thread.clone());
         self.view.local.selected = Some(thread);
-        self.view.messages = Arc::new(Vec::new());
-        self.cursor = None;
-        self.latest(true)?;
+        if let Some(cached) = cached {
+            self.view.messages = cached.messages;
+            self.cursor = cached.cursor;
+            self.view.older = self.cursor.is_some();
+            // Publish the restored view before the next worker poll performs I/O.
+            self.refresh_selected = true;
+        } else {
+            self.view.messages = Arc::new(Vec::new());
+            self.cursor = None;
+            self.view.older = false;
+            self.latest(true)?;
+        }
         self.save()
     }
     fn latest(&mut self, reset: bool) -> Result<()> {
+        let reset = reset || self.view.messages.is_empty();
         let thread = self.view.selected.as_deref().ok_or(Error::NoChat)?;
-        let page: Page<Message> = self.catalog(
+        let mut page: Page<Message> = self.catalog(
             "messages",
             Some(thread),
             CatalogQuery {
@@ -433,7 +496,29 @@ impl Worker {
             },
         )?;
         if reset {
-            self.cursor = page.next_cursor;
+            self.cursor = page.next_cursor.clone();
+        } else {
+            // A cached conversation may have gained more than one page while away.
+            // Bridge to the loaded range before merging, keeping its older cursor.
+            let mut cursor = page.next_cursor.clone();
+            while !page
+                .items
+                .iter()
+                .any(|m| self.view.messages.iter().any(|old| old.id == m.id))
+            {
+                let Some(next_cursor) = cursor else { break };
+                let older: Page<Message> = self.catalog(
+                    "messages",
+                    Some(thread),
+                    CatalogQuery {
+                        limit: Some(50),
+                        cursor: Some(next_cursor),
+                        ..Default::default()
+                    },
+                )?;
+                cursor = older.next_cursor;
+                page.items = merge_messages(&older.items, page.items);
+            }
         }
         let current = if reset {
             &[][..]
@@ -587,6 +672,7 @@ impl Worker {
             }
             Command::Select(thread) => self.select(thread),
             Command::Refresh => {
+                self.history.clear();
                 self.backend = None;
                 self.events = None;
                 self.poll()?;
