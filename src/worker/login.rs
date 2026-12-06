@@ -119,7 +119,7 @@ impl Worker {
             return Err(Error::LoginIdentity);
         }
         if operation.terminal() {
-            self.view.login.qr = None;
+            self.view.login.clear_qr();
             self.view.local.login = None;
             self.view.login.operation = Some(operation);
             self.save()?;
@@ -130,13 +130,22 @@ impl Worker {
             && operation.result["qrAvailable"].as_bool() == Some(true);
         self.view.login.operation = Some(operation);
         if needs_qr && (self.view.login.qr.is_none() || self.view.login.generation != generation) {
+            // Never leave an older challenge visible if fetching its replacement fails.
+            self.view.login.clear_qr();
             let bytes = self.backend()?.qr(&account.id, &id, generation)?;
             self.view.login.qr = Some(Arc::new(
                 crate::stickers::decode_qr(&bytes).map_err(Error::Media)?,
             ));
+            self.view.login.native_qr = match crate::login::prepare_qr_png(&bytes) {
+                Ok(qr) => Some(Arc::new(qr)),
+                Err(error) => {
+                    eprintln!("Using original QR image: {error}");
+                    None
+                }
+            };
             self.view.login.generation = generation;
         } else if !needs_qr {
-            self.view.login.qr = None;
+            self.view.login.clear_qr();
         }
         Ok(())
     }

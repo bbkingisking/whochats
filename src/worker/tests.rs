@@ -1232,3 +1232,117 @@ fn deferred_backend_initialization_does_not_block_the_caller_and_reports_failure
     assert!(snapshot.error.unwrap().contains("initialization failed"));
     drop(session);
 }
+
+#[test]
+fn qr_conversion_is_cached_per_generation_with_png_fallback_and_stale_code_cleanup() {
+    use image::{GrayImage, ImageFormat, Luma};
+    use qrcodegen::{QrCode, QrCodeEcc};
+    let (mut worker, directory) = submission(Some(r#"{"state":"accepted"}"#));
+    worker.view.local.login = Some(crate::login::Attempt {
+        account: "test-account".into(),
+        key: "test-login".into(),
+        qr: true,
+        operation: Some("qr-login".into()),
+    });
+    let code = QrCode::encode_text("dummy-login-payload", QrCodeEcc::High).unwrap();
+    let edge = (code.size() + 8) * 6;
+    let valid = GrayImage::from_fn(edge as u32, edge as u32, |x, y| {
+        Luma([if code.get_module(x as i32 / 6 - 4, y as i32 / 6 - 4) {
+            0
+        } else {
+            255
+        }])
+    });
+    let blank = GrayImage::from_pixel(64, 64, Luma([255]));
+    let png = |image: GrayImage| {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut bytes, ImageFormat::Png).unwrap();
+        serde_json::to_value(bytes.into_inner()).unwrap()
+    };
+    let operation = |state: &str, generation: u64| json!({"id":"qr-login","accountId":"test-account","kind":"login","state":state,"result":{"qrGeneration":generation,"qrAvailable":true}});
+    let (backend, script) = scripted_backend(vec![
+        (
+            call!("operation", {"id":"qr-login"}),
+            200,
+            operation("awaiting_scan", 1),
+        ),
+        (
+            call!("qr", {"id":"qr-login","generation":1}),
+            200,
+            png(blank),
+        ),
+        (
+            call!("operation", {"id":"qr-login"}),
+            200,
+            operation("awaiting_scan", 1),
+        ),
+        (
+            call!("operation", {"id":"qr-login"}),
+            200,
+            operation("awaiting_scan", 2),
+        ),
+        (
+            call!("qr", {"id":"qr-login","generation":2}),
+            200,
+            png(valid),
+        ),
+        (
+            call!("operation", {"id":"qr-login"}),
+            200,
+            operation("awaiting_scan", 2),
+        ),
+        (
+            call!("operation", {"id":"qr-login"}),
+            200,
+            operation("awaiting_scan", 3),
+        ),
+        (
+            call!("qr", {"id":"qr-login","generation":3}),
+            503,
+            json!({"error":{"code":"unavailable"}}),
+        ),
+        (
+            call!("operation", {"id":"qr-login"}),
+            200,
+            operation("awaiting_approval", 3),
+        ),
+        (
+            call!("operation", {"id":"qr-login"}),
+            200,
+            operation("expired", 2),
+        ),
+    ]);
+    worker.backend = Some(backend);
+    worker.poll_login().unwrap();
+    assert!(worker.view.login.native_qr.is_none());
+    let fallback = worker.view.login.qr.clone().expect("fallback PNG retained");
+    worker.poll_login().unwrap();
+    assert!(Arc::ptr_eq(
+        &fallback,
+        worker.view.login.qr.as_ref().unwrap()
+    ));
+    worker.poll_login().unwrap();
+    let native = worker
+        .view
+        .login
+        .native_qr
+        .clone()
+        .expect("native QR prepared");
+    assert_eq!(worker.view.login.generation, Some(2));
+    worker.poll_login().unwrap();
+    assert!(Arc::ptr_eq(
+        &native,
+        worker.view.login.native_qr.as_ref().unwrap()
+    ));
+    assert!(worker.poll_login().is_err());
+    assert!(worker.view.login.native_qr.is_none());
+    assert!(worker.view.login.qr.is_none());
+    worker.poll_login().unwrap();
+    assert!(worker.view.login.native_qr.is_none());
+    assert!(worker.view.login.qr.is_none());
+    worker.poll_login().unwrap();
+    assert!(worker.view.login.native_qr.is_none());
+    assert!(worker.view.local.login.is_none());
+    script.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}

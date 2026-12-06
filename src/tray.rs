@@ -48,7 +48,11 @@ pub(crate) fn install(unread: Option<Unread>, cx: &mut gpui_kit::App) {
 
 impl Service {
     pub(crate) fn start_optional() -> Option<Self> {
-        match Self::start() {
+        // D-Bus registration is optional and must never delay the first window.
+        match Self::spawn(|receiver| match Self::open_handle() {
+            Ok(handle) => Self::listen(handle, receiver),
+            Err(error) => eprintln!("Could not start Whochats tray: {error}"),
+        }) {
             Ok(service) => Some(service),
             Err(error) => {
                 eprintln!("Could not start Whochats tray: {error}");
@@ -57,22 +61,33 @@ impl Service {
         }
     }
 
+    #[cfg(test)]
     pub fn start() -> Result<Self> {
+        let handle = Self::open_handle()?;
+        Self::spawn(move |receiver| Self::listen(handle, receiver))
+    }
+
+    fn open_handle() -> Result<ksni::blocking::Handle<Tray>> {
         let tray = Tray {
             icons: rasterize(SVG, &ICON_SIZES)?,
             needs_attention: false,
         };
         // Keep listening if the bar starts after us or is restarted.
-        let handle = tray.assume_sni_available(true).spawn()?;
+        Ok(tray.assume_sni_available(true).spawn()?)
+    }
+
+    fn listen(handle: ksni::blocking::Handle<Tray>, receiver: mpsc::Receiver<Option<bool>>) {
+        while let Ok(Some(needs_attention)) = receiver.recv() {
+            handle.update(|tray| tray.needs_attention = needs_attention);
+        }
+        handle.shutdown().wait();
+    }
+
+    fn spawn(run: impl FnOnce(mpsc::Receiver<Option<bool>>) + Send + 'static) -> Result<Self> {
         let (updates, receiver) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("whochats-tray".into())
-            .spawn(move || {
-                while let Ok(Some(needs_attention)) = receiver.recv() {
-                    handle.update(|tray| tray.needs_attention = needs_attention);
-                }
-                handle.shutdown().wait();
-            })?;
+            .spawn(move || run(receiver))?;
         Ok(Self {
             updates,
             thread: Some(thread),

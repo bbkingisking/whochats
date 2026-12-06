@@ -94,7 +94,10 @@ pub struct ChatWindow {
     notice: Option<String>,
     stickers: stickers::StickerUi,
     pending_photo: Option<whochats::stickers::ImageKey>,
-    login_image: Option<std::sync::Arc<RenderImage>>,
+    login_window: Option<(
+        WindowHandle<gpui_kit::component::Root>,
+        Entity<login::LoginWindow>,
+    )>,
     _events: Subscription,
     _pump: Task<()>,
 }
@@ -186,7 +189,7 @@ impl ChatWindow {
             notice: None,
             stickers: stickers::StickerUi::default(),
             pending_photo: None,
-            login_image: None,
+            login_window: None,
             _events: events,
             _pump: pump,
         }
@@ -263,17 +266,24 @@ impl ChatWindow {
         if let Some(unread) = cx.try_global::<crate::tray::Unread>() {
             unread.update(&snapshot.chats);
         }
-        let changed_qr = match (&self.view.login.qr, &snapshot.login.qr) {
-            (Some(old), Some(new)) => !std::sync::Arc::ptr_eq(old, new),
-            (None, None) => false,
-            _ => true,
-        };
-        if changed_qr {
-            self.login_image = snapshot
-                .login
-                .qr
-                .as_ref()
-                .map(|pixels| std::sync::Arc::new(RenderImage::new(pixels.frames.clone())));
+        let needs_login = snapshot.account.as_ref().is_some_and(|a| !a.authenticated);
+        if needs_login {
+            if let Some((_, login)) = &self.login_window {
+                login.update(cx, |login, cx| login.set_snapshot(snapshot.clone(), cx));
+            } else {
+                match self::window::open_sign_in(
+                    login::Source::Reauthenticate {
+                        commands: self.tx.clone(),
+                        snapshot: snapshot.clone(),
+                    },
+                    cx,
+                ) {
+                    Ok(prompt) => self.login_window = Some(prompt),
+                    Err(error) => self.notice = Some(error.to_string()),
+                }
+            }
+        } else if let Some((handle, _)) = self.login_window.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
         self.stickers.update_images(&snapshot);
         if matches!(self.selection, Selection::None)
@@ -832,7 +842,10 @@ impl ChatWindow {
                 .into_any_element();
         }
         if self.view.account.as_ref().is_some_and(|a| !a.authenticated) {
-            return self.login_panel(cx);
+            return empty_state("Signing in…", "Continue in the sign-in window.")
+                .flex_1()
+                .h_full()
+                .into_any_element();
         }
         let Selection::Chat(id) = &self.selection else {
             return empty_state(

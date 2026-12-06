@@ -1,4 +1,7 @@
-use super::ChatWindow;
+use super::{
+    ChatWindow,
+    login::{LoginWindow, Source},
+};
 use gpui_kit::{component::Root, *};
 use whochats::worker::Connection;
 
@@ -21,25 +24,185 @@ pub(crate) fn open(connection: Connection, cx: &mut gpui_kit::App) -> Result<(),
         }
     })
     .detach();
-    let options = WindowOptions {
-        app_id: Some(crate::app::ID.into()),
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-            None,
+    open_sign_in(Source::Startup(connection), cx)?;
+    cx.activate(true);
+    Ok(())
+}
+
+pub(super) fn open_sign_in(
+    source: Source,
+    cx: &mut App,
+) -> Result<(WindowHandle<Root>, Entity<LoginWindow>), Error> {
+    let mut view = None;
+    let mut sign_in_options = options(
+        "Whochats · Sign in",
+        size(px(420.), px(500.)),
+        size(px(380.), px(480.)),
+        cx,
+    );
+    sign_in_options.kind = WindowKind::Dialog;
+    sign_in_options.is_minimizable = false;
+    let handle = cx
+        .open_window(sign_in_options, |window, cx| {
+            window.on_window_should_close(cx, |_, cx| {
+                cx.quit();
+                true
+            });
+            let login = cx.new(|cx| LoginWindow::new(source, window, cx));
+            view = Some(login.clone());
+            cx.new(|cx| Root::new(login, window, cx))
+        })
+        .map_err(Error::Window)?;
+    Ok((
+        handle,
+        view.expect("window builder creates the sign-in view"),
+    ))
+}
+
+pub(super) fn open_conversations(
+    connection: Connection,
+    snapshot: whochats::worker::Snapshot,
+    sign_in: AnyWindowHandle,
+    cx: &mut App,
+) -> Result<(), Error> {
+    cx.open_window(
+        options(
+            crate::app::NAME,
             size(px(1080.), px(760.)),
+            size(px(720.), px(480.)),
             cx,
-        ))),
-        window_min_size: Some(size(px(720.), px(480.))),
-        titlebar: Some(TitlebarOptions {
-            title: Some(crate::app::NAME.into()),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    cx.open_window(options, move |window, cx| {
-        let view = cx.new(|cx| ChatWindow::new(connection, crate::appearance::PALETTE, window, cx));
-        cx.new(|cx| Root::new(view, window, cx))
-    })
+        ),
+        move |window, cx| {
+            window.on_window_should_close(cx, |_, cx| {
+                cx.quit();
+                true
+            });
+            let view = cx.new(|cx| {
+                let mut view = ChatWindow::new(connection, crate::appearance::PALETTE, window, cx);
+                view.apply(snapshot, window, cx);
+                view
+            });
+            // Keep a window alive throughout the handoff so closing the sign-in
+            // window cannot trigger the last-window quit handler.
+            window.on_next_frame(move |_, cx| {
+                let _ = sign_in.update(cx, |_, window, _| window.remove_window());
+            });
+            cx.new(|cx| Root::new(view, window, cx))
+        },
+    )
     .map_err(Error::Window)?;
     cx.activate(true);
     Ok(())
+}
+
+fn options(
+    title: &'static str,
+    dimensions: Size<Pixels>,
+    minimum: Size<Pixels>,
+    cx: &App,
+) -> WindowOptions {
+    WindowOptions {
+        app_id: Some(crate::app::ID.into()),
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None, dimensions, cx,
+        ))),
+        window_min_size: Some(minimum),
+        titlebar: Some(TitlebarOptions {
+            title: Some(title.into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        time::Duration,
+    };
+    use whochats::{model::Account, worker::Snapshot};
+
+    #[::core::prelude::v1::test]
+    #[ignore = "requires a desktop session; uses synthetic snapshots only"]
+    fn sign_in_hands_off_and_reauthentication_preserves_the_main_window() {
+        let completed = Arc::new(AtomicBool::new(false));
+        let done = completed.clone();
+        let (updates, receiver) = mpsc::sync_channel(8);
+        let (commands, _receiver) = mpsc::sync_channel(8);
+        let connection = Connection {
+            commands,
+            updates: receiver,
+            drafts: Default::default(),
+        };
+        gpui_kit::application()
+            .with_assets(crate::assets::Assets)
+            .run(move |cx| {
+                open(connection, cx).unwrap();
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(300))
+                        .await;
+                    let sign_in = cx.update(|cx| {
+                        assert_eq!(cx.windows().len(), 1);
+                        cx.windows()[0]
+                    });
+                    let mut snapshot = Snapshot::default();
+                    snapshot.account = Some(Account {
+                        id: "synthetic".into(),
+                        authenticated: false,
+                        connection: "reconnecting".into(),
+                    });
+                    for state in ["resuming", "awaiting_approval"] {
+                        snapshot.login.operation = Some(whochats::login::Operation {
+                            id: "dummy-login".into(),
+                            account_id: "synthetic".into(),
+                            kind: "login".into(),
+                            state: state.into(),
+                            result: Default::default(),
+                        });
+                        updates.send(snapshot.clone()).unwrap();
+                        cx.background_executor()
+                            .timer(Duration::from_millis(300))
+                            .await;
+                        cx.update(|cx| assert_eq!(cx.windows(), vec![sign_in]));
+                    }
+                    snapshot.account.as_mut().unwrap().authenticated = true;
+                    snapshot.login.operation = None;
+                    updates.send(snapshot.clone()).unwrap();
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    let main = cx.update(|cx| {
+                        assert_eq!(cx.windows().len(), 1);
+                        assert_ne!(cx.windows()[0], sign_in);
+                        cx.windows()[0]
+                    });
+                    snapshot.account.as_mut().unwrap().authenticated = false;
+                    updates.send(snapshot.clone()).unwrap();
+                    cx.background_executor()
+                        .timer(Duration::from_millis(500))
+                        .await;
+                    cx.update(|cx| {
+                        assert_eq!(cx.windows().len(), 2);
+                        assert!(cx.windows().contains(&main));
+                    });
+                    snapshot.account.as_mut().unwrap().authenticated = true;
+                    updates.send(snapshot).unwrap();
+                    cx.background_executor()
+                        .timer(Duration::from_millis(500))
+                        .await;
+                    cx.update(|cx| {
+                        assert_eq!(cx.windows(), vec![main]);
+                        done.store(true, Ordering::Release);
+                        cx.quit();
+                    });
+                })
+                .detach();
+            });
+        assert!(completed.load(Ordering::Acquire));
+    }
 }

@@ -18,6 +18,8 @@ wechat-core = { git = "https://github.com/thisnick/agent-wechat", rev = "d770a28
 wechat-media = { git = "https://github.com/thisnick/agent-wechat", rev = "d770a28272e854a60f7a673b5096e594aac84064" }
 wechat-store = { git = "https://github.com/thisnick/agent-wechat", rev = "d770a28272e854a60f7a673b5096e594aac84064" }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net"] }
+qrcodegen = "1.8"
+rqrr = "0.11"
 anyhow = "1"
 thiserror = "2"
 tempfile = "3"

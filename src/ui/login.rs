@@ -1,6 +1,151 @@
 use super::*;
-impl ChatWindow {
-    pub(super) fn login_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+use std::time::Instant;
+use whochats::loading_animation::{Animation, view::element};
+
+pub(super) enum Source {
+    Startup(Connection),
+    Reauthenticate {
+        commands: SyncSender<Command>,
+        snapshot: Snapshot,
+    },
+}
+
+pub(super) struct LoginWindow {
+    connection: Option<Connection>,
+    tx: SyncSender<Command>,
+    view: Snapshot,
+    fallback_image: Option<std::sync::Arc<RenderImage>>,
+    _pump: Option<Task<()>>,
+    loading: Animation,
+    loading_started: Instant,
+}
+
+impl LoginWindow {
+    pub(super) fn new(source: Source, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (connection, tx, snapshot) = match source {
+            Source::Startup(connection) => {
+                let tx = connection.commands.clone();
+                (Some(connection), tx, Snapshot::default())
+            }
+            Source::Reauthenticate { commands, snapshot } => (None, commands, snapshot),
+        };
+        let pump = connection.as_ref().map(|_| {
+            cx.spawn_in(window, async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(50))
+                        .await;
+                    if this
+                        .update_in(cx, |this, window, cx| this.drain(window, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        });
+        let mut view = Self {
+            connection,
+            tx,
+            view: Snapshot::default(),
+            fallback_image: None,
+            _pump: pump,
+            loading: Animation::default(),
+            loading_started: Instant::now(),
+        };
+        view.set_snapshot(snapshot, cx);
+        view
+    }
+
+    pub(super) fn set_snapshot(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
+        let changed = match (&self.view.login.qr, &snapshot.login.qr) {
+            (Some(old), Some(new)) => !std::sync::Arc::ptr_eq(old, new),
+            (None, None) => false,
+            _ => true,
+        };
+        if changed {
+            // Preserve the idle loop for the first handoff. A refreshed or removed
+            // challenge must discard all geometry belonging to its predecessor.
+            if self.view.login.qr.is_some() {
+                self.loading.reset();
+                self.loading_started = Instant::now();
+            }
+            self.fallback_image = None;
+            if let Some(qr) = &snapshot.login.native_qr {
+                self.loading
+                    .handoff(qr.clone(), self.loading_started.elapsed());
+            } else {
+                self.fallback_image = snapshot
+                    .login
+                    .qr
+                    .as_ref()
+                    .map(|pixels| std::sync::Arc::new(RenderImage::new(pixels.frames.clone())));
+            }
+        } else if waiting_for_sign_in(&snapshot) && !waiting_for_sign_in(&self.view) {
+            self.loading_started = Instant::now();
+        }
+        self.view = snapshot;
+        cx.notify();
+    }
+
+    fn command(&mut self, command: Command) {
+        if self.tx.try_send(command).is_err() {
+            self.view.error = Some("Sign-in worker is busy or stopped. Please try again.".into());
+        }
+    }
+
+    fn drain(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        loop {
+            let Some(connection) = &self.connection else {
+                return;
+            };
+            match connection.updates.try_recv() {
+                Ok(snapshot) => self.set_snapshot(snapshot, cx),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.view.error.get_or_insert_with(|| {
+                        "Sign-in worker stopped. Close and reopen Whochats to retry.".into()
+                    });
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        if self
+            .view
+            .account
+            .as_ref()
+            .is_some_and(|account| account.authenticated)
+        {
+            let connection = self.connection.take().expect("startup owns its connection");
+            if let Err(error) = super::window::open_conversations(
+                connection,
+                self.view.clone(),
+                window.window_handle(),
+                cx,
+            ) {
+                self.view.error = Some(error.to_string());
+                cx.notify();
+            }
+        }
+    }
+}
+
+impl Render for LoginWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(BG))
+            .text_color(rgb(TEXT))
+            .font(crate::fonts::ui_font(cx))
+            .text_base()
+            .child(self.login_panel(window, cx))
+    }
+}
+impl LoginWindow {
+    fn login_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let operation = self.view.login.operation.as_ref();
         let busy = operation.is_some_and(|op| !op.terminal());
         let uncertain = self
@@ -18,14 +163,8 @@ impl ChatWindow {
             .items_center()
             .justify_center()
             .gap_4()
-            .child(div().text_2xl().child("Sign in to WeChat"))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(MUTED))
-                    .child(operation.map(|op| op.label()).unwrap_or("Signing in…")),
-            );
-        if let Some(qr) = &self.login_image {
+            .child(div().text_2xl().child("Sign in to WeChat"));
+        if let Some(qr) = &self.fallback_image {
             panel = panel.child(
                 div().p_4().bg(rgb(0xffffff)).child(
                     img(qr.clone())
@@ -35,7 +174,31 @@ impl ChatWindow {
                 ),
             );
         }
-        if !busy {
+        if waiting_for_sign_in(&self.view) || self.view.login.native_qr.is_some() {
+            let frame = self
+                .loading
+                .frame(self.loading_started.elapsed(), cx.reduce_motion());
+            panel = panel.child(
+                div()
+                    .w(px(320.))
+                    .h(px(320.))
+                    .child(element(frame, window, cx)),
+            );
+        }
+        if let Some(operation) =
+            operation.filter(|op| op.terminal() || op.state == "awaiting_approval")
+        {
+            panel = panel.child(div().text_sm().text_center().child(operation.label()));
+        }
+        if uncertain && !busy {
+            panel = panel.child(
+                div()
+                    .text_sm()
+                    .text_center()
+                    .child("Sign-in needs another attempt."),
+            );
+        }
+        if !busy && self.view.account.as_ref().is_some_and(|a| !a.authenticated) {
             let qr = operation.is_some_and(|op| {
                 matches!(
                     op.state.as_str(),
@@ -78,5 +241,103 @@ impl ChatWindow {
             .overflow_y_scroll()
             .child(panel)
             .into_any_element()
+    }
+}
+
+fn waiting_for_sign_in(snapshot: &Snapshot) -> bool {
+    snapshot.login.qr.is_none()
+        && snapshot.error.is_none()
+        && !(snapshot.login.operation.is_none()
+            && snapshot
+                .local
+                .login
+                .as_ref()
+                .is_some_and(|attempt| attempt.operation.is_none()))
+        && snapshot
+            .account
+            .as_ref()
+            .is_none_or(|account| !account.authenticated)
+        && snapshot
+            .login
+            .operation
+            .as_ref()
+            .is_none_or(|operation| !operation.terminal())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::waiting_for_sign_in;
+    use whochats::{login::Operation, model::Account, worker::Snapshot};
+
+    #[test]
+    fn startup_and_saved_session_sign_in_use_the_idle_loader() {
+        let mut snapshot = Snapshot::default();
+        assert!(waiting_for_sign_in(&snapshot));
+        snapshot.account = Some(Account {
+            id: "dummy".into(),
+            authenticated: false,
+            connection: "reconnecting".into(),
+        });
+        for state in [
+            "starting",
+            "resuming",
+            "authenticating",
+            "awaiting_scan",
+            "awaiting_approval",
+        ] {
+            snapshot.login.operation = Some(Operation {
+                id: "dummy-login".into(),
+                account_id: "dummy".into(),
+                kind: "login".into(),
+                state: state.into(),
+                result: Default::default(),
+            });
+            assert!(waiting_for_sign_in(&snapshot), "missing loader in {state}");
+        }
+        snapshot.account.as_mut().unwrap().authenticated = true;
+        assert!(!waiting_for_sign_in(&snapshot));
+    }
+
+    #[test]
+    fn a_ready_qr_or_failure_stops_the_loader() {
+        let mut snapshot = Snapshot::default();
+        snapshot.login.qr = Some(std::sync::Arc::new(whochats::stickers::Pixels {
+            frames: vec![],
+            bytes: 0,
+            still_only: true,
+        }));
+        assert!(!waiting_for_sign_in(&snapshot));
+        snapshot.login.qr = None;
+        snapshot.error = Some("offline".into());
+        assert!(!waiting_for_sign_in(&snapshot));
+        snapshot.error = None;
+        snapshot.local.login = Some(whochats::login::Attempt {
+            account: "dummy".into(),
+            key: "uncertain".into(),
+            qr: false,
+            operation: None,
+        });
+        assert!(!waiting_for_sign_in(&snapshot));
+        snapshot.local.login = None;
+        for state in [
+            "succeeded",
+            "failed",
+            "expired",
+            "rejected",
+            "cancelled",
+            "needs_login",
+        ] {
+            snapshot.login.operation = Some(Operation {
+                id: "dummy-login".into(),
+                account_id: "dummy".into(),
+                kind: "login".into(),
+                state: state.into(),
+                result: Default::default(),
+            });
+            assert!(
+                !waiting_for_sign_in(&snapshot),
+                "loader running after {state}"
+            );
+        }
     }
 }
