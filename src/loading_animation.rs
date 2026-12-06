@@ -1,5 +1,5 @@
 //! Procedural Bagua loader and QR handoff in a 300 × 300 coordinate space.
-//! Timing and geometry follow the supplied bagua-qr browser design; no UI or backend state lives here.
+//! Based on the supplied bagua-qr browser design; no UI or backend state lives here.
 pub mod view;
 
 use qrcodegen::{QrCode, QrCodeEcc, QrSegment, Version};
@@ -44,6 +44,7 @@ pub struct Rectangle {
     pub width: f64,
     pub height: f64,
     pub opacity: f64,
+    pub color: u32,
 }
 
 pub struct Frame {
@@ -146,6 +147,7 @@ impl PreparedQr {
                             width: b - a,
                             height: yb - ya,
                             opacity: 1.,
+                            color: INK,
                         });
                     }
                 }
@@ -200,6 +202,7 @@ fn segments(cell: usize) -> Vec<Segment> {
                     width: b - a,
                     height: 10.,
                     opacity: 1.,
+                    color: INK,
                 },
                 draw: 0.,
                 erase: 0.,
@@ -213,7 +216,7 @@ fn segments(cell: usize) -> Vec<Segment> {
         draw += segment.duration;
     }
     let mut erase = 90.;
-    for segment in segments.iter_mut().rev() {
+    for segment in &mut segments {
         segment.erase = erase;
         erase += segment.duration;
     }
@@ -337,16 +340,25 @@ impl Animation {
                     0.
                 } else if phase < segment.draw + segment.duration {
                     ease((phase - segment.draw) / segment.duration)
-                } else if phase < segment.erase {
-                    1.
-                } else if phase < segment.erase + segment.duration {
-                    1. - ease((phase - segment.erase) / segment.duration)
                 } else {
-                    0.
+                    1.
                 };
                 let mut ink = segment.rect;
                 ink.width *= value;
                 frame.rectangles.push(ink);
+                if !reduced_motion && phase >= segment.erase {
+                    // Erase by painting over the bar in its original drawing
+                    // direction, rather than retracting its right edge.
+                    let mut wipe = segment.rect;
+                    wipe.color = BACKGROUND;
+                    wipe.width *= ease((phase - segment.erase) / segment.duration);
+                    frame.rectangles.push(wipe);
+                    // Restore the track over the cleared area. Painting translucent
+                    // ink directly over the bright bar would leave it bright.
+                    wipe.color = INK;
+                    wipe.opacity = track.opacity;
+                    frame.rectangles.push(wipe);
+                }
             }
             if let Some(qr) = &self.qr {
                 for row in &qr.cells[cell] {
@@ -374,6 +386,47 @@ impl Animation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn erase_sweeps_reveal_the_faint_track_in_drawing_direction_and_order() {
+        let animation = Animation::default();
+        let drawing = animation.frame(Duration::from_secs_f64(7.2 / FPS), false);
+        let filling = drawing
+            .rectangles
+            .iter()
+            .find(|r| r.x == 118. && r.y == 62. && r.opacity == 1.)
+            .unwrap();
+        let erasing = animation.frame(Duration::from_secs_f64((90. + 7.2) / FPS), false);
+        let wipe = erasing
+            .rectangles
+            .iter()
+            .find(|r| r.x == 118. && r.y == 62. && r.color == BACKGROUND)
+            .unwrap();
+        assert!((filling.width - 32.).abs() < 0.001);
+        assert!((wipe.width - filling.width).abs() < 0.001);
+        assert!(erasing.rectangles.iter().any(|r| r.x == wipe.x
+            && r.y == wipe.y
+            && r.width == wipe.width
+            && r.color == INK
+            && r.opacity == 0.14));
+        let cleared = animation.frame(Duration::from_secs_f64(140. / FPS), false);
+        let restored = cleared
+            .rectangles
+            .iter()
+            .rev()
+            .find(|r| r.x == 118. && r.y == 62.)
+            .unwrap();
+        assert_eq!(restored.color, INK);
+        assert_eq!(restored.opacity, 0.14);
+        assert_eq!(restored.width, 64.);
+
+        assert!(
+            !erasing
+                .rectangles
+                .iter()
+                .any(|r| r.x == 118. && r.y == 45. && r.color == BACKGROUND)
+        );
+    }
 
     #[test]
     fn timing_matches_the_browser_reference() {

@@ -48,7 +48,7 @@ pub fn paint(frame: &Frame, bounds: Bounds<Pixels>, window: &mut Window) {
         if rect.width <= 0. || rect.height <= 0. || rect.opacity <= 0. {
             continue;
         }
-        let color = rgba((INK << 8) | (rect.opacity.clamp(0., 1.) * 255.).round() as u32);
+        let color = rgba((rect.color << 8) | (rect.opacity.clamp(0., 1.) * 255.).round() as u32);
         window.paint_quad(fill(
             transform.bounds(rect.x, rect.y, rect.width, rect.height),
             color,
