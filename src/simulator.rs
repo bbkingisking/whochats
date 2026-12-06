@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{runtime::Runtime, sync::oneshot, task::JoinHandle};
+use wechat_core::Core;
 use wechat_simulator::{engine::Engine as Upstream, service, workspace};
 
 // Declared last in Engine so the backend and its leases drop before the workspace.
@@ -86,8 +87,31 @@ impl Drop for Session {
 }
 
 impl Engine {
+    fn open_simulator(
+        directory: &Path,
+        address: std::net::SocketAddr,
+        token_file: &Path,
+    ) -> Result<Self> {
+        use wechat_simulator::{adapter::SimulatorUpstream, workspace};
+        let token =
+            std::fs::read_to_string(token_file).context("Could not read simulator token file")?;
+        let upstream = Arc::new(SimulatorUpstream::new(address, token.trim().to_owned())?);
+        let root = workspace::prepare(directory)?;
+        let lease = workspace::lease(&root, "hub")?;
+        let path = workspace::hub_directory(&root)?;
+        let mut engine = Self::start(|| {
+            let core =
+                Core::with_upstream(Arc::new(wechat_store::Store::open(&path)?), None, upstream)?;
+            // Synthetic profiles use the simulator's fixture encryption key.
+            core.configure_profile_format_key(&[9; 16])?;
+            Ok(core)
+        })?;
+        engine._simulator_lease = Some(lease);
+        Ok(engine)
+    }
+
     /// Start the unmodified upstream simulator and log in through the normal sync path.
-    pub fn preview(directory: Option<&Path>, account: &str) -> Result<Self> {
+    pub fn preview(directory: Option<&Path>) -> Result<Self> {
         eprintln!("Preparing simulator preview…");
         let session = Session::start(directory)?;
         let mut engine = Self::open_simulator(
@@ -96,7 +120,7 @@ impl Engine {
             &session.root.join("simulator-token"),
         )?;
         engine.preview = Some(session);
-        engine.login_preview(account)?;
+        engine.login_preview("preview")?;
         Ok(engine)
     }
 
@@ -198,7 +222,7 @@ mod tests {
 
     #[test]
     fn temporary_preview_uses_upstream_fixtures_and_removes_its_server_and_workspace() {
-        let engine = Engine::preview(None, "preview").unwrap();
+        let engine = Engine::preview(None).unwrap();
         let session = engine.preview.as_ref().unwrap();
         let root = session.root.clone();
         let address = session.address;
@@ -230,10 +254,10 @@ mod tests {
     fn persistent_preview_reopens_without_seeding_duplicate_history() {
         let scratch = tempfile::tempdir().unwrap();
         let root = scratch.path().join("preview");
-        let engine = Engine::preview(Some(&root), "preview").unwrap();
+        let engine = Engine::preview(Some(&root)).unwrap();
         let count = message_count(&engine);
         drop(engine);
-        let engine = Engine::preview(Some(&root), "preview").unwrap();
+        let engine = Engine::preview(Some(&root)).unwrap();
         assert_eq!(message_count(&engine), count);
         drop(engine);
         assert!(root.join("hub/registry.sqlite").is_file());

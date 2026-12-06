@@ -8,4 +8,4 @@ simulator:
 	test ! -L ./simulator
 	mkdir -p -m 700 ./simulator
 	chmod 700 ./simulator
-	cargo run --release --locked --features simulator -- --simulator-data-dir ./simulator
+	WHOCHATS_SIMULATOR_DATA_DIR=./simulator cargo run --release --locked --features simulator

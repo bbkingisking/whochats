@@ -8822,7 +8822,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
- "clap",
  "env_logger",
  "gpui-kit",
  "image",

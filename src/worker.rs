@@ -125,7 +125,6 @@ pub struct Connection {
 pub struct Settings {
     pub backend: Backend,
     pub state_file: PathBuf,
-    pub account: Option<String>,
 }
 pub struct Session {
     stopped: Arc<std::sync::atomic::AtomicBool>,
@@ -316,25 +315,23 @@ impl Worker {
             self.view.account = None;
             return Ok(());
         }
-        let wanted = self
-            .settings
-            .account
-            .as_ref()
-            .or(self.view.local.account.as_ref());
-        let account = if let Some(id) = wanted {
-            page.items
-                .into_iter()
-                .find(|a| &a.id == id)
-                .context("Selected account is unavailable")?
-        } else {
-            if page.items.len() != 1 {
-                bail!("Choose an account with --account");
-            }
-            page.items
-                .into_iter()
-                .next()
-                .context("No account configured")?
-        };
+        anyhow::ensure!(
+            page.items.len() == 1 && page.next_cursor.is_none(),
+            "Whochats supports only one account; the store contains multiple accounts"
+        );
+        let account = page
+            .items
+            .into_iter()
+            .next()
+            .context("No account configured")?;
+        anyhow::ensure!(
+            self.view
+                .local
+                .account
+                .as_ref()
+                .is_none_or(|id| id == &account.id),
+            "The saved journal belongs to a different account"
+        );
         let initial = !self.initialized;
         self.view.local.account = Some(account.id.clone());
         self.view.account = Some(account);

@@ -60,8 +60,6 @@ enum Submission {
 }
 pub struct ChatWindow {
     colors: Palette,
-    compact: bool,
-    title: SharedString,
     draft_mailbox: whochats::drafts::Mailbox,
     tx: SyncSender<Command>,
     rx: Receiver<Snapshot>,
@@ -91,8 +89,6 @@ impl ChatWindow {
     pub fn new(
         connection: Connection,
         colors: Palette,
-        compact: bool,
-        title: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -155,8 +151,6 @@ impl ChatWindow {
         });
         Self {
             colors,
-            compact,
-            title: title.into(),
             draft_mailbox: connection.drafts,
             tx: connection.commands,
             rx: connection.updates,
@@ -689,7 +683,7 @@ impl ChatWindow {
     }
     fn sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         div()
-            .w(px(if self.compact { 188. } else { 288. }))
+            .w(px(288.))
             .h_full()
             .flex_shrink_0()
             .bg(rgb(PANEL))
@@ -702,7 +696,7 @@ impl ChatWindow {
                     div()
                         .text_xl()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(self.title.clone()),
+                        .child("Whochats"),
                 ),
             )
             .child(

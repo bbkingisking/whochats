@@ -86,7 +86,6 @@ fn submission_content(response: Option<&'static str>, content: SendContent) -> (
         settings: Settings {
             backend: backend.clone(),
             state_file,
-            account: Some("test-account".into()),
         },
         backend: Some(backend),
         view: Snapshot {
@@ -345,6 +344,73 @@ fn expired_event_cursor_reloads_history_without_leaving_recovery_stuck() {
     peer.join().unwrap();
     fs::remove_dir_all(directory).unwrap();
 }
+#[test]
+fn sole_account_is_selected_without_a_runtime_override() {
+    let (mut worker, directory) = submission(Some(r#"{"state":"accepted"}"#));
+    let (backend, peer) = scripted_backend(vec![(
+        call!("accounts", {}),
+        200,
+        json!({"items":[{"id":"test-account","connection":"offline"}]}),
+    )]);
+    worker.backend = Some(backend);
+    worker.view.account = None;
+    worker.view.local.account = None;
+    worker.poll().unwrap();
+    assert_eq!(worker.view.account.as_ref().unwrap().id, "test-account");
+    assert_eq!(worker.view.local.account.as_deref(), Some("test-account"));
+    peer.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn multiple_accounts_are_rejected_even_with_a_saved_selection() {
+    for next_cursor in [None, Some("more")] {
+        let (mut worker, directory) = submission(Some(r#"{"state":"accepted"}"#));
+        worker.view.local.account = Some("test-account".into());
+        let mut items = vec![json!({"id":"test-account","connection":"offline"})];
+        if next_cursor.is_none() {
+            items.push(json!({"id":"other-account","connection":"offline"}));
+        }
+        let (backend, peer) = scripted_backend(vec![(
+            call!("accounts", {}),
+            200,
+            json!({"items":items,"nextCursor":next_cursor}),
+        )]);
+        worker.backend = Some(backend);
+        assert!(
+            worker
+                .poll()
+                .unwrap_err()
+                .to_string()
+                .contains("only one account")
+        );
+        peer.join().unwrap();
+        fs::remove_dir_all(directory).unwrap();
+    }
+}
+
+#[test]
+fn sole_account_cannot_reuse_another_accounts_journal() {
+    let (mut worker, directory) = submission(Some(r#"{"state":"accepted"}"#));
+    worker.view.local.account = Some("other-account".into());
+    let (backend, peer) = scripted_backend(vec![(
+        call!("accounts", {}),
+        200,
+        json!({"items":[{"id":"test-account","connection":"offline"}]}),
+    )]);
+    worker.backend = Some(backend);
+    assert!(
+        worker
+            .poll()
+            .unwrap_err()
+            .to_string()
+            .contains("different account")
+    );
+    assert_eq!(worker.view.local.account.as_deref(), Some("other-account"));
+    peer.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
 #[test]
 fn persistence_errors_remain_until_an_atomic_save_succeeds() {
     let (mut worker, directory) = submission(Some(r#"{"state":"accepted"}"#));
@@ -763,7 +829,6 @@ fn closing_session_joins_workers_and_flushes_pending_drafts() {
     let (connection, session) = start(Settings {
         backend,
         state_file: state_file.clone(),
-        account: None,
     })
     .unwrap();
     entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();

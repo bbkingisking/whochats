@@ -41,32 +41,6 @@ impl Engine {
         Self::start(|| Core::new(Arc::new(wechat_store::Store::open(path)?), None))
     }
 
-    /// Connect the embedded core to an externally managed synthetic upstream.
-    /// The workspace owns both the marked backend store and the frontend journal.
-    #[cfg(feature = "simulator")]
-    pub fn open_simulator(
-        directory: &Path,
-        address: std::net::SocketAddr,
-        token_file: &Path,
-    ) -> Result<Self> {
-        use wechat_simulator::{adapter::SimulatorUpstream, workspace};
-        let token =
-            std::fs::read_to_string(token_file).context("Could not read simulator token file")?;
-        let upstream = Arc::new(SimulatorUpstream::new(address, token.trim().to_owned())?);
-        let root = workspace::prepare(directory)?;
-        let lease = workspace::lease(&root, "hub")?;
-        let path = workspace::hub_directory(&root)?;
-        let mut engine = Self::start(|| {
-            let core =
-                Core::with_upstream(Arc::new(wechat_store::Store::open(&path)?), None, upstream)?;
-            // Synthetic profiles use the simulator's fixture encryption key.
-            core.configure_profile_format_key(&[9; 16])?;
-            Ok(core)
-        })?;
-        engine._simulator_lease = Some(lease);
-        Ok(engine)
-    }
-
     fn start(create: impl FnOnce() -> Result<Arc<Core>>) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()

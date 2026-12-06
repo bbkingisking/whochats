@@ -23,10 +23,10 @@ impl Worker {
     pub(super) fn create_profile(&mut self) -> Result<()> {
         anyhow::ensure!(self.view.needs_profile, "A profile is already configured");
         let id = self
-            .settings
+            .view
+            .local
             .account
             .as_ref()
-            .or(self.view.local.account.as_ref())
             .cloned()
             .unwrap_or_else(|| format!("account-{}", uuid::Uuid::new_v4()));
         self.view.local.account = Some(id.clone());
