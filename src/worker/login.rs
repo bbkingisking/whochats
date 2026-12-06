@@ -2,26 +2,22 @@ use super::*;
 use crate::login::{Attempt, Operation};
 impl Worker {
     pub(super) fn cancel_login(&mut self) -> Result<()> {
-        let account = self.view.account.as_ref().context("No account selected")?;
-        let attempt = self
-            .view
-            .local
-            .login
-            .as_ref()
-            .context("No sign-in in progress")?;
-        anyhow::ensure!(
-            account.id == attempt.account,
-            "Login belongs to a different account"
-        );
+        let account = self.view.account.as_ref().ok_or(Error::NoAccount)?;
+        let attempt = self.view.local.login.as_ref().ok_or(Error::NoLogin)?;
+        if account.id != attempt.account {
+            return Err(Error::LoginAccountMismatch);
+        }
         let id = attempt
             .operation
             .as_deref()
-            .context("Resume the sign-in request before cancelling")?;
+            .ok_or(Error::LoginNotAdmitted)?;
         self.backend()?.cancel_login(&account.id, id)?;
         self.poll_login()
     }
     pub(super) fn create_profile(&mut self) -> Result<()> {
-        anyhow::ensure!(self.view.needs_profile, "A profile is already configured");
+        if !self.view.needs_profile {
+            return Err(Error::ProfileExists);
+        }
         let id = self
             .view
             .local
@@ -35,7 +31,7 @@ impl Worker {
         self.poll()
     }
     pub(super) fn begin_login(&mut self, qr: bool) -> Result<()> {
-        let account = self.view.account.clone().context("No account configured")?;
+        let account = self.view.account.clone().ok_or(Error::NoAccount)?;
         if account.authenticated {
             return Ok(());
         }
@@ -59,31 +55,24 @@ impl Worker {
         // A lost admission response is retried only by an explicit action,
         // using exactly the original options and idempotency key.
         self.save()?;
-        let attempt = self
-            .view
-            .local
-            .login
-            .as_ref()
-            .context("Missing login attempt")?;
-        anyhow::ensure!(
-            attempt.account == account.id,
-            "Login belongs to a different account"
-        );
+        let attempt = self.view.local.login.as_ref().ok_or(Error::NoLogin)?;
+        if attempt.account != account.id {
+            return Err(Error::LoginAccountMismatch);
+        }
         if attempt.operation.is_some() {
             return self.poll_login();
         }
         let operation: Operation = self
             .backend()?
             .login(&account.id, attempt.qr, &attempt.key)?;
-        anyhow::ensure!(
-            operation.account_id == account.id && operation.kind == "login",
-            "Invalid login operation identity"
-        );
+        if operation.account_id != account.id || operation.kind != "login" {
+            return Err(Error::LoginIdentity);
+        }
         self.view
             .local
             .login
             .as_mut()
-            .context("Missing login attempt")?
+            .ok_or(Error::NoLogin)?
             .operation = Some(operation.id.clone());
         self.view.login = crate::login::Login::default();
         self.view.login.operation = Some(operation);
@@ -97,21 +86,19 @@ impl Worker {
         let Some(id) = attempt.operation.clone() else {
             return Ok(());
         };
-        let account = self.view.account.as_ref().context("No account selected")?;
-        anyhow::ensure!(
-            attempt.account == account.id,
-            "Login belongs to a different account"
-        );
+        let account = self.view.account.as_ref().ok_or(Error::NoAccount)?;
+        if attempt.account != account.id {
+            return Err(Error::LoginAccountMismatch);
+        }
         let Some(operation): Option<Operation> = self.backend()?.operation(&account.id, &id)?
         else {
             self.view.local.login = None;
             self.view.login = crate::login::Login::default();
             return self.save();
         };
-        anyhow::ensure!(
-            operation.id == id && operation.account_id == account.id && operation.kind == "login",
-            "Invalid login operation identity"
-        );
+        if operation.id != id || operation.account_id != account.id || operation.kind != "login" {
+            return Err(Error::LoginIdentity);
+        }
         if operation.terminal() {
             self.view.login.qr = None;
             self.view.local.login = None;
@@ -125,7 +112,9 @@ impl Worker {
         self.view.login.operation = Some(operation);
         if needs_qr && (self.view.login.qr.is_none() || self.view.login.generation != generation) {
             let bytes = self.backend()?.qr(&account.id, &id, generation)?;
-            self.view.login.qr = Some(Arc::new(crate::stickers::decode_qr(&bytes)?));
+            self.view.login.qr = Some(Arc::new(
+                crate::stickers::decode_qr(&bytes).map_err(Error::Media)?,
+            ));
             self.view.login.generation = generation;
         } else if !needs_qr {
             self.view.login.qr = None;

@@ -1,10 +1,11 @@
-use crate::appearance::Palette;
+use crate::appearance::{BG, BORDER, MUTED, PANEL, Palette, TEXT};
 mod activity;
 mod chats;
 mod login;
 mod messages;
 mod photos;
 mod stickers;
+mod window;
 use gpui_kit::{
     component::{
         Disableable, Sizable,
@@ -42,12 +43,7 @@ use whochats::{
     timeline::{self, Row},
     worker::{Command, Connection, Snapshot},
 };
-
-const BG: u32 = 0x181616;
-const PANEL: u32 = 0x0d0c0c;
-const BORDER: u32 = 0x302d2d;
-const TEXT: u32 = 0xffffff;
-const MUTED: u32 = 0xffffff;
+pub(crate) use window::{Error, open};
 
 enum Selection {
     Initial,
@@ -696,7 +692,7 @@ impl ChatWindow {
                     div()
                         .text_xl()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("Whochats"),
+                        .child(crate::app::NAME),
                 ),
             )
             .child(

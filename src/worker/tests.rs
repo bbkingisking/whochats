@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::{Context, bail};
 use serde_json::json;
 use std::fs;
 
@@ -377,13 +378,7 @@ fn multiple_accounts_are_rejected_even_with_a_saved_selection() {
             json!({"items":items,"nextCursor":next_cursor}),
         )]);
         worker.backend = Some(backend);
-        assert!(
-            worker
-                .poll()
-                .unwrap_err()
-                .to_string()
-                .contains("only one account")
-        );
+        assert!(matches!(worker.poll(), Err(Error::MultipleAccounts)));
         peer.join().unwrap();
         fs::remove_dir_all(directory).unwrap();
     }
@@ -399,13 +394,7 @@ fn sole_account_cannot_reuse_another_accounts_journal() {
         json!({"items":[{"id":"test-account","connection":"offline"}]}),
     )]);
     worker.backend = Some(backend);
-    assert!(
-        worker
-            .poll()
-            .unwrap_err()
-            .to_string()
-            .contains("different account")
-    );
+    assert!(matches!(worker.poll(), Err(Error::JournalAccountMismatch)));
     assert_eq!(worker.view.local.account.as_deref(), Some("other-account"));
     peer.join().unwrap();
     fs::remove_dir_all(directory).unwrap();

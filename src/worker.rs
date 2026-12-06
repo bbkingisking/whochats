@@ -6,7 +6,8 @@ use crate::{
     model::{Account, Chat, Message, Page, merge_messages, send_outcome},
     state::{ClientState, SendContent, SendStage},
 };
-use anyhow::{Context, Result, bail};
+mod error;
+pub use error::{Error, Result};
 use std::collections::{HashMap, VecDeque};
 
 mod login;
@@ -147,7 +148,7 @@ pub fn start(settings: Settings) -> Result<(Connection, Session)> {
     let (tx, updates) = mpsc::sync_channel(8);
     let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop = stopped.clone();
-    let media = stickers::Pool::new(commands.clone(), stopped.clone())?;
+    let media = stickers::Pool::new(commands.clone(), stopped.clone()).map_err(Error::Media)?;
     let drafts = crate::drafts::Mailbox::default();
     let inbox = drafts.clone();
     let worker_thread = thread::Builder::new()
@@ -286,7 +287,7 @@ impl Worker {
         }
     }
     fn backend(&self) -> Result<&Backend> {
-        self.backend.as_ref().context("Backend unavailable")
+        self.backend.as_ref().ok_or(Error::BackendUnavailable)
     }
     fn catalog<T: DeserializeOwned>(
         &self,
@@ -294,8 +295,8 @@ impl Worker {
         subject: Option<&str>,
         query: CatalogQuery,
     ) -> Result<T> {
-        let account = self.view.account.as_ref().context("No account selected")?;
-        self.backend()?.catalog(&account.id, kind, subject, query)
+        let account = self.view.account.as_ref().ok_or(Error::NoAccount)?;
+        Ok(self.backend()?.catalog(&account.id, kind, subject, query)?)
     }
     fn save(&mut self) -> Result<()> {
         let result = self.view.local.save(&self.settings.state_file);
@@ -303,7 +304,7 @@ impl Worker {
             .as_ref()
             .err()
             .map(|error| format!("Could not save your drafts: {error}"));
-        result
+        result.map_err(Error::State)
     }
     fn poll(&mut self) -> Result<()> {
         if self.view.persistence_error.is_some() {
@@ -315,23 +316,19 @@ impl Worker {
             self.view.account = None;
             return Ok(());
         }
-        anyhow::ensure!(
-            page.items.len() == 1 && page.next_cursor.is_none(),
-            "Whochats supports only one account; the store contains multiple accounts"
-        );
-        let account = page
-            .items
-            .into_iter()
-            .next()
-            .context("No account configured")?;
-        anyhow::ensure!(
-            self.view
-                .local
-                .account
-                .as_ref()
-                .is_none_or(|id| id == &account.id),
-            "The saved journal belongs to a different account"
-        );
+        if page.items.len() != 1 || page.next_cursor.is_some() {
+            return Err(Error::MultipleAccounts);
+        }
+        let account = page.items.into_iter().next().ok_or(Error::NoAccount)?;
+        if self
+            .view
+            .local
+            .account
+            .as_ref()
+            .is_some_and(|id| id != &account.id)
+        {
+            return Err(Error::JournalAccountMismatch);
+        }
         let initial = !self.initialized;
         self.view.local.account = Some(account.id.clone());
         self.view.account = Some(account);
@@ -359,7 +356,7 @@ impl Worker {
             .view
             .account
             .as_ref()
-            .context("No account selected")?
+            .ok_or(Error::NoAccount)?
             .id
             .clone();
         let events: Page<Value> =
@@ -375,7 +372,7 @@ impl Worker {
                     }
                     return Ok(());
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(error.into()),
             };
         for event in &events.items {
             // Fetch changes to already loaded older messages (e.g. recalls), too.
@@ -411,7 +408,7 @@ impl Worker {
                 break;
             }
             if items.len() > 10000 {
-                bail!("Too many chats to load in one refresh");
+                return Err(Error::TooManyChats);
             }
         }
         self.view.chats = items;
@@ -426,7 +423,7 @@ impl Worker {
         self.save()
     }
     fn latest(&mut self, reset: bool) -> Result<()> {
-        let thread = self.view.selected.as_deref().context("Select a chat")?;
+        let thread = self.view.selected.as_deref().ok_or(Error::NoChat)?;
         let page: Page<Message> = self.catalog(
             "messages",
             Some(thread),
@@ -540,13 +537,13 @@ impl Worker {
                 thread,
                 version,
             } => {
-                let account = self.view.account.as_ref().context("No account selected")?;
+                let account = self.view.account.as_ref().ok_or(Error::NoAccount)?;
                 if account.id != target_account {
                     return Ok(());
                 }
                 let result = self.backend()?.mark_read(&account.id, &thread, &version);
                 self.chats()?;
-                result.map(|_| ())
+                result.map(|_| ()).map_err(Error::Backend)
             }
             Command::CreateProfile => self.create_profile(),
             Command::Login { qr } => self.begin_login(qr),
@@ -571,7 +568,7 @@ impl Worker {
                     .as_ref()
                     .is_some_and(|a| a.id == key.account)
                 {
-                    result.map_err(anyhow::Error::msg)?;
+                    result.map_err(Error::OpenVideo)?;
                 }
                 Ok(())
             }
@@ -650,25 +647,22 @@ impl Worker {
             .outbox
             .iter()
             .find(|s| s.key == key)
-            .context("Unknown send key")?
+            .ok_or(Error::UnknownSendKey)?
             .clone();
-        anyhow::ensure!(
-            matches!(send.stage, SendStage::Failed(_)) && !send.dismissed,
-            "Only failed sends can be retried"
-        );
-        anyhow::ensure!(
-            self.view
-                .account
-                .as_ref()
-                .is_some_and(|a| a.id == send.account
-                    && a.authenticated
-                    && a.connection == "online"),
-            "WeChat is disconnected; retry when connected"
-        );
-        anyhow::ensure!(
-            new_key != key && !self.view.local.outbox.iter().any(|s| s.key == new_key),
-            "Retry needs a new send key"
-        );
+        if !matches!(send.stage, SendStage::Failed(_)) || send.dismissed {
+            return Err(Error::SendNotRetryable);
+        }
+        if self
+            .view
+            .account
+            .as_ref()
+            .is_none_or(|a| a.id != send.account || !a.authenticated || a.connection != "online")
+        {
+            return Err(Error::RetryDisconnected);
+        }
+        if new_key == key || self.view.local.outbox.iter().any(|s| s.key == new_key) {
+            return Err(Error::RetryKeyReused);
+        }
         if let SendContent::Image {
             source_id,
             local_path,
@@ -679,11 +673,10 @@ impl Worker {
             local_path,
             ..
         } = &send.content
+            && source_id.is_empty()
+            && local_path.is_none()
         {
-            anyhow::ensure!(
-                !source_id.is_empty() || local_path.is_some(),
-                "Choose the attachment again; the original upload did not finish"
-            );
+            return Err(Error::AttachmentUnavailable);
         }
         self.view.local.dismiss_unsent(key)?;
         match send.content {
@@ -702,7 +695,7 @@ impl Worker {
         }
     }
     fn send_content(&mut self, thread: String, content: SendContent, key: String) -> Result<()> {
-        let account = self.view.account.clone().context("Backend unavailable")?;
+        let account = self.view.account.clone().ok_or(Error::NoAccount)?;
         self.view
             .local
             .begin_content(&account.id, &thread, content.clone(), key.clone())?;
@@ -797,7 +790,7 @@ impl Worker {
             .outbox
             .iter()
             .find(|send| send.key == key)
-            .context("Unknown send key")?;
+            .ok_or(Error::UnknownSendKey)?;
         let value: Value = if let (
             SendContent::Sticker { .. } | SendContent::Image { .. } | SendContent::Video { .. },
             SendStage::Pending(id),
@@ -851,7 +844,7 @@ impl Worker {
             .view
             .account
             .as_ref()
-            .context("Backend unavailable")?
+            .ok_or(Error::BackendUnavailable)?
             .id
             .clone();
         let keys: Vec<_> = self

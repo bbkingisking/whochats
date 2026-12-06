@@ -1,6 +1,5 @@
 //! Feature-only ownership and bootstrap for the self-contained preview.
-use super::{Engine, has_code};
-use anyhow::{Context, Result, bail, ensure};
+use super::{Engine, Error, Result, has_code};
 use serde_json::{Value, json};
 use std::{
     fs::File,
@@ -94,7 +93,10 @@ impl Engine {
     ) -> Result<Self> {
         use wechat_simulator::{adapter::SimulatorUpstream, workspace};
         let token =
-            std::fs::read_to_string(token_file).context("Could not read simulator token file")?;
+            std::fs::read_to_string(token_file).map_err(|source| Error::SimulatorToken {
+                path: token_file.into(),
+                source,
+            })?;
         let upstream = Arc::new(SimulatorUpstream::new(address, token.trim().to_owned())?);
         let root = workspace::prepare(directory)?;
         let lease = workspace::lease(&root, "hub")?;
@@ -129,15 +131,12 @@ impl Engine {
     }
 
     fn login_preview(&self, account: &str) -> Result<()> {
-        let session = self
-            .preview
-            .as_ref()
-            .context("Simulator session is missing")?;
+        let session = self.preview.as_ref().ok_or(Error::SimulatorSession)?;
         let backend = self.backend();
         let accounts: Value = backend.accounts()?;
         if !accounts["items"]
             .as_array()
-            .context("Invalid account list")?
+            .ok_or(Error::SimulatorResponse("account list"))?
             .iter()
             .any(|item| item["id"] == account)
         {
@@ -146,15 +145,17 @@ impl Engine {
         let deadline = Instant::now() + Duration::from_secs(300);
         let mut login: Option<String> = None;
         loop {
-            ensure!(Instant::now() < deadline, "Simulator login timed out");
+            if Instant::now() >= deadline {
+                return Err(Error::SimulatorLoginTimeout);
+            }
             if let Some(id) = &login {
                 let operation: Value = backend
                     .operation(account, id)?
-                    .context("Simulator login disappeared")?;
+                    .ok_or(Error::SimulatorResponse("missing login operation"))?;
                 match operation["state"].as_str() {
                     Some("succeeded") => break,
                     Some("failed" | "expired" | "rejected" | "cancelled" | "needs_login") => {
-                        bail!("Simulator login failed: {}", operation["result"])
+                        return Err(Error::SimulatorLogin(operation["result"].clone()));
                     }
                     _ => {}
                 }
@@ -181,7 +182,12 @@ impl Engine {
                     &format!("preview-{}", uuid::Uuid::new_v4()),
                 ) {
                     Ok(operation) => {
-                        login = Some(operation["id"].as_str().context("Missing login ID")?.into())
+                        login = Some(
+                            operation["id"]
+                                .as_str()
+                                .ok_or(Error::SimulatorResponse("missing login ID"))?
+                                .into(),
+                        )
                     }
                     Err(error) if has_code(&error, "operation_in_progress") => {}
                     Err(error) => return Err(error),
@@ -190,10 +196,9 @@ impl Engine {
             std::thread::sleep(Duration::from_millis(200));
         }
         loop {
-            ensure!(
-                Instant::now() < deadline,
-                "Simulator initial sync timed out"
-            );
+            if Instant::now() >= deadline {
+                return Err(Error::SimulatorSyncTimeout);
+            }
             let messages: Value =
                 backend.catalog(account, "messages", Some("sim_mei"), Default::default())?;
             if messages["items"]

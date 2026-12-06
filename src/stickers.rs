@@ -298,7 +298,7 @@ fn wait(
     }
 }
 fn item(backend: &Backend, account: &str, source: &StickerSource) -> Result<Item> {
-    backend.sticker(account, source)
+    Ok(backend.sticker(account, source)?)
 }
 fn acquire(
     backend: &Backend,

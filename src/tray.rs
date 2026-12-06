@@ -1,9 +1,21 @@
-use anyhow::{Context, Result};
 use ksni::blocking::TrayMethods;
 use resvg::{tiny_skia, usvg};
 use std::{cell::Cell, sync::mpsc, thread};
 use whochats::model::Chat;
 
+type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("Could not parse embedded tray icon: {0}")]
+    Icon(#[from] usvg::Error),
+    #[error("Could not allocate a {0}px tray icon")]
+    Allocation(u32),
+    #[error("Could not start tray service: {0}")]
+    Service(#[from] ksni::Error),
+    #[error("Could not spawn tray thread: {0}")]
+    Thread(#[from] std::io::Error),
+}
 const SVG: &[u8] = include_bytes!("../assets/icons/wechat.svg");
 const ICON_SIZES: [u32; 5] = [16, 24, 32, 48, 64];
 
@@ -28,7 +40,23 @@ impl Unread {
     }
 }
 
+pub(crate) fn install(unread: Option<Unread>, cx: &mut gpui_kit::App) {
+    if let Some(unread) = unread {
+        cx.set_global(unread);
+    }
+}
+
 impl Service {
+    pub(crate) fn start_optional() -> Option<Self> {
+        match Self::start() {
+            Ok(service) => Some(service),
+            Err(error) => {
+                eprintln!("Could not start Whochats tray: {error}");
+                None
+            }
+        }
+    }
+
     pub fn start() -> Result<Self> {
         let tray = Tray {
             icons: rasterize(SVG, &ICON_SIZES)?,
@@ -75,11 +103,11 @@ struct Tray {
 
 impl ksni::Tray for Tray {
     fn id(&self) -> String {
-        "org.whochats".into()
+        crate::app::ID.into()
     }
 
     fn title(&self) -> String {
-        "Whochats".into()
+        crate::app::NAME.into()
     }
 
     fn category(&self) -> ksni::Category {
@@ -100,13 +128,11 @@ impl ksni::Tray for Tray {
 }
 
 fn rasterize(svg: &[u8], sizes: &[u32]) -> Result<Vec<ksni::Icon>> {
-    let tree = usvg::Tree::from_data(svg, &usvg::Options::default())
-        .context("parse embedded WeChat icon")?;
+    let tree = usvg::Tree::from_data(svg, &usvg::Options::default())?;
     sizes
         .iter()
         .map(|&size| {
-            let mut pixmap =
-                tiny_skia::Pixmap::new(size, size).context("allocate WeChat tray icon")?;
+            let mut pixmap = tiny_skia::Pixmap::new(size, size).ok_or(Error::Allocation(size))?;
             let scale = size as f32 / tree.size().width().max(tree.size().height());
             let transform = tiny_skia::Transform::from_translate(
                 (size as f32 - tree.size().width() * scale) / 2.,

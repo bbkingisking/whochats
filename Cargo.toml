@@ -19,6 +19,7 @@ wechat-media = { git = "https://github.com/thisnick/agent-wechat", rev = "d770a2
 wechat-store = { git = "https://github.com/thisnick/agent-wechat", rev = "d770a28272e854a60f7a673b5096e594aac84064" }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net"] }
 anyhow = "1"
+thiserror = "2"
 tempfile = "3"
 env_logger = "0.11"
 gpui-kit = { version = "=0.11.0", default-features = false, features = ["component", "assets"] }

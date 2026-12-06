@@ -13,37 +13,22 @@ impl Worker {
             items: Vec<stickers::Item>,
         }
         let result = (|| -> Result<Library> {
-            let collections: Collections = self.backend()?.collections(
-                &self
-                    .view
-                    .account
-                    .as_ref()
-                    .context("No account selected")?
-                    .id,
-            )?;
+            let collections: Collections = self
+                .backend()?
+                .collections(&self.view.account.as_ref().ok_or(Error::NoAccount)?.id)?;
             let selected = collections
                 .items
                 .iter()
                 .find(|c| c.id == collection)
-                .context("Sticker collection is no longer available")?;
+                .ok_or(Error::CollectionUnavailable)?;
             let items: Items = if let Some(pack) = &selected.pack_id {
                 self.backend()?.sticker_items(
-                    &self
-                        .view
-                        .account
-                        .as_ref()
-                        .context("No account selected")?
-                        .id,
+                    &self.view.account.as_ref().ok_or(Error::NoAccount)?.id,
                     Some(pack),
                 )?
             } else {
                 self.backend()?.sticker_items(
-                    &self
-                        .view
-                        .account
-                        .as_ref()
-                        .context("No account selected")?
-                        .id,
+                    &self.view.account.as_ref().ok_or(Error::NoAccount)?.id,
                     None,
                 )?
             };
@@ -63,10 +48,9 @@ impl Worker {
         Ok(())
     }
     pub(super) fn open_video(&mut self, key: ImageKey) -> Result<()> {
-        anyhow::ensure!(
-            matches!(&key.target, ImageTarget::VideoThumbnail(_)),
-            "Not a video message"
-        );
+        if !matches!(&key.target, ImageTarget::VideoThumbnail(_)) {
+            return Err(Error::NotVideo);
+        }
         if self
             .view
             .account
@@ -78,15 +62,16 @@ impl Worker {
         }
         self.media
             .as_ref()
-            .context("Media worker unavailable")?
+            .ok_or(Error::MediaUnavailable)?
             .open_video(stickers::MediaRequest {
                 backend: self
                     .backend
                     .as_ref()
-                    .context("Backend unavailable")?
+                    .ok_or(Error::BackendUnavailable)?
                     .clone(),
                 key: key.clone(),
-            })?;
+            })
+            .map_err(Error::Media)?;
         Arc::make_mut(&mut self.view.opening_videos).insert(key);
         Ok(())
     }
@@ -109,7 +94,7 @@ impl Worker {
             backend: self
                 .backend
                 .as_ref()
-                .context("Backend unavailable")?
+                .ok_or(Error::BackendUnavailable)?
                 .clone(),
             key: key.clone(),
         };
@@ -117,7 +102,7 @@ impl Worker {
         if let Err(error) = self
             .media
             .as_ref()
-            .context("Preview worker unavailable")?
+            .ok_or(Error::MediaUnavailable)?
             .request(request)
         {
             Arc::make_mut(&mut self.view.sticker_images)
@@ -174,7 +159,7 @@ impl Worker {
         quality: wechat_core::media_types::VideoSendQuality,
         key: String,
     ) -> Result<()> {
-        let account = self.view.account.clone().context("Backend unavailable")?;
+        let account = self.view.account.clone().ok_or(Error::NoAccount)?;
         let mut content = SendContent::Video {
             source_id: String::new(),
             filename: path
@@ -186,23 +171,21 @@ impl Worker {
             quality,
         };
         let result = (|| -> Result<String> {
-            anyhow::ensure!(
-                account.authenticated && account.connection == "online",
-                "WeChat is disconnected; video was not sent"
-            );
-            anyhow::ensure!(
-                !self.view.local.outbox.iter().any(|s| s.key == key),
-                "Send key already exists"
-            );
+            if !account.authenticated || account.connection != "online" {
+                return Err(Error::VideoDisconnected);
+            }
+            if self.view.local.outbox.iter().any(|s| s.key == key) {
+                return Err(Error::SendKeyExists);
+            }
             let source = self
                 .backend
                 .as_ref()
-                .context("Backend unavailable")?
+                .ok_or(Error::BackendUnavailable)?
                 .upload_video(&account.id, &path)?;
             Ok(source["id"]
                 .as_str()
                 .filter(|id| !id.is_empty())
-                .context("Upload returned no source ID")?
+                .ok_or(Error::MissingUploadId)?
                 .to_owned())
         })();
         match result {
@@ -225,41 +208,43 @@ impl Worker {
     }
     pub(super) fn send_image(&mut self, thread: String, path: PathBuf, key: String) -> Result<()> {
         use std::io::Read;
-        let account = self.view.account.clone().context("Backend unavailable")?;
+        let account = self.view.account.clone().ok_or(Error::NoAccount)?;
         let filename = path
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
         let result = (|| -> Result<String> {
-            anyhow::ensure!(
-                account.authenticated && account.connection == "online",
-                "WeChat is disconnected; photo was not sent"
-            );
-            anyhow::ensure!(
-                !self.view.local.outbox.iter().any(|s| s.key == key),
-                "Send key already exists"
-            );
-            let file = std::fs::File::open(&path).context("Cannot open photo")?;
-            anyhow::ensure!(file.metadata()?.is_file(), "Choose an image file");
+            if !account.authenticated || account.connection != "online" {
+                return Err(Error::PhotoDisconnected);
+            }
+            if self.view.local.outbox.iter().any(|s| s.key == key) {
+                return Err(Error::SendKeyExists);
+            }
+            let file = std::fs::File::open(&path).map_err(Error::OpenPhoto)?;
+            if !file.metadata()?.is_file() {
+                return Err(Error::NotImageFile);
+            }
             let mut bytes = Vec::new();
             file.take(8 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
-            anyhow::ensure!(bytes.len() <= 8 * 1024 * 1024, "Photo exceeds 8 MiB");
+            if bytes.len() > 8 * 1024 * 1024 {
+                return Err(Error::PhotoTooLarge);
+            }
             let mime = match image::guess_format(&bytes)? {
                 image::ImageFormat::Png => "image/png",
                 image::ImageFormat::Jpeg => "image/jpeg",
                 image::ImageFormat::WebP => "image/webp",
-                _ => anyhow::bail!("Choose a PNG, JPEG, or WebP photo"),
+                _ => return Err(Error::UnsupportedImage),
             };
             let source = self
                 .backend
                 .as_ref()
-                .context("Backend unavailable")?
+                .ok_or(Error::BackendUnavailable)?
                 .upload_image(&account.id, bytes, mime)?;
             Ok(source["id"]
                 .as_str()
                 .filter(|id| !id.is_empty())
-                .context("Upload returned no source ID")?
+                .ok_or(Error::MissingUploadId)?
                 .to_owned())
         })();
         match result {
