@@ -15,26 +15,29 @@ const LOOP: f64 = 240.;
 const STEP: f64 = 30.;
 const FULL: f64 = 14.4;
 const DRAW_TOTAL: f64 = 3. * FULL;
+// Later Heaven, south at the top; clockwise from Zhen (east, left) for spring emergence.
+// The Shuogua's seasonal circuit returns from Gen to Zhen:
+// https://zh.wikisource.org/wiki/周易/說卦
 const CELLS: [(f64, f64); 8] = [
+    (0., 100.),
+    (0., 0.),
     (100., 0.),
     (200., 0.),
     (200., 100.),
     (200., 200.),
     (100., 200.),
     (0., 200.),
-    (0., 100.),
-    (0., 0.),
 ];
-// Earlier Heaven layout, clockwise from the top: Qian, Xun, Kan, Gen, Kun, Zhen, Li, Dui.
+// Bottom-to-top lines: Zhen, Xun, Li, Kun, Dui, Qian, Kan, Gen.
 const TRIGRAMS: [[bool; 3]; 8] = [
-    [true, true, true],
+    [true, false, false],
     [false, true, true],
+    [true, false, true],
+    [false, false, false],
+    [true, true, false],
+    [true, true, true],
     [false, true, false],
     [false, false, true],
-    [false, false, false],
-    [true, false, false],
-    [true, false, true],
-    [true, true, false],
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -210,6 +213,7 @@ fn segments(cell: usize) -> Vec<Segment> {
         segment.draw = draw;
         draw += segment.duration;
     }
+    // Overlap the last line's erase with the opposite cell's first stroke.
     let mut erase = 90.;
     for segment in &mut segments {
         segment.erase = erase;
@@ -312,13 +316,16 @@ impl Animation {
                     },
                 )
             } else if last < handoff {
-                (t - last, -1.)
+                // Before a cell's first turn, keep only its track; there is no prior cycle.
+                (if last < 0. { 0. } else { t - last }, -1.)
             } else {
                 let previous = last - LOOP;
                 let start = offset + LOOP * ((handoff - offset) / LOOP).ceil();
                 (
                     if previous >= handoff {
                         f64::INFINITY
+                    } else if previous < 0. {
+                        0.
                     } else {
                         t - previous
                     },
@@ -383,19 +390,124 @@ mod tests {
     use super::*;
 
     #[test]
+    fn later_heaven_layout_starts_at_zhen_and_runs_clockwise() {
+        let animation = Animation::default();
+        // Independent expected positions and bottom-to-top line shapes.
+        let expected = [
+            ((0., 100.), [true, false, false]),   // Zhen, east
+            ((0., 0.), [false, true, true]),      // Xun, southeast
+            ((100., 0.), [true, false, true]),    // Li, south
+            ((200., 0.), [false, false, false]),  // Kun, southwest
+            ((200., 100.), [true, true, false]),  // Dui, west
+            ((200., 200.), [true, true, true]),   // Qian, northwest
+            ((100., 200.), [false, true, false]), // Kan, north
+            ((0., 200.), [false, false, true]),   // Gen, northeast
+        ];
+        for (segments, ((x, y), lines)) in animation.segments.iter().zip(expected) {
+            for (solid, line_y) in lines.into_iter().zip([67., 50., 33.]) {
+                let bars: Vec<_> = segments
+                    .iter()
+                    .filter(|s| s.rect.y == y + line_y - 5.)
+                    .map(|s| (s.rect.x, s.rect.width))
+                    .collect();
+                assert_eq!(
+                    bars,
+                    if solid {
+                        vec![(x + 18., 64.)]
+                    } else {
+                        vec![(x + 18., 26.), (x + 56., 26.)]
+                    }
+                );
+            }
+        }
+        // Sample inside the first stroke, before the next cell starts, regardless
+        // of playback speed or stroke/stagger duration changes.
+        let elapsed = Duration::from_secs_f64(STEP.min(FULL) * 0.25 / FPS);
+        let ink = visible(animation.frame(elapsed, false))
+            .into_iter()
+            .filter(|r| r.color == INK && r.opacity == 1.)
+            .collect::<Vec<_>>();
+        assert_eq!(ink.len(), 1);
+        assert_eq!((ink[0].x, ink[0].y), (18., 162.));
+        assert!(ink[0].width > 0. && ink[0].width < 64.);
+    }
+
+    #[test]
+    fn opposite_cells_overlap_top_line_erasure_even_across_the_loop_boundary() {
+        let animation = Animation::default();
+        assert_eq!(
+            4. * STEP,
+            LOOP / 2.,
+            "opposite cells must stay half a cycle apart"
+        );
+
+        for incoming in 0..8 {
+            let outgoing = (incoming + 4) % 8;
+            let (x, y) = CELLS[outgoing];
+            let (next_x, next_y) = CELLS[incoming];
+            assert_eq!((x + next_x, y + next_y), (200., 200.));
+            let top: Vec<_> = animation.segments[outgoing]
+                .iter()
+                .filter(|s| s.rect.y == y + 28.)
+                .collect();
+            let erase_start = top.first().unwrap().erase;
+            let last = top.last().unwrap();
+            let erase_end = last.erase + last.duration;
+            let opposite_start = LOOP / 2.;
+            assert!(
+                erase_start < opposite_start && opposite_start < erase_end,
+                "cell {incoming} must begin during opposite cell {outgoing}'s top-line erase"
+            );
+
+            // Sample established playback, including Gen -> Zhen at the loop seam.
+            // Stay inside both the remaining erase and the incoming first stroke.
+            let overlap =
+                (erase_end - opposite_start).min(animation.segments[incoming][0].duration) / 2.;
+            for cycle in [1., 2.] {
+                let t = cycle * LOOP + incoming as f64 * STEP + overlap;
+                let frame = animation.frame(Duration::from_secs_f64(t / FPS), false);
+                let erased: f64 = frame
+                    .rectangles
+                    .iter()
+                    .filter(|r| {
+                        r.color == BACKGROUND && r.y == y + 28. && r.x >= x && r.x < x + 100.
+                    })
+                    .map(|r| r.width)
+                    .sum();
+                let top_width: f64 = top.iter().map(|s| s.rect.width).sum();
+                assert!(
+                    erased > 0. && erased < top_width,
+                    "opposite top line must still be erasing at cell {incoming}'s onset"
+                );
+                let first = animation.segments[incoming][0].rect;
+                let drawn = frame
+                    .rectangles
+                    .iter()
+                    .find(|r| r.color == INK && r.opacity == 1. && r.x == first.x && r.y == first.y)
+                    .unwrap();
+                assert!(
+                    drawn.width > 0. && drawn.width < first.width,
+                    "incoming cell {incoming} must be drawing its first stroke"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn erase_sweeps_reveal_the_faint_track_in_drawing_direction_and_order() {
         let animation = Animation::default();
-        let drawing = animation.frame(Duration::from_secs_f64(7.2 / FPS), false);
+        let offset = 5. * STEP; // Qian now occupies the sixth cell in the circuit.
+        let drawing = animation.frame(Duration::from_secs_f64((offset + 7.2) / FPS), false);
         let filling = drawing
             .rectangles
             .iter()
-            .find(|r| r.x == 118. && r.y == 62. && r.opacity == 1.)
+            .find(|r| r.x == 218. && r.y == 262. && r.opacity == 1.)
             .unwrap();
-        let erasing = animation.frame(Duration::from_secs_f64((90. + 7.2) / FPS), false);
+        let erasing = animation.frame(Duration::from_secs_f64((offset + 90. + 7.2) / FPS), false);
         let wipe = erasing
             .rectangles
             .iter()
-            .find(|r| r.x == 118. && r.y == 62. && r.color == BACKGROUND)
+            .find(|r| r.x == 218. && r.y == 262. && r.color == BACKGROUND)
             .unwrap();
         assert!((filling.width - 32.).abs() < 0.001);
         assert!((wipe.width - filling.width).abs() < 0.001);
@@ -404,12 +516,12 @@ mod tests {
             && r.width == wipe.width
             && r.color == INK
             && r.opacity == 0.14));
-        let cleared = animation.frame(Duration::from_secs_f64(140. / FPS), false);
+        let cleared = animation.frame(Duration::from_secs_f64((offset + 140.) / FPS), false);
         let restored = cleared
             .rectangles
             .iter()
             .rev()
-            .find(|r| r.x == 118. && r.y == 62.)
+            .find(|r| r.x == 218. && r.y == 262.)
             .unwrap();
         assert_eq!(restored.color, INK);
         assert_eq!(restored.opacity, 0.14);
@@ -419,7 +531,7 @@ mod tests {
             !erasing
                 .rectangles
                 .iter()
-                .any(|r| r.x == 118. && r.y == 45. && r.color == BACKGROUND)
+                .any(|r| r.x == 218. && r.y == 245. && r.color == BACKGROUND)
         );
     }
 
