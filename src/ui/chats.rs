@@ -81,13 +81,21 @@ impl ListDelegate for Chats {
     fn render_empty(
         &mut self,
         _: &mut Window,
-        _: &mut Context<ListState<Self>>,
+        cx: &mut Context<ListState<Self>>,
     ) -> impl IntoElement {
+        if self
+            .owner
+            .upgrade()
+            .is_some_and(|owner| owner.read(cx).sidebar_collapsed)
+        {
+            return div().into_any_element();
+        }
         if self.query.is_empty() {
             empty_state("No conversations", "Your conversations will appear here.")
         } else {
             empty_state("No matches", "Try another name or contact ID.")
         }
+        .into_any_element()
     }
 }
 
@@ -129,53 +137,55 @@ impl ChatWindow {
         let owner = cx.entity().downgrade();
         let menu_account = self.view.account.as_ref().map(|account| account.id.clone());
         let list = self.chat_list.clone();
-        let selected = matches!(&self.selection,Selection::Chat(current) if current==&chat.id);
+        let collapsed = self.sidebar_collapsed;
+        let title = chat.title().to_owned();
         let content = div()
             .h_full()
             .id(SharedString::from(format!("chat-{}", chat.id)))
             .w_full()
+            .relative()
             .p_3()
             .flex()
             .gap_3()
             .items_center()
             .cursor_pointer()
             .rounded_md()
-            .bg(rgb(if selected {
-                self.colors.selected_chat
-            } else {
-                PANEL
-            }))
-            .hover(|s| s.bg(rgb(0x252323)))
             .child(
                 self.contact_avatar(&chat.id, chat.title(), 38.)
                     .rounded_lg(),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(TEXT))
-                            .truncate()
-                            .child(chat.title().to_owned()),
-                    )
-                    .child(
-                        div().text_xs().text_color(rgb(MUTED)).truncate().child(
-                            chat.last_message
-                                .as_ref()
-                                .map(|m| m.text.clone())
-                                .unwrap_or_else(|| "No messages yet".into()),
+            .when(!collapsed, |row| {
+                row.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(TEXT))
+                                .truncate()
+                                .child(chat.title().to_owned()),
+                        )
+                        .child(
+                            div().text_xs().text_color(rgb(MUTED)).truncate().child(
+                                chat.last_message
+                                    .as_ref()
+                                    .map(|m| m.text.clone())
+                                    .unwrap_or_else(|| "No messages yet".into()),
+                            ),
                         ),
-                    ),
-            )
+                )
+            })
+            .tooltip(move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(title.clone()).build(window, cx)
+            })
             .when(chat.unread_count > 0, |row| {
                 row.child(
                     div()
+                        .when(collapsed, |dot| dot.absolute().top(px(4.)).right(px(4.)))
                         .size(px(8.))
                         .flex_shrink_0()
                         .rounded_full()

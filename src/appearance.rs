@@ -44,6 +44,9 @@ pub(crate) fn init(cx: &mut gpui_kit::App) {
         theme.colors.accent = rgb(colors.selected_message).into();
         theme.colors.accent_foreground = rgb(TEXT).into();
         theme.colors.muted_foreground = rgb(MUTED).into();
+        theme.list.active_highlight = true;
+        theme.colors.list_active = rgb(colors.selected_chat).into();
+        theme.colors.list_hover = rgb(0x252323).into();
         theme.colors.scrollbar = rgba(0x18161600).into();
         theme.colors.scrollbar_thumb = rgb(0x4b4844).into();
         theme.colors.scrollbar_thumb_hover = rgb(0x716e61).into();

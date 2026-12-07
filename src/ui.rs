@@ -25,6 +25,7 @@ use gpui_kit::{
         menu::{ContextMenuExt, PopupMenuItem},
         message::{Message as MessageView, MessageAlignment, MessageContent, MessageFooter},
         message_scroller::{MessageScroller, MessageScrollerState},
+        resizable::{HandleEdge, resize_handle},
         tab::{Tab, TabBar},
         toolbar::Toolbar,
     },
@@ -70,7 +71,18 @@ fn row_identity(row: &Row) -> RowIdentity {
         Row::Local(send) => RowIdentity::Local(send.key.clone()),
     }
 }
+#[derive(Clone)]
+struct SidebarResize;
+
+impl Render for SidebarResize {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
 pub struct ChatWindow {
+    sidebar_collapsed: bool,
+    sidebar_width: Pixels,
     colors: Palette,
     draft_mailbox: whochats::drafts::Mailbox,
     tx: SyncSender<Command>,
@@ -166,6 +178,8 @@ impl ChatWindow {
             }
         });
         Self {
+            sidebar_collapsed: false,
+            sidebar_width: px(288.),
             colors,
             draft_mailbox: connection.drafts,
             tx: connection.commands,
@@ -760,8 +774,75 @@ impl ChatWindow {
         cx.notify();
     }
     fn sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let toggle = Button::new("toggle-conversations")
+            .ghost()
+            .with_size(gpui_kit::component::Size::Size(px(24.)))
+            .w(px(40.))
+            .h(px(40.))
+            .text_color(rgb(TEXT))
+            .icon(if self.sidebar_collapsed {
+                gpui_kit::assets::IconName::PanelLeftOpen
+            } else {
+                gpui_kit::assets::IconName::PanelLeftClose
+            })
+            .tooltip(if self.sidebar_collapsed {
+                "Expand conversations"
+            } else {
+                "Collapse conversations"
+            })
+            .accessibility_label(if self.sidebar_collapsed {
+                "Expand conversations"
+            } else {
+                "Collapse conversations"
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.sidebar_collapsed = !this.sidebar_collapsed;
+                this.chat_list.update(cx, |list, cx| {
+                    list.set_searchable(!this.sidebar_collapsed && this.show_contact_search, cx);
+                    cx.notify();
+                });
+                cx.notify();
+            }));
+        if self.sidebar_collapsed {
+            return div()
+                .w(px(94.))
+                .h_full()
+                .flex_shrink_0()
+                .bg(rgb(PANEL))
+                .border_r_1()
+                .border_color(rgb(BORDER))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .px_5()
+                        .pt(px(19.))
+                        .pb(px(9.))
+                        .h(px(68.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(toggle),
+                )
+                .child(div().h(px(40.)).flex_shrink_0())
+                .when(self.show_contact_search, |sidebar| {
+                    sidebar.child(div().h(px(25.)).flex_shrink_0())
+                })
+                .child(
+                    gpui_kit::component::list::List::new(&self.chat_list)
+                        .small()
+                        .flex_1()
+                        .min_h_0()
+                        .px_4(),
+                )
+                .into_any_element();
+        }
         div()
-            .w(px(288.))
+            .id("conversations-sidebar")
+            .relative()
+            .w(self.sidebar_width)
+            .max_w(relative(0.5))
             .h_full()
             .flex_shrink_0()
             .bg(rgb(PANEL))
@@ -770,17 +851,30 @@ impl ChatWindow {
             .flex()
             .flex_col()
             .child(
-                div().p_5().flex().flex_col().gap_2().child(
-                    div()
-                        .text_xl()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(crate::app::NAME),
-                ),
+                div()
+                    .px_5()
+                    .pt(px(19.))
+                    .pb(px(9.))
+                    .h(px(68.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(crate::app::NAME),
+                    )
+                    .child(toggle),
             )
             .child(
                 div()
                     .px_5()
                     .py_2()
+                    .h(px(40.))
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -796,6 +890,7 @@ impl ChatWindow {
                             .icon(gpui_kit::assets::IconName::Search)
                             .ghost()
                             .xsmall()
+                            .w(px(40.))
                             .text_color(rgb(MUTED))
                             .tooltip(if self.show_contact_search {
                                 "Hide contact search"
@@ -828,6 +923,17 @@ impl ChatWindow {
                     .flex_1()
                     .min_h_0()
                     .px_4(),
+            )
+            .child(
+                resize_handle("conversations-resize", Axis::Horizontal)
+                    .inside(HandleEdge::Trailing)
+                    .on_drag(SidebarResize, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                    .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                        if event.click_count() == 2 {
+                            this.sidebar_width = px(288.);
+                            cx.notify();
+                        }
+                    })),
             )
             .into_any_element()
     }
@@ -1048,6 +1154,13 @@ impl Render for ChatWindow {
             .size_full()
             .flex()
             .on_drop(cx.listener(Self::drop_attachment))
+            .on_drag_move::<SidebarResize>(cx.listener(
+                |this, event: &DragMoveEvent<SidebarResize>, _, cx| {
+                    this.sidebar_width =
+                        (event.event.position.x - event.bounds.left()).clamp(px(220.), px(480.));
+                    cx.notify();
+                },
+            ))
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .font(crate::fonts::ui_font(cx))
