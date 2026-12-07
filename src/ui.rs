@@ -20,8 +20,8 @@ use gpui_kit::{
         button::{Button, ButtonVariants},
         empty::{Empty as EmptyState, EmptyDescription, EmptyHeader, EmptyTitle},
         input::{
-            InputEvent, InputGroup, InputGroupAddon, InputGroupAddonAlignment, Textarea,
-            TextareaState,
+            Input, InputEvent, InputGroup, InputGroupAddon, InputGroupAddonAlignment, InputState,
+            Textarea, TextareaState,
         },
         menu::{ContextMenuExt, PopupMenuItem},
         message::{Message as MessageView, MessageAlignment, MessageContent, MessageFooter},
@@ -100,6 +100,8 @@ pub struct ChatWindow {
     reading_positions: VecDeque<ReadingPosition>,
     chat_list: Entity<gpui_kit::component::list::ListState<chats::Chats>>,
     show_contact_search: bool,
+    contact_search: Entity<InputState>,
+    _search_events: Subscription,
     _chat_events: Subscription,
     activity: activity::Activity,
     rows: std::sync::Arc<Vec<Row>>,
@@ -133,6 +135,20 @@ impl ChatWindow {
         let chat_list = cx.new(|cx| {
             gpui_kit::component::list::ListState::new(chats::Chats::new(owner), window, cx)
         });
+        let contact_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search contacts…"));
+        let search_events = cx.subscribe_in(
+            &contact_search,
+            window,
+            |this, input, event: &InputEvent, window, cx| {
+                if let InputEvent::Change = event {
+                    let query = input.read(cx).value();
+                    this.chat_list.update(cx, |list, cx| {
+                        list.set_query(&query, window, cx);
+                    });
+                }
+            },
+        );
         let chat_events = cx.subscribe_in(&chat_list, window, |this, list, event, window, cx| {
             use gpui_kit::component::list::ListEvent;
             if let ListEvent::Select(index) | ListEvent::Confirm(index) = event {
@@ -198,6 +214,8 @@ impl ChatWindow {
             reading_positions: VecDeque::new(),
             chat_list,
             show_contact_search: false,
+            contact_search,
+            _search_events: search_events,
             _chat_events: chat_events,
             activity: activity::Activity::default(),
             rows: Default::default(),
@@ -819,31 +837,58 @@ impl ChatWindow {
             })
             .on_click(cx.listener(|this, _, _, cx| {
                 this.sidebar_collapsed = !this.sidebar_collapsed;
-                this.chat_list.update(cx, |list, cx| {
-                    list.set_searchable(!this.sidebar_collapsed && this.show_contact_search, cx);
-                    cx.notify();
-                });
+                this.chat_list.update(cx, |_, cx| cx.notify());
                 cx.notify();
             }));
         let footer = div()
             .h(self.composer_height)
-            .pt(px(1.))
+            .border_t_1()
+            .border_color(rgb(BORDER))
             .px_5()
             .flex_shrink_0()
             .flex()
             .items_center()
             .when(self.sidebar_collapsed, |footer| footer.justify_center())
             .when(!self.sidebar_collapsed, |footer| {
-                footer.justify_end().gap_2().child(
-                    Button::new("settings")
-                        .icon(gpui_kit::assets::IconName::Settings)
-                        .ghost()
-                        .w(px(40.))
-                        .h(px(40.))
-                        .text_color(rgb(TEXT))
-                        .tooltip("Settings")
-                        .accessibility_label("Settings"),
-                )
+                footer
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("toggle-contact-search")
+                            .icon(gpui_kit::assets::IconName::Search)
+                            .ghost()
+                            .w(px(40.))
+                            .h(px(40.))
+                            .text_color(rgb(TEXT))
+                            .tooltip(if self.show_contact_search {
+                                "Hide contact search"
+                            } else {
+                                "Search contacts"
+                            })
+                            .accessibility_label("Toggle contact search")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.show_contact_search = !this.show_contact_search;
+                                if this.show_contact_search {
+                                    this.contact_search
+                                        .update(cx, |input, cx| input.focus(window, cx));
+                                } else {
+                                    this.contact_search
+                                        .update(cx, |input, cx| input.set_value("", window, cx));
+                                    this.chat_list.update(cx, |list, cx| list.focus(window, cx));
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("settings")
+                            .icon(gpui_kit::assets::IconName::Settings)
+                            .ghost()
+                            .w(px(40.))
+                            .h(px(40.))
+                            .text_color(rgb(TEXT))
+                            .tooltip("Settings")
+                            .accessibility_label("Settings"),
+                    )
             })
             .child(toggle);
         if self.sidebar_collapsed {
@@ -859,19 +904,15 @@ impl ChatWindow {
                 .child(
                     div()
                         .px_5()
-                        .pt(px(19.))
-                        .pb(px(9.))
-                        .h(px(68.))
+                        .h(px(78.))
+                        .border_b_1()
+                        .border_color(rgb(BORDER))
                         .flex_shrink_0()
                         .flex()
                         .items_center()
                         .justify_center()
                         .child(self.sidebar_logo()),
                 )
-                .child(div().h(px(40.)).flex_shrink_0())
-                .when(self.show_contact_search, |sidebar| {
-                    sidebar.child(div().h(px(25.)).flex_shrink_0())
-                })
                 .child(
                     gpui_kit::component::list::List::new(&self.chat_list)
                         .small()
@@ -898,9 +939,9 @@ impl ChatWindow {
                 div()
                     .pl(px(28.))
                     .pr_5()
-                    .pt(px(19.))
-                    .pb(px(9.))
-                    .h(px(68.))
+                    .h(px(78.))
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
@@ -924,53 +965,6 @@ impl ChatWindow {
                     ),
             )
             .child(
-                div()
-                    .px_5()
-                    .py_2()
-                    .h(px(40.))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(MUTED))
-                            .child("Conversations"),
-                    )
-                    .child(
-                        Button::new("toggle-contact-search")
-                            .icon(gpui_kit::assets::IconName::Search)
-                            .ghost()
-                            .xsmall()
-                            .w(px(40.))
-                            .text_color(rgb(MUTED))
-                            .tooltip(if self.show_contact_search {
-                                "Hide contact search"
-                            } else {
-                                "Search contacts"
-                            })
-                            .accessibility_label(if self.show_contact_search {
-                                "Hide contact search"
-                            } else {
-                                "Search contacts"
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.show_contact_search = !this.show_contact_search;
-                                this.chat_list.update(cx, |list, cx| {
-                                    list.set_searchable(this.show_contact_search, cx);
-                                    if !this.show_contact_search {
-                                        list.set_query("", window, cx);
-                                    }
-                                    list.focus(window, cx);
-                                });
-                                this.sync_chat_list(window, cx);
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
                 gpui_kit::component::list::List::new(&self.chat_list)
                     .search_placeholder("Search contacts…")
                     .small()
@@ -978,6 +972,15 @@ impl ChatWindow {
                     .min_h_0()
                     .px_4(),
             )
+            .when(self.show_contact_search, |sidebar| {
+                sidebar.child(
+                    div()
+                        .px_4()
+                        .py_2()
+                        .flex_shrink_0()
+                        .child(Input::new(&self.contact_search).small().cleanable(true)),
+                )
+            })
             .child(footer)
             .child(
                 resize_handle("conversations-resize", Axis::Horizontal)
