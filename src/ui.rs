@@ -776,6 +776,26 @@ impl ChatWindow {
         }
         cx.notify();
     }
+    fn sidebar_logo(&self) -> impl IntoElement {
+        let connected = self
+            .view
+            .account
+            .as_ref()
+            .is_some_and(|account| account.authenticated && account.connection == "online");
+        let status = if connected {
+            "Connected"
+        } else {
+            "Disconnected"
+        };
+        div()
+            .id("sidebar-logo")
+            .size(px(38.))
+            .flex_shrink_0()
+            .tooltip(move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(status).build(window, cx)
+            })
+            .child(logo::element(self.colors.accent, PANEL))
+    }
     fn sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let toggle = Button::new("toggle-conversations")
             .ghost()
@@ -846,7 +866,7 @@ impl ChatWindow {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(logo::element(self.colors.accent, PANEL)),
+                        .child(self.sidebar_logo()),
                 )
                 .child(div().h(px(40.)).flex_shrink_0())
                 .when(self.show_contact_search, |sidebar| {
@@ -892,7 +912,7 @@ impl ChatWindow {
                             .items_center()
                             .gap_3()
                             .min_w_0()
-                            .child(logo::element(self.colors.accent, PANEL))
+                            .child(self.sidebar_logo())
                             .child(
                                 div()
                                     .min_w_0()
