@@ -2,6 +2,7 @@ use crate::appearance::{BG, BORDER, MUTED, PANEL, Palette, TEXT};
 mod activity;
 mod chats;
 mod login;
+mod logo;
 mod messages;
 mod photos;
 mod stickers;
@@ -83,6 +84,7 @@ impl Render for SidebarResize {
 pub struct ChatWindow {
     sidebar_collapsed: bool,
     sidebar_width: Pixels,
+    composer_height: Pixels,
     colors: Palette,
     draft_mailbox: whochats::drafts::Mailbox,
     tx: SyncSender<Command>,
@@ -180,6 +182,7 @@ impl ChatWindow {
         Self {
             sidebar_collapsed: false,
             sidebar_width: px(288.),
+            composer_height: px(79.),
             colors,
             draft_mailbox: connection.drafts,
             tx: connection.commands,
@@ -776,7 +779,6 @@ impl ChatWindow {
     fn sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let toggle = Button::new("toggle-conversations")
             .ghost()
-            .with_size(gpui_kit::component::Size::Size(px(24.)))
             .w(px(40.))
             .h(px(40.))
             .text_color(rgb(TEXT))
@@ -803,6 +805,16 @@ impl ChatWindow {
                 });
                 cx.notify();
             }));
+        let footer = div()
+            .h(self.composer_height)
+            .pt(px(1.))
+            .px_5()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .when(self.sidebar_collapsed, |footer| footer.justify_center())
+            .when(!self.sidebar_collapsed, |footer| footer.justify_end())
+            .child(toggle);
         if self.sidebar_collapsed {
             return div()
                 .w(px(94.))
@@ -823,7 +835,7 @@ impl ChatWindow {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(toggle),
+                        .child(logo::element(self.colors.accent, PANEL)),
                 )
                 .child(div().h(px(40.)).flex_shrink_0())
                 .when(self.show_contact_search, |sidebar| {
@@ -836,6 +848,7 @@ impl ChatWindow {
                         .min_h_0()
                         .px_4(),
                 )
+                .child(footer)
                 .into_any_element();
         }
         div()
@@ -852,7 +865,8 @@ impl ChatWindow {
             .flex_col()
             .child(
                 div()
-                    .px_5()
+                    .pl(px(28.))
+                    .pr_5()
                     .pt(px(19.))
                     .pb(px(9.))
                     .h(px(68.))
@@ -863,11 +877,20 @@ impl ChatWindow {
                     .gap_2()
                     .child(
                         div()
-                            .text_xl()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(crate::app::NAME),
-                    )
-                    .child(toggle),
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .min_w_0()
+                            .child(logo::element(self.colors.accent, PANEL))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_xl()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate()
+                                    .child(crate::app::NAME),
+                            ),
+                    ),
             )
             .child(
                 div()
@@ -924,6 +947,7 @@ impl ChatWindow {
                     .min_h_0()
                     .px_4(),
             )
+            .child(footer)
             .child(
                 resize_handle("conversations-resize", Axis::Horizontal)
                     .inside(HandleEdge::Trailing)
@@ -1056,6 +1080,26 @@ impl ChatWindow {
             )
             .child(
                 div()
+                    .relative()
+                    .child({
+                        let owner = cx.entity().downgrade();
+                        canvas(
+                            move |bounds, _, cx| {
+                                let owner = owner.clone();
+                                cx.defer(move |cx| {
+                                    let _ = owner.update(cx, |this, cx| {
+                                        if this.composer_height != bounds.size.height {
+                                            this.composer_height = bounds.size.height;
+                                            cx.notify();
+                                        }
+                                    });
+                                });
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full()
+                    })
                     .border_t_1()
                     .border_color(rgb(BORDER))
                     .px_4()
