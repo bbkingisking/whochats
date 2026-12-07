@@ -75,6 +75,7 @@ struct Row {
 pub struct PreparedQr {
     cells: [Vec<Row>; 8],
     modules: i32,
+    rectangle_count: usize,
 }
 impl PreparedQr {
     pub fn from_payload(payload: &[u8]) -> anyhow::Result<Self> {
@@ -121,9 +122,6 @@ impl PreparedQr {
                     cuts.push(b);
                     for pair in cuts.windows(2) {
                         let (a, b) = (pair[0], pair[1]);
-                        if b - a <= 0.5 {
-                            continue;
-                        }
                         let cell = cell_of((a + b) / 2., yc);
                         let rows = &mut cells[cell];
                         let index = rows.iter().position(|r| r.index == row).unwrap_or_else(|| {
@@ -162,11 +160,18 @@ impl PreparedQr {
                 };
             }
         }
-        Self { cells, modules }
+        let rectangle_count = cells.iter().flatten().map(|row| row.bars.len()).sum();
+        Self {
+            cells,
+            modules,
+            rectangle_count,
+        }
     }
 }
 
 fn cell_of(mut x: f64, mut y: f64) -> usize {
+    // The 120..180 logo cutout excludes the center, where radial projection
+    // would have no direction (and its scale would divide by zero).
     if x > 100. && x < 200. && y > 100. && y < 200. {
         let (dx, dy) = (x - 150., y - 150.);
         let factor = 149. / dx.abs().max(dy.abs());
@@ -224,6 +229,9 @@ fn segments(cell: usize) -> Vec<Segment> {
 
 fn ease(x: f64) -> f64 {
     let x = x.clamp(0., 1.);
+    if x == 0. || x == 1. {
+        return x;
+    }
     let (mut lo, mut hi): (f64, f64) = (0., 1.);
     for _ in 0..20 {
         let t = (lo + hi) / 2.;
@@ -233,9 +241,6 @@ fn ease(x: f64) -> f64 {
         } else {
             hi = t;
         }
-    }
-    if x == 0. || x == 1. {
-        return x;
     }
     let t = (lo + hi) / 2.;
     3. * (1. - t) * t * t + t.powi(3)
@@ -295,7 +300,13 @@ impl Animation {
         let t = loader_frame(elapsed.as_secs_f64(), self.trigger);
         let handoff = self.trigger.map(|s| s * FPS).unwrap_or(f64::INFINITY);
         let mut frame = Frame {
-            rectangles: Vec::new(),
+            rectangles: Vec::with_capacity(
+                self.segments
+                    .iter()
+                    .map(|segments| segments.len() * 4)
+                    .sum::<usize>()
+                    + self.qr.as_ref().map_or(0, |qr| qr.rectangle_count),
+            ),
             logo_border_opacity: if reduced_motion && self.qr.is_some() {
                 1.
             } else {

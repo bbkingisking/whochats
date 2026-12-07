@@ -46,15 +46,17 @@ impl Visual {
                 self.animation.reset();
                 self.started = now;
             }
-            if let Some(qr) = qr {
-                self.animation.handoff(
-                    Arc::new(PreparedQr::from_matrix(qr)),
-                    now.duration_since(self.started),
-                );
-            }
             self.challenge = challenge;
         } else if restart_loading {
             self.started = now;
+        }
+        if self.animation.module_count().is_none()
+            && let Some(qr) = qr
+        {
+            self.animation.handoff(
+                Arc::new(PreparedQr::from_matrix(qr)),
+                now.duration_since(self.started),
+            );
         }
     }
 
@@ -75,6 +77,31 @@ impl Visual {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn delayed_geometry_hands_off_for_the_same_challenge() {
+        let mut visual = Visual::default();
+        let start = visual.started;
+        let identity = Some(("operation".into(), Some(1)));
+        visual.update_at(identity.clone(), None, false, start);
+        let qr = crate::qr::Matrix::from_payload(b"delayed challenge").unwrap();
+        let arrival = start + Duration::from_secs(2);
+        visual.update_at(identity, Some(&qr), false, arrival);
+        assert_eq!(visual.started, start);
+        assert_eq!(visual.module_count(), Some(qr.size()));
+        assert!(
+            !visual
+                .animation
+                .frame(Duration::from_secs(2), false)
+                .complete
+        );
+        assert!(
+            visual
+                .animation
+                .frame(Duration::from_secs(4), false)
+                .complete
+        );
+    }
 
     #[test]
     fn challenge_identity_preserves_playback_and_replacement_discards_old_geometry() {
