@@ -813,7 +813,18 @@ impl ChatWindow {
             .flex()
             .items_center()
             .when(self.sidebar_collapsed, |footer| footer.justify_center())
-            .when(!self.sidebar_collapsed, |footer| footer.justify_end())
+            .when(!self.sidebar_collapsed, |footer| {
+                footer.justify_end().gap_2().child(
+                    Button::new("settings")
+                        .icon(gpui_kit::assets::IconName::Settings)
+                        .ghost()
+                        .w(px(40.))
+                        .h(px(40.))
+                        .text_color(rgb(TEXT))
+                        .tooltip("Settings")
+                        .accessibility_label("Settings"),
+                )
+            })
             .child(toggle);
         if self.sidebar_collapsed {
             return div()
