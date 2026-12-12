@@ -312,7 +312,7 @@ impl ChatWindow {
                         .w_full()
                         .min_w_0()
                         .flex()
-                        .items_center()
+                        .items_end()
                         .gap_2()
                         .when(outgoing, |row| row.flex_row_reverse())
                         .child(message_width(content))
@@ -359,6 +359,14 @@ impl ChatWindow {
                 .p_4()
                 .rounded(px(14.))
                 .bg(rgb(if outgoing { colors.outgoing } else { 0x252222 }))
+                .map(|tile| {
+                    bubble_tail_surface(
+                        tile,
+                        outgoing,
+                        if outgoing { colors.outgoing } else { 0x252222 },
+                        None,
+                    )
+                })
                 .flex()
                 .flex_col()
                 .gap_2()
@@ -455,6 +463,14 @@ impl ChatWindow {
                 })
                 .content(
                     BubbleContent::new()
+                        .map(|bubble| {
+                            bubble_tail_surface(
+                                bubble,
+                                outgoing,
+                                if outgoing { colors.outgoing } else { 0x252222 },
+                                None,
+                            )
+                        })
                         .bg(rgb(if outgoing { colors.outgoing } else { 0x252222 }))
                         .text_color(rgb(TEXT))
                         .flex()

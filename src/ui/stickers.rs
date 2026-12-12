@@ -501,7 +501,7 @@ impl ChatWindow {
             .map(ImageTarget::Sticker)
             .unwrap_or_else(|| ImageTarget::Message(message.id.clone()));
         let Some(key) = self.image_key(target, true) else {
-            return self.message_row(message, self.colors);
+            return self.message_shell(message, div().text_sm().child(message.display_body()));
         };
         let visual = self.sticker_visual(&key, 160.);
         let retry = key.clone();
