@@ -5,6 +5,45 @@ use std::time::Instant;
 type Target = (String, String, String);
 
 #[derive(Default)]
+pub(super) struct NewMessages {
+    count: usize,
+}
+
+impl NewMessages {
+    pub(super) fn count(&self) -> usize {
+        self.count
+    }
+
+    pub(super) fn clear(&mut self) -> bool {
+        let changed = self.count > 0;
+        self.count = 0;
+        changed
+    }
+
+    pub(super) fn update(&mut self, previous: u64, next: u64, away: bool) {
+        if !away {
+            self.clear();
+            return;
+        }
+        // The worker distinguishes live refreshes from older history, including
+        // delayed arrivals whose timestamp sorts before the previous tail.
+        let arrived = usize::try_from(next.saturating_sub(previous)).unwrap_or(usize::MAX);
+        self.count = self.count.saturating_add(arrived);
+    }
+}
+
+pub(super) fn reading_anchor(old: &[Row], next: &[Row], top: ListOffset) -> Option<ListOffset> {
+    let original = old.get(top.item_ix)?;
+    let identity = row_identity(original);
+    next.iter()
+        .position(|row| {
+            row_identity(row) == identity
+                || matches!((original, row), (Row::Local(send), Row::Message(message)) if send.matches_message(message))
+        })
+        .map(|item_ix| ListOffset { item_ix, ..top })
+}
+
+#[derive(Default)]
 struct RequestGate {
     last: Option<(Target, Instant)>,
 }
@@ -89,6 +128,71 @@ impl ChatWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn message(id: &str, direction: &str) -> Message {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "type": 1, "body": id, "direction": direction
+        }))
+        .unwrap()
+    }
+
+    #[::core::prelude::v1::test]
+    fn counts_arrival_deltas_only_while_away_and_resets_at_the_tail() {
+        let mut unseen = NewMessages::default();
+        unseen.update(5, 7, true);
+        assert_eq!(unseen.count(), 2);
+        unseen.update(7, 7, true);
+        assert_eq!(unseen.count(), 2);
+        unseen.update(7, 8, true);
+        assert_eq!(unseen.count(), 3);
+        unseen.update(8, 8, false);
+        assert_eq!(unseen.count(), 0);
+        assert!(!unseen.clear());
+        unseen.update(8, 10, false);
+        assert_eq!(unseen.count(), 0);
+        unseen.update(10, 11, true);
+        assert_eq!(unseen.count(), 1);
+        assert!(unseen.clear());
+        unseen.update(11, 0, true);
+        assert_eq!(unseen.count(), 0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn reading_anchor_survives_prepends_edits_and_pending_reconciliation() {
+        let old = vec![
+            Row::Message(message("a", "incoming")),
+            Row::Message(message("b", "incoming")),
+        ];
+        let mut next = vec![Row::Message(message("older", "incoming"))];
+        next.extend(old.clone());
+        if let Row::Message(message) = &mut next[2] {
+            message.body = "changed content and height".into();
+        }
+        next.push(Row::Message(message("new", "incoming")));
+        let top = ListOffset {
+            item_ix: 1,
+            offset_in_item: px(17.),
+        };
+        let restored = reading_anchor(&old, &next, top).unwrap();
+        assert_eq!(restored.item_ix, 2);
+        assert_eq!(restored.offset_in_item, px(17.));
+
+        let mut pending = PendingSend::new(
+            "account",
+            "chat",
+            SendContent::Text {
+                text: "answer".into(),
+            },
+            "key".into(),
+        );
+        pending.message_id = Some("receipt".into());
+        let old = vec![Row::Local(pending)];
+        let next = vec![Row::Message(message("receipt", "outgoing"))];
+        let restored = reading_anchor(&old, &next, ListOffset { item_ix: 0, ..top }).unwrap();
+        assert_eq!(restored.item_ix, 0);
+        assert_eq!(restored.offset_in_item, px(17.));
+    }
+
     #[::core::prelude::v1::test]
     fn requests_coalesce_but_new_versions_chats_and_pages_are_immediate() {
         let mut gate = RequestGate::default();

@@ -274,6 +274,60 @@ fn login_lost_admission_reuses_journaled_key_and_options_then_resumes_without_po
 fn history_page() -> Value {
     json!({"items":[{"id":"fresh","body":"Latest","direction":"incoming","createdAt":"2026-12-01T10:00:00Z","type":1}],"nextCursor":null})
 }
+
+#[test]
+fn incoming_arrivals_distinguish_live_refreshes_from_history_even_with_delayed_timestamps() {
+    let (mut worker, directory) = submission(Some(r#"{"state":"accepted"}"#));
+    worker.view.local.outbox.clear();
+    worker.view.selected = Some("test-chat".into());
+    let baseline =
+        json!({"id":"baseline","type":1,"direction":"incoming","createdAt":"2026-12-01T10:00:00Z"});
+    let live = json!({"items":[
+        {"id":"outgoing","type":1,"direction":"outgoing","createdAt":"2026-12-01T12:00:00Z"},
+        {"id":"incoming","type":1,"direction":"incoming","createdAt":"2026-12-01T11:00:00Z"},
+        baseline.clone(),
+        {"id":"delayed","type":1,"direction":"incoming","createdAt":"2026-12-01T09:00:00Z"}
+    ],"nextCursor":"older"});
+    let latest_call =
+        || call!("catalog", {"kind":"messages","subject":"test-chat","limit":50,"cursor":null});
+    let (backend, peer) = scripted_backend(vec![
+        (
+            latest_call(),
+            200,
+            json!({"items":[baseline],"nextCursor":"older"}),
+        ),
+        (latest_call(), 200, live.clone()),
+        (latest_call(), 200, live.clone()),
+        (
+            call!("catalog", {"kind":"messages","subject":"test-chat","limit":50,"cursor":"older"}),
+            200,
+            json!({"items":[{"id":"historical","type":1,"direction":"incoming","createdAt":"2026-12-01T08:00:00Z"}],"nextCursor":null}),
+        ),
+        (latest_call(), 200, live),
+    ]);
+    worker.backend = Some(backend);
+    worker.latest(true).unwrap();
+    assert_eq!(worker.view.incoming_arrivals, 0);
+    worker.latest(false).unwrap();
+    assert_eq!(worker.view.incoming_arrivals, 2);
+    assert_eq!(worker.view.messages[0].id, "delayed");
+    worker.latest(false).unwrap();
+    assert_eq!(worker.view.incoming_arrivals, 2);
+    worker
+        .command(Command::Older {
+            account: "test-account".into(),
+            thread: "test-chat".into(),
+            before: "delayed".into(),
+        })
+        .unwrap();
+    assert_eq!(worker.view.messages[0].id, "historical");
+    assert_eq!(worker.view.incoming_arrivals, 2);
+    worker.latest(true).unwrap();
+    assert_eq!(worker.view.incoming_arrivals, 2);
+    peer.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
 #[test]
 fn expired_history_cursor_reloads_authoritative_history_and_keeps_drafts() {
     let (mut worker, directory) = submission(Some(r#"{"state":"accepted"}"#));
@@ -1112,15 +1166,22 @@ fn queued_snapshots_do_not_replace_a_displayed_cache_hit_with_loading() {
     worker.snapshot_history();
     let mut displayed = worker.view.clone();
     assert!(displayed.select_cached("second"));
+    displayed.incoming_arrivals = 7;
     queued.retain_selection("second", &displayed);
     assert_eq!(queued.selected.as_deref(), Some("second"));
     assert!(Arc::ptr_eq(&queued.messages, &cached));
+    assert_eq!(queued.incoming_arrivals, 7);
+    let mut cached_snapshot = worker.view.clone();
+    cached_snapshot.retain_selection("second", &displayed);
+    assert_eq!(cached_snapshot.incoming_arrivals, 7);
     // Fresh worker data still replaces the cached copy normally.
     worker.view.selected = Some("second".into());
     worker.view.messages = Arc::new(vec![cached_message("fresh")]);
+    worker.view.incoming_arrivals = 8;
     let mut fresh = worker.view.clone();
     fresh.retain_selection("second", &queued);
     assert_eq!(fresh.messages[0].id, "fresh");
+    assert_eq!(fresh.incoming_arrivals, 8);
     fs::remove_dir_all(directory).unwrap();
 }
 

@@ -101,6 +101,8 @@ pub struct ChatWindow {
     selected_messages: HashSet<String>,
     input: Entity<TextareaState>,
     scroller: Entity<MessageScrollerState>,
+    new_messages: activity::NewMessages,
+    _scroll_events: Subscription,
     reading_positions: VecDeque<ReadingPosition>,
     chat_list: Entity<gpui_kit::component::list::ListState<chats::Chats>>,
     show_contact_search: bool,
@@ -144,6 +146,11 @@ impl ChatWindow {
                 .submit_on_enter(true)
         });
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
+        let scroll_events = cx.observe(&scroller, |this, scroller, cx| {
+            if !scroller.read(cx).is_scrolled_up() && this.new_messages.clear() {
+                cx.notify();
+            }
+        });
         let owner = cx.entity().downgrade();
         let chat_list = cx.new(|cx| {
             gpui_kit::component::list::ListState::new(chats::Chats::new(owner), window, cx)
@@ -224,6 +231,8 @@ impl ChatWindow {
             selected_messages: HashSet::new(),
             input,
             scroller,
+            new_messages: activity::NewMessages::default(),
+            _scroll_events: scroll_events,
             reading_positions: VecDeque::new(),
             chat_list,
             show_contact_search: false,
@@ -423,7 +432,18 @@ impl ChatWindow {
         self.selected_messages
             .retain(|id| snapshot.messages.iter().any(|message| &message.id == id));
         let changed_chat = self.view.selected != snapshot.selected;
-        if self.view.account.as_ref().map(|a| &a.id) != snapshot.account.as_ref().map(|a| &a.id) {
+        let changed_account =
+            self.view.account.as_ref().map(|a| &a.id) != snapshot.account.as_ref().map(|a| &a.id);
+        if changed_account || changed_chat {
+            self.new_messages.clear();
+        } else {
+            self.new_messages.update(
+                self.view.incoming_arrivals,
+                snapshot.incoming_arrivals,
+                self.scroller.read(cx).is_scrolled_up(),
+            );
+        }
+        if changed_account {
             self.reading_positions.clear();
         } else if changed_chat {
             self.save_reading_position(cx);
@@ -517,7 +537,13 @@ impl ChatWindow {
                 .take_while(|(a, b)| a == b)
                 .count();
             self.scroller.update(cx, |s, cx| {
+                let anchor = (!s.is_following_tail())
+                    .then(|| activity::reading_anchor(old, &next, s.logical_scroll_top()))
+                    .flatten();
                 s.splice(prefix..old.len() - suffix, next.len() - prefix - suffix, cx);
+                if let Some(anchor) = anchor {
+                    s.scroll_to_offset(anchor, cx);
+                }
             });
         }
         if *self.rows != next {
@@ -539,6 +565,7 @@ impl ChatWindow {
             return;
         }
         if self.command(Command::Select(id.clone())) {
+            self.new_messages.clear();
             self.save_reading_position(cx);
             let cached = self.view.select_cached(&id);
             self.selected_messages.clear();
@@ -1078,6 +1105,11 @@ impl ChatWindow {
             .unwrap_or_else(|| "Conversation".into());
         let ready = self.view.selected.as_ref() == Some(id);
         let rows = self.rows.clone();
+        let jump_label: SharedString = if self.new_messages.count() > 0 {
+            format!("Jump to present · {} new", self.new_messages.count()).into()
+        } else {
+            "Jump to present".into()
+        };
         let history = if ready {
             MessageScroller::new("history", self.scroller.clone(), {
                 let view = cx.entity().downgrade();
@@ -1106,6 +1138,8 @@ impl ChatWindow {
                     .unwrap_or_else(|_| div().into_any_element())
                 }
             })
+            .with_jump_button_label(jump_label.clone())
+            .with_jump_button_renderer(move |button| button.label(jump_label.clone()))
             .with_row_style(StyleRefinement::default().pb(px(0.)).px(px(0.)))
             .flex_1()
             .min_h_0()

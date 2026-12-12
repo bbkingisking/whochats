@@ -108,6 +108,9 @@ pub struct Snapshot {
     pub chats: Vec<Chat>,
     pub selected: Option<String>,
     pub messages: Arc<Vec<Message>>,
+    /// Incoming identities first learned by a live refresh of this selection.
+    /// Older-page loads and initial history never advance this counter.
+    pub incoming_arrivals: u64,
     cached_history: Arc<Vec<CachedHistory>>,
     pub older: bool,
     pub local: ClientState,
@@ -128,6 +131,7 @@ impl Snapshot {
         };
         self.selected = Some(thread.to_owned());
         self.messages = cached.messages.clone();
+        self.incoming_arrivals = 0;
         self.older = cached.cursor.is_some();
         true
     }
@@ -137,10 +141,15 @@ impl Snapshot {
         if self.account.as_ref().map(|a| &a.id) != previous.account.as_ref().map(|a| &a.id) {
             return;
         }
+        let retaining_previous = self.selected.as_deref() != Some(thread)
+            && previous.selected.as_deref() == Some(thread);
         if !self.select_cached(thread) && previous.selected.as_deref() == Some(thread) {
             self.selected = previous.selected.clone();
             self.messages = previous.messages.clone();
             self.older = previous.older;
+        }
+        if retaining_previous {
+            self.incoming_arrivals = previous.incoming_arrivals;
         }
     }
 }
@@ -537,6 +546,7 @@ impl Worker {
             .and_then(|index| self.history.remove(index));
         self.cache_current();
         self.view.selected = Some(thread.clone());
+        self.view.incoming_arrivals = 0;
         self.view.local.selected = Some(thread);
         if let Some(cached) = cached {
             self.view.messages = cached.messages;
@@ -593,6 +603,17 @@ impl Worker {
             self.view.messages.as_slice()
         };
         let next = merge_messages(current, page.items);
+        if !reset {
+            let known: std::collections::HashSet<_> =
+                current.iter().map(|message| &message.id).collect();
+            self.view.incoming_arrivals = self.view.incoming_arrivals.saturating_add(
+                next.iter()
+                    .filter(|message| {
+                        message.direction == "incoming" && !known.contains(&message.id)
+                    })
+                    .count() as u64,
+            );
+        }
         let new_outgoing = next.iter().any(|message| {
             message.direction == "outgoing" && !current.iter().any(|old| old.id == message.id)
         });
