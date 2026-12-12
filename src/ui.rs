@@ -1204,7 +1204,10 @@ impl ChatWindow {
                                             .text_color(rgb(MUTED))
                                             .tooltip("Stickers")
                                             .accessibility_label("Stickers")
-                                            .disabled(!ready || self.replies.contains_key(id))
+                                            .disabled(
+                                                !ready
+                                                    || !matches!(self.submission, Submission::Idle),
+                                            )
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.toggle_stickers(cx)
                                             })),

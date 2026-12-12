@@ -349,7 +349,7 @@ mod tests {
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
     #[test]
-    fn accepted_sticker_keeps_text_draft_and_clears_only_the_matching_sticker() {
+    fn accepted_sticker_keeps_reply_and_text_and_clears_only_the_matching_sticker() {
         let source = StickerSource::Saved {
             sticker_id: "one".into(),
         };
@@ -358,6 +358,15 @@ mod tests {
             label: "Hello".into(),
         };
         let mut state = ClientState::default();
+        let reply = crate::replies::Draft {
+            reference: crate::replies::Reference {
+                message_id: "original".into(),
+                server_id: "123".into(),
+            },
+            sender: "Sender".into(),
+            preview: "Original message".into(),
+        };
+        state.replies.insert("chat".into(), reply.clone());
         state.drafts.insert("chat".into(), "typed text".into());
         state.sticker_drafts.insert("chat".into(), draft.clone());
         state
@@ -370,6 +379,11 @@ mod tests {
             .unwrap();
         state.resolve("key", SendStage::Accepted);
         assert_eq!(state.drafts["chat"], "typed text");
+        assert_eq!(state.replies["chat"], reply);
+        assert_eq!(
+            state.outbox[0].content.body("chat"),
+            serde_json::json!({"kind":"sticker","threadId":"chat","source":{"kind":"saved","stickerId":"one"}})
+        );
         assert!(!state.sticker_drafts.contains_key("chat"));
     }
     #[test]
