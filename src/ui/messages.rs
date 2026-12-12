@@ -16,6 +16,7 @@ impl ChatWindow {
         div()
             .id(SharedString::from(format!("message-actions-{id}")))
             .w_full()
+            .min_w_0()
             .when(selected, |row| row.bg(rgb(self.colors.selected_message)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if !this.selected_messages.is_empty() {
@@ -161,6 +162,8 @@ impl ChatWindow {
         };
         let thread = thread.clone();
         div()
+            .min_w_0()
+            .max_w_full()
             .px_6()
             .py_3()
             .flex()
@@ -312,7 +315,7 @@ impl ChatWindow {
                         .items_center()
                         .gap_2()
                         .when(outgoing, |row| row.flex_row_reverse())
-                        .child(div().min_w_0().max_w(relative(0.78)).child(content))
+                        .child(message_width(content))
                         .child(
                             div()
                                 .flex_none()
@@ -325,7 +328,12 @@ impl ChatWindow {
                         ),
                 ),
             );
-        div().w_full().group(hover).child(row).into_any_element()
+        div()
+            .w_full()
+            .min_w_0()
+            .group(hover)
+            .child(row)
+            .into_any_element()
     }
     pub(super) fn message_row(&self, message: &Message, colors: Palette) -> AnyElement {
         self.message_row_with_thumbnail(message, colors, None)
@@ -346,6 +354,7 @@ impl ChatWindow {
             let mut tile = div()
                 .id(SharedString::from(format!("shared-link-{}", message.id)))
                 .w(px(320.))
+                .min_w_0()
                 .max_w_full()
                 .p_4()
                 .rounded(px(14.))
@@ -355,6 +364,9 @@ impl ChatWindow {
                 .gap_2()
                 .child(
                     div()
+                        .min_w_0()
+                        .max_w_full()
+                        .whitespace_normal()
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM)
                         .child(link.title.clone().unwrap_or_else(|| "Shared link".into())),
@@ -368,16 +380,33 @@ impl ChatWindow {
                 );
             }
             if let Some(description) = &link.description {
-                tile = tile.child(div().text_sm().child(description.clone()));
+                tile = tile.child(
+                    div()
+                        .min_w_0()
+                        .max_w_full()
+                        .whitespace_normal()
+                        .text_sm()
+                        .child(description.clone()),
+                );
             }
             let brand = (message.app_message_type == Some(5))
                 .then(|| link.site_brand())
                 .flatten();
             if url.is_some() || brand.is_some() {
-                let mut footer = div().flex().items_center().justify_between().gap_2();
+                let mut footer = div()
+                    .min_w_0()
+                    .max_w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2();
                 if url.is_some() {
                     footer = footer.child(
                         div()
+                            .min_w_0()
+                            .max_w_full()
+                            .whitespace_normal()
                             .text_xs()
                             .text_color(rgb(MUTED))
                             .child("Open in browser ↗"),
@@ -387,11 +416,20 @@ impl ChatWindow {
                     footer = footer.child(
                         div()
                             .ml_auto()
+                            .min_w_0()
+                            .max_w_full()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(img(icon).w(px(16.)).h(px(16.)))
-                            .child(div().text_xs().text_color(rgb(MUTED)).child(name)),
+                            .child(img(icon).w(px(16.)).h(px(16.)).flex_shrink_0())
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child(name),
+                            ),
                     );
                 }
                 tile = tile.child(footer);
@@ -407,7 +445,9 @@ impl ChatWindow {
         self.message_component(
             message,
             Bubble::new()
+                .min_w_0()
                 .max_w_full()
+                .flex_shrink_1()
                 .with_variant(if outgoing {
                     BubbleVariant::Tinted
                 } else {
@@ -429,6 +469,9 @@ impl ChatWindow {
                         })
                         .child(
                             div()
+                                .min_w_0()
+                                .max_w_full()
+                                .whitespace_normal()
                                 .text_sm()
                                 .font_weight(FontWeight::MEDIUM)
                                 .line_height(px(22.))

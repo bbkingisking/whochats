@@ -49,6 +49,8 @@ pub(crate) use window::{Error, open};
 
 actions!(whochats, [CloseContactSearch]);
 
+const MESSAGE_MAX_WIDTH: f32 = 600.;
+
 enum Selection {
     Initial,
     None,
@@ -629,6 +631,9 @@ impl ChatWindow {
         let problem = matches!(send.stage, SendStage::Failed(_) | SendStage::Uncertain(_));
         let content = match &send.content {
             SendContent::Text { text } | SendContent::Reply { text, .. } => div()
+                .min_w_0()
+                .max_w_full()
+                .whitespace_normal()
                 .text_sm()
                 .font_weight(FontWeight::MEDIUM)
                 .line_height(px(22.))
@@ -659,7 +664,7 @@ impl ChatWindow {
             }
         };
         let key = send.key.clone();
-        let row = div().child(
+        let row = div().min_w_0().max_w_full().child(
             MessageView::new()
                 .id(SharedString::from(format!("pending-{}", send.key)))
                 .role(Role::ListItem)
@@ -672,55 +677,60 @@ impl ChatWindow {
                         .child(send.stage.label()),
                 )
                 .content(
-                    MessageContent::new().bubble(
-                        Bubble::new().with_variant(BubbleVariant::Tinted).content(
-                            BubbleContent::new()
-                                .text_color(rgb(TEXT))
-                                .bg(rgb(if settled {
-                                    self.colors.outgoing
-                                } else {
-                                    self.colors.pending
-                                }))
-                                .border_1()
-                                .border_color(rgb(if problem {
-                                    0xc4b28a
-                                } else {
-                                    self.colors.pending_border
-                                }))
-                                .when(!settled, |bubble| bubble.border_dashed())
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .when_some(
-                                    match &send.content {
-                                        SendContent::Reply { draft, .. } => Some(draft),
-                                        _ => None,
-                                    },
-                                    |bubble, draft| {
-                                        bubble.child(quote_block(
-                                            &draft.sender,
-                                            &draft.preview,
-                                            self.colors.accent,
-                                        ))
-                                    },
-                                )
-                                .child(content)
-                                .when(matches!(send.stage, SendStage::Uncertain(_)), |bubble| {
-                                    bubble.child(
-                                        button(
-                                            SharedString::from(format!("lookup-{key}")),
-                                            "Check outcome",
-                                        )
-                                        .on_click(
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.command(Command::Lookup(key.clone()));
-                                                cx.notify();
-                                            }),
-                                        ),
+                    MessageContent::new().child(message_width(
+                        Bubble::new()
+                            .max_w_full()
+                            .flex_shrink_1()
+                            .with_variant(BubbleVariant::Tinted)
+                            .content(
+                                BubbleContent::new()
+                                    .text_color(rgb(TEXT))
+                                    .bg(rgb(if settled {
+                                        self.colors.outgoing
+                                    } else {
+                                        self.colors.pending
+                                    }))
+                                    .border_1()
+                                    .border_color(rgb(if problem {
+                                        0xc4b28a
+                                    } else {
+                                        self.colors.pending_border
+                                    }))
+                                    .when(!settled, |bubble| bubble.border_dashed())
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .when_some(
+                                        match &send.content {
+                                            SendContent::Reply { draft, .. } => Some(draft),
+                                            _ => None,
+                                        },
+                                        |bubble, draft| {
+                                            bubble.child(quote_block(
+                                                &draft.sender,
+                                                &draft.preview,
+                                                self.colors.accent,
+                                            ))
+                                        },
                                     )
-                                }),
-                        ),
-                    ),
+                                    .child(content)
+                                    .when(
+                                        matches!(send.stage, SendStage::Uncertain(_)),
+                                        |bubble| {
+                                            bubble.child(
+                                                button(
+                                                    SharedString::from(format!("lookup-{key}")),
+                                                    "Check outcome",
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.command(Command::Lookup(key.clone()));
+                                                    cx.notify();
+                                                })),
+                                            )
+                                        },
+                                    ),
+                            ),
+                    )),
                 ),
         );
         let text = match &send.content {
@@ -1302,8 +1312,18 @@ fn empty_state(title: &str, description: &str) -> EmptyState {
     )
 }
 
+fn message_width(content: impl IntoElement) -> Div {
+    div()
+        .min_w_0()
+        .max_w(relative(0.78))
+        .child(div().min_w_0().max_w(px(MESSAGE_MAX_WIDTH)).child(content))
+}
+
 fn quote_block(sender: &str, preview: &str, accent: u32) -> Div {
     div()
+        .min_w_0()
+        .max_w_full()
+        .overflow_hidden()
         .border_l_2()
         .border_color(rgb(accent))
         .pl_3()
@@ -1314,12 +1334,17 @@ fn quote_block(sender: &str, preview: &str, accent: u32) -> Div {
             div()
                 .text_xs()
                 .text_color(rgb(accent))
+                .min_w_0()
+                .max_w_full()
+                .truncate()
                 .child(sender.to_owned()),
         )
         .child(
             div()
                 .text_xs()
                 .text_color(rgb(MUTED))
+                .min_w_0()
+                .max_w_full()
                 .truncate()
                 .child(preview.to_owned()),
         )
