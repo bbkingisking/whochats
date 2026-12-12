@@ -4,6 +4,7 @@ mod chats;
 pub(crate) mod lifecycle;
 mod login;
 mod logo;
+mod media_save;
 mod messages;
 mod photos;
 mod quote_navigation;
@@ -129,6 +130,9 @@ pub struct ChatWindow {
     cleared_drafts: HashSet<String>,
     notice: Option<String>,
     stickers: stickers::StickerUi,
+    save_dialog: Option<String>,
+    confirmed_save: Option<String>,
+    pending_save: Option<Command>,
     pending_photo: Option<whochats::stickers::ImageKey>,
     opening_login: Option<Task<()>>,
     reauth_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -289,6 +293,9 @@ impl ChatWindow {
             notice: None,
             stickers: stickers::StickerUi::default(),
             pending_photo: None,
+            save_dialog: None,
+            confirmed_save: None,
+            pending_save: None,
             opening_login: None,
             reauth_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             login_window: None,
@@ -336,6 +343,8 @@ impl ChatWindow {
         }
     }
     fn drain(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        media_save::flush(&self.tx, &mut self.pending_save);
+        self.finish_save(window, cx);
         let mut changed = false;
         loop {
             match self
@@ -512,6 +521,7 @@ impl ChatWindow {
             self.pending_photo = None;
         }
         self.finish_photo(window, cx);
+        self.finish_save(window, cx);
         self.sync_rows(changed_chat, cx);
         self.advance_quote_navigation(window, cx);
     }
@@ -1271,6 +1281,7 @@ impl ChatWindow {
             .child(history)
             .child(self.sticker_panel(cx))
             .child(self.reply_preview(cx))
+            .child(self.save_status(cx))
             .when_some(
                 self.notice
                     .clone()

@@ -247,10 +247,35 @@ impl ChatWindow {
             Some(ImageLoad::Ready(pixels)) => {
                 let image = std::sync::Arc::new(RenderImage::new(pixels.frames.clone()));
                 self.pending_photo = None;
+                let owner = cx.entity().downgrade();
+                let save_key = key.clone();
+                let save_thread = self.view.selected.clone();
                 window.open_dialog(cx, move |dialog, window, _| {
                     let bounds = window.bounds().size;
                     dialog
                         .title("Photo")
+                        .footer({
+                            let owner = owner.clone();
+                            let key = save_key.clone();
+                            let thread = save_thread.clone();
+                            Button::new("save-photo").label("Save As…").on_click(
+                                move |_, window, cx| {
+                                    let _ = owner.update(cx, |this, cx| {
+                                        if this
+                                            .view
+                                            .account
+                                            .as_ref()
+                                            .is_some_and(|a| a.id == key.account)
+                                            && this.view.selected == thread
+                                            && let ImageTarget::Photo { message, .. } = &key.target
+                                        {
+                                            this.save_media(message, cx);
+                                        }
+                                    });
+                                    window.close_dialog(cx);
+                                },
+                            )
+                        })
                         .width((f32::from(bounds.width) - 48.).clamp(240., 1100.))
                         .child(
                             img(image.clone())

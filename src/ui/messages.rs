@@ -44,6 +44,7 @@ impl ChatWindow {
                 let Some(message) = message else {
                     return menu;
                 };
+                let saving = owner.update(cx, |this, _| this.save_busy()).unwrap_or(true);
                 let reply_owner = owner.clone();
                 let reply_id = id.clone();
                 let mut menu = menu.min_w(px(210.)).item(
@@ -55,6 +56,24 @@ impl ChatWindow {
                                 .update(cx, |this, cx| this.begin_reply(&reply_id, window, cx));
                         }),
                 );
+                if message.recall.is_none() && matches!(message.kind, 3 | 43 | 62) {
+                    let save_owner = owner.clone();
+                    let save_id = id.clone();
+                    let save_account = account.clone();
+                    let save_thread = thread.clone();
+                    menu = menu.item(PopupMenuItem::new("Save As…").disabled(saving).on_click(
+                        move |_, _, cx| {
+                            let _ = save_owner.update(cx, |this, cx| {
+                                if this.view.account.as_ref().map(|a| &a.id)
+                                    == save_account.as_ref()
+                                    && this.view.selected == save_thread
+                                {
+                                    this.save_media(&save_id, cx);
+                                }
+                            });
+                        },
+                    ));
+                }
                 if message.copy_text().is_some() {
                     let copy_owner = owner.clone();
                     let copy_id = id.clone();

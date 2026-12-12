@@ -1,50 +1,46 @@
 use super::*;
-use std::{collections::HashMap, path::Path};
+use std::path::Path;
 
 pub(super) fn open(
     backend: &Backend,
     key: &ImageKey,
     stopped: &std::sync::atomic::AtomicBool,
-    files: &mut HashMap<ImageKey, tempfile::NamedTempFile>,
+    originals: &Mutex<save::Originals>,
+    playing: &mut std::collections::VecDeque<Arc<save::Original>>,
+    cache: Option<&mut cache::Cache>,
 ) -> Result<()> {
-    open_with(backend, key, stopped, files, open_external)
+    open_with(
+        backend,
+        key,
+        stopped,
+        originals,
+        playing,
+        cache,
+        open_external,
+    )
 }
 
 fn open_with(
     backend: &Backend,
     key: &ImageKey,
     stopped: &std::sync::atomic::AtomicBool,
-    files: &mut HashMap<ImageKey, tempfile::NamedTempFile>,
+    originals: &Mutex<save::Originals>,
+    playing: &mut std::collections::VecDeque<Arc<save::Original>>,
+    cache: Option<&mut cache::Cache>,
     launch: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<()> {
+    let original = save::obtain(originals, backend, key, stopped, cache)?;
     anyhow::ensure!(
         !stopped.load(std::sync::atomic::Ordering::Acquire),
         "Media worker stopped"
     );
-    if !files.contains_key(key) {
-        let ImageTarget::VideoThumbnail(id) = &key.target else {
-            bail!("Not a video message");
-        };
-        let asset = message_asset(backend, key, id, "normal", stopped)?;
-        anyhow::ensure!(
-            asset
-                .content_type
-                .as_deref()
-                .is_some_and(|mime| mime.starts_with("video/")),
-            "Message has no playable video"
-        );
-        let file = tempfile::Builder::new()
-            .prefix("whochats-video-")
-            .suffix(".mp4")
-            .tempfile()?;
-        backend.copy_media(&key.account, &asset.id, file.reopen()?)?;
-        files.insert(key.clone(), file);
+    launch(original.file.path())?;
+    // Keep a bounded set alive even if the shared preparation cache evicts it.
+    if playing.len() >= 8 {
+        playing.pop_front();
     }
-    anyhow::ensure!(
-        !stopped.load(std::sync::atomic::Ordering::Acquire),
-        "Media worker stopped"
-    );
-    launch(files[key].path())
+    playing.push_back(original);
+    Ok(())
 }
 
 fn open_external(path: &Path) -> Result<()> {
@@ -115,28 +111,46 @@ mod tests {
             animated: false,
         };
         let stopped = std::sync::atomic::AtomicBool::new(false);
-        let mut files = HashMap::new();
+        let files = Mutex::new(save::Originals::default());
+        let mut playing = std::collections::VecDeque::new();
         let mut path = std::path::PathBuf::new();
-        open_with(&backend, &key, &stopped, &mut files, |file| {
-            path = file.to_owned();
-            assert_eq!(std::fs::read(file)?, [1, 2, 3, 4]);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                assert_eq!(std::fs::metadata(file)?.permissions().mode() & 0o777, 0o600);
-            }
-            Ok(())
-        })
+        open_with(
+            &backend,
+            &key,
+            &stopped,
+            &files,
+            &mut playing,
+            None,
+            |file| {
+                path = file.to_owned();
+                assert_eq!(std::fs::read(file)?, [1, 2, 3, 4]);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    assert_eq!(std::fs::metadata(file)?.permissions().mode() & 0o777, 0o600);
+                }
+                Ok(())
+            },
+        )
         .unwrap();
         assert!(path.exists());
         let before = calls.load(Ordering::SeqCst);
-        open_with(&backend, &key, &stopped, &mut files, |file| {
-            assert_eq!(file, path);
-            Ok(())
-        })
+        open_with(
+            &backend,
+            &key,
+            &stopped,
+            &files,
+            &mut playing,
+            None,
+            |file| {
+                assert_eq!(file, path);
+                Ok(())
+            },
+        )
         .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), before);
         drop(files);
+        drop(playing);
         assert!(!path.exists());
     }
 }

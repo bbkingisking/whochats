@@ -2,6 +2,7 @@
 //! decoded off the UI thread.
 use crate::backend::Backend;
 mod cache;
+pub mod save;
 mod video;
 use anyhow::{Context, Result, bail};
 use image::{
@@ -142,6 +143,15 @@ pub struct MediaRequest {
 enum Request {
     Image(MediaRequest),
     OpenVideo(MediaRequest),
+    PrepareSave {
+        request: MediaRequest,
+        id: String,
+    },
+    Save {
+        id: String,
+        original: Arc<save::Original>,
+        path: std::path::PathBuf,
+    },
 }
 pub struct Pool {
     tx: Option<SyncSender<Request>>,
@@ -157,7 +167,9 @@ impl Pool {
         let rx = Arc::new(Mutex::new(rx));
         let mut threads = Vec::new();
         let cache_path = cache::default_path();
+        let originals = Arc::new(Mutex::new(save::Originals::default()));
         for number in 0..2 {
+            let originals = originals.clone();
             let cache_path = cache_path.clone();
             let stopped = stopped.clone();
             let rx = rx.clone();
@@ -176,7 +188,7 @@ impl Pool {
                                         None
                                     }
                                 });
-                        let mut videos = std::collections::HashMap::new();
+                        let mut playing = std::collections::VecDeque::new();
                         loop {
                             let request = match rx.lock() {
                                 Ok(rx) => rx.recv(),
@@ -189,6 +201,23 @@ impl Pool {
                                 break;
                             }
                             let mut response = match request {
+                                Request::PrepareSave { request, id } => {
+                                    let result = save::obtain(
+                                        &originals,
+                                        &request.backend,
+                                        &request.key,
+                                        &stopped,
+                                        cache.as_mut(),
+                                    )
+                                    .map_err(|e| e.to_string());
+                                    crate::worker::Command::SavePrepared { id, result }
+                                }
+                                Request::Save { id, original, path } => {
+                                    let result = save::write(&original, &path, &stopped)
+                                        .map(|()| path)
+                                        .map_err(|e| e.to_string());
+                                    crate::worker::Command::SaveFinished { id, result }
+                                }
                                 Request::Image(request) => {
                                     let result = load_cached(
                                         &request.backend,
@@ -208,7 +237,9 @@ impl Pool {
                                         &request.backend,
                                         &request.key,
                                         &stopped,
-                                        &mut videos,
+                                        &originals,
+                                        &mut playing,
+                                        cache.as_mut(),
                                     )
                                     .map_err(|e| e.to_string());
                                     crate::worker::Command::VideoOpened {
@@ -244,6 +275,17 @@ impl Pool {
     }
     pub fn open_video(&self, request: MediaRequest) -> Result<()> {
         self.enqueue(Request::OpenVideo(request))
+    }
+    pub fn prepare_save(&self, request: MediaRequest, id: String) -> Result<()> {
+        self.enqueue(Request::PrepareSave { request, id })
+    }
+    pub fn save(
+        &self,
+        id: String,
+        original: Arc<save::Original>,
+        path: std::path::PathBuf,
+    ) -> Result<()> {
+        self.enqueue(Request::Save { id, original, path })
     }
     fn enqueue(&self, request: Request) -> Result<()> {
         self.tx

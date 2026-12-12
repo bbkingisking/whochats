@@ -96,6 +96,21 @@ pub enum Command {
         key: String,
         created_at: Option<String>,
     },
+    PrepareSave(stickers::save::Save),
+    SavePrepared {
+        id: String,
+        result: Result<Arc<stickers::save::Original>, String>,
+    },
+    ChoosingSave(String),
+    SaveTo {
+        id: String,
+        path: PathBuf,
+    },
+    SaveFinished {
+        id: String,
+        result: Result<PathBuf, String>,
+    },
+    DismissSave(String),
     OpenVideo(ImageKey),
     VideoOpened {
         key: ImageKey,
@@ -143,6 +158,7 @@ pub struct Snapshot {
     pub persistence_error: Option<String>,
     pub stickers: Library,
     pub sticker_images: Arc<HashMap<ImageKey, ImageLoad>>,
+    pub media_save: Option<stickers::save::Save>,
     pub opening_videos: Arc<std::collections::HashSet<ImageKey>>,
 }
 impl Snapshot {
@@ -799,6 +815,47 @@ impl Worker {
                 key,
                 created_at,
             } => self.send_content(thread, SendContent::Sticker { draft }, key, created_at),
+            Command::PrepareSave(save) => self.prepare_save(save),
+            Command::SavePrepared { id, result } => {
+                if let Some(save) = &mut self.view.media_save
+                    && save.id == id
+                {
+                    save.phase = match result {
+                        Ok(original) => stickers::save::Phase::Ready(original),
+                        Err(error) => stickers::save::Phase::Failed(error),
+                    };
+                }
+                Ok(())
+            }
+            Command::ChoosingSave(id) => {
+                if let Some(save) = &mut self.view.media_save
+                    && save.id == id
+                    && let stickers::save::Phase::Ready(original) = &save.phase
+                {
+                    save.phase = stickers::save::Phase::Choosing(original.clone());
+                }
+                Ok(())
+            }
+            Command::SaveTo { id, path } => self.save_to(id, path),
+            Command::SaveFinished { id, result } => {
+                if let Some(save) = &mut self.view.media_save
+                    && save.id == id
+                {
+                    save.phase = match result {
+                        Ok(path) => stickers::save::Phase::Saved(path),
+                        Err(error) => stickers::save::Phase::Failed(error),
+                    };
+                }
+                Ok(())
+            }
+            Command::DismissSave(id) => {
+                if self.view.media_save.as_ref().is_some_and(|s| {
+                    s.id == id && !matches!(s.phase, stickers::save::Phase::Saving)
+                }) {
+                    self.view.media_save = None;
+                }
+                Ok(())
+            }
             Command::OpenVideo(key) => self.open_video(key),
             Command::VideoOpened { key, result } => {
                 Arc::make_mut(&mut self.view.opening_videos).remove(&key);

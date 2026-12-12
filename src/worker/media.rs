@@ -312,3 +312,93 @@ impl Worker {
         }
     }
 }
+
+impl Worker {
+    pub(super) fn prepare_save(&mut self, mut save: stickers::save::Save) -> Result<()> {
+        use stickers::save::Phase;
+        if !save.valid(&self.view)
+            || self.view.media_save.as_ref().is_some_and(|s| {
+                matches!(
+                    s.phase,
+                    Phase::Preparing | Phase::Ready(_) | Phase::Choosing(_) | Phase::Saving
+                )
+            })
+        {
+            return Ok(());
+        }
+        save.phase = Phase::Preparing;
+        let result = self
+            .media
+            .as_ref()
+            .ok_or(Error::MediaUnavailable)?
+            .prepare_save(
+                stickers::MediaRequest {
+                    backend: self
+                        .backend
+                        .as_ref()
+                        .ok_or(Error::BackendUnavailable)?
+                        .clone(),
+                    key: save.key.clone(),
+                },
+                save.id.clone(),
+            );
+        if let Err(error) = result {
+            save.phase = Phase::Failed(error.to_string());
+        }
+        self.view.media_save = Some(save);
+        Ok(())
+    }
+    pub(super) fn save_to(&mut self, id: String, path: PathBuf) -> Result<()> {
+        use stickers::save::Phase;
+        let Some(save) = &self.view.media_save else {
+            return Ok(());
+        };
+        if save.id != id {
+            return Ok(());
+        }
+        // Destination confirmation already validated the source in the UI.
+        // A queued conversation switch must not discard that confirmed intent.
+        let message_id = match &save.key.target {
+            ImageTarget::Photo { message, .. } => message,
+            ImageTarget::VideoThumbnail(id) => id,
+            _ => return Ok(()),
+        };
+        let messages = if self.view.selected.as_ref() == Some(&save.thread) {
+            Some(&self.view.messages)
+        } else {
+            self.view
+                .cached_history
+                .iter()
+                .find(|h| h.thread == save.thread)
+                .map(|h| &h.messages)
+        };
+        if self
+            .view
+            .account
+            .as_ref()
+            .is_none_or(|a| a.id != save.key.account)
+            || messages.is_some_and(|messages| {
+                messages
+                    .iter()
+                    .any(|m| &m.id == message_id && m.recall.is_some())
+            })
+        {
+            self.view.media_save.as_mut().unwrap().phase =
+                Phase::Failed("Source message is no longer available".into());
+            return Ok(());
+        }
+        let Phase::Choosing(original) = &save.phase else {
+            return Ok(());
+        };
+        let result =
+            self.media
+                .as_ref()
+                .ok_or(Error::MediaUnavailable)?
+                .save(id, original.clone(), path);
+        self.view.media_save.as_mut().unwrap().phase = match result {
+            Ok(()) => Phase::Saving,
+            Err(error) => Phase::Failed(error.to_string()),
+        };
+        Ok(())
+    }
+}

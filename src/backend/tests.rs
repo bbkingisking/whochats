@@ -224,7 +224,10 @@ fn media_preview_and_file_download_use_the_content_resource() {
         requests[0]
             .starts_with("GET /v1/accounts/account/media/asset/content?representation=preview ")
     );
-    assert!(requests[1].starts_with("GET /v1/accounts/account/media/asset/content "));
+    assert!(
+        requests[1]
+            .starts_with("GET /v1/accounts/account/media/asset/content?representation=original ")
+    );
 }
 
 #[test]

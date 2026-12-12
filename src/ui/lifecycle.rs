@@ -39,6 +39,8 @@ pub(super) struct Retained {
     sidebar_width: Pixels,
     composer_height: Pixels,
     notice: Option<String>,
+    pending_save: Option<Command>,
+    confirmed_save: Option<String>,
 }
 
 /// The same acceptance rules apply with or without a native window. A late
@@ -105,10 +107,14 @@ impl Retained {
                 .iter()
                 .any(|known| known.key == send.key)
         });
+        media_save::awaiting_ack(&mut self.confirmed_save, snapshot.media_save.as_ref());
         self.snapshot = snapshot;
     }
 
     fn drain(&mut self) {
+        if let Some(connection) = &self.connection {
+            media_save::flush(&connection.commands, &mut self.pending_save);
+        }
         loop {
             let result = self
                 .connection
@@ -147,6 +153,8 @@ impl Retained {
         view.sidebar_width = self.sidebar_width;
         view.composer_height = self.composer_height;
         view.notice = self.notice;
+        view.pending_save = self.pending_save;
+        view.confirmed_save = self.confirmed_save;
         view.view = self.snapshot.clone();
         let draft = match &view.selection {
             Selection::Chat(thread) => view.drafts.get(thread).cloned().unwrap_or_default(),
@@ -198,6 +206,8 @@ impl ChatWindow {
             sidebar_width: self.sidebar_width,
             composer_height: self.composer_height,
             notice: self.notice.take(),
+            pending_save: self.pending_save.take(),
+            confirmed_save: self.confirmed_save.take(),
         }
     }
 }
@@ -566,10 +576,60 @@ mod tests {
                 sidebar_width: px(288.),
                 composer_height: px(79.),
                 notice: None,
+                pending_save: None,
+                confirmed_save: None,
             },
             updates,
             requests,
         )
+    }
+
+    #[::core::prelude::v1::test]
+    fn hidden_confirmed_save_waits_for_worker_ack_without_reopening_picker() {
+        use whochats::stickers::{
+            ImageKey, ImageTarget,
+            save::{Original, Phase, Save},
+        };
+        let (mut hidden, updates, requests) = hidden();
+        let artifact = std::sync::Arc::new(Original {
+            file: tempfile::NamedTempFile::new().unwrap(),
+            filename: "photo.jpg".into(),
+        });
+        hidden.snapshot.media_save = Some(Save {
+            id: "save".into(),
+            key: ImageKey {
+                account: "account".into(),
+                target: ImageTarget::Photo {
+                    message: "message".into(),
+                    expanded: true,
+                },
+                animated: false,
+            },
+            thread: "chat".into(),
+            phase: Phase::Choosing(artifact),
+        });
+        hidden.confirmed_save = Some("save".into());
+        hidden.pending_save = Some(Command::SaveTo {
+            id: "save".into(),
+            path: "/tmp/received.jpg".into(),
+        });
+        hidden.drain();
+        assert!(hidden.pending_save.is_none());
+        assert!(matches!(
+            requests.try_recv().unwrap(),
+            Command::SaveTo { .. }
+        ));
+        // Handoff may precede the worker's next snapshot. Retain the marker
+        // after the command leaves the mailbox, so reopen still skips a picker.
+        assert!(media_save::awaiting_ack(
+            &mut hidden.confirmed_save,
+            hidden.snapshot.media_save.as_ref()
+        ));
+        let mut next = hidden.snapshot.clone();
+        next.media_save.as_mut().unwrap().phase = Phase::Saving;
+        updates.try_send(next).unwrap();
+        hidden.drain();
+        assert!(hidden.confirmed_save.is_none());
     }
 
     #[::core::prelude::v1::test]

@@ -510,19 +510,41 @@ impl Backend {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
-    pub fn copy_media(&self, account: &str, id: &str, mut file: std::fs::File) -> Result<()> {
+    pub fn copy_media(&self, account: &str, id: &str, file: std::fs::File) -> Result<()> {
+        self.copy_media_cancellable(account, id, file, &AtomicBool::new(false))
+    }
+    pub fn copy_media_cancellable(
+        &self,
+        account: &str,
+        id: &str,
+        mut file: std::fs::File,
+        stopped: &AtomicBool,
+    ) -> Result<()> {
+        use std::io::{Read, Write};
+        if stopped.load(Ordering::Acquire) {
+            return Err(Error::ShuttingDown);
+        }
         #[cfg(test)]
         if self.stub.is_some() {
-            use std::io::Write;
             file.write_all(&self.media_content(account, id, false)?)?;
             return Ok(());
         }
         let mut response = Self::response(
             self.account(Method::GET, account, &["media", id, "content"])?
-                .timeout(Duration::from_secs(300)),
+                .timeout(Duration::from_secs(300))
+                .query(&[("representation", "original")]),
         )?;
-        std::io::copy(&mut response, &mut file)?;
-        Ok(())
+        let mut buffer = [0; 64 * 1024];
+        loop {
+            if stopped.load(Ordering::Acquire) {
+                return Err(Error::ShuttingDown);
+            }
+            let count = response.read(&mut buffer)?;
+            if count == 0 {
+                return Ok(());
+            }
+            file.write_all(&buffer[..count])?;
+        }
     }
     pub fn media_content(&self, account: &str, id: &str, preview: bool) -> Result<Vec<u8>> {
         test_reply!(

@@ -1689,3 +1689,55 @@ fn clipboard_save_failure_prevents_upload_and_keeps_bytes_until_dismissed() {
     assert!(!path.exists());
     fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn confirmed_media_export_survives_conversation_switch_and_finishes_in_snapshot() {
+    use crate::stickers::{
+        ImageTarget,
+        save::{Original, Phase, Save},
+    };
+    use std::{io::Write, sync::atomic::AtomicBool};
+    let (mut worker, directory) = submission(Some(r#"{"state":"accepted"}"#));
+    let output = directory.join("received.wxgf");
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(b"original media").unwrap();
+    let artifact = Arc::new(Original {
+        file,
+        filename: "received.wxgf".into(),
+    });
+    worker.view.selected = Some("another-chat".into());
+    worker.view.media_save = Some(Save {
+        id: "export".into(),
+        key: ImageKey {
+            account: "test-account".into(),
+            target: ImageTarget::Photo {
+                message: "message".into(),
+                expanded: true,
+            },
+            animated: false,
+        },
+        thread: "test-chat".into(),
+        phase: Phase::Choosing(artifact),
+    });
+    let (reply, replies) = mpsc::sync_channel(8);
+    worker.media = Some(stickers::Pool::new(reply, Arc::new(AtomicBool::new(false))).unwrap());
+    worker
+        .command(Command::SaveTo {
+            id: "export".into(),
+            path: output.clone(),
+        })
+        .unwrap();
+    assert!(matches!(
+        worker.view.media_save.as_ref().unwrap().phase,
+        Phase::Saving
+    ));
+    worker
+        .command(replies.recv_timeout(Duration::from_secs(5)).unwrap())
+        .unwrap();
+    assert!(
+        matches!(&worker.view.media_save.as_ref().unwrap().phase, Phase::Saved(path) if path == &output)
+    );
+    assert_eq!(fs::read(output).unwrap(), b"original media");
+    worker.media.take();
+    fs::remove_dir_all(directory).unwrap();
+}
