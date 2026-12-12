@@ -19,6 +19,11 @@ pub(crate) fn open(connection: Connection, cx: &mut gpui_kit::App) -> Task<Resul
         return Task::ready(Err(Error::Fonts(error)));
     }
     gpui_kit::init(cx);
+    cx.bind_keys([KeyBinding::new(
+        "escape",
+        super::CloseContactSearch,
+        Some("ContactSearch > Input"),
+    )]);
     cx.set_app_identity(crate::app::ID, crate::app::NAME);
     crate::appearance::init(cx);
     cx.on_window_closed(|cx, _| {

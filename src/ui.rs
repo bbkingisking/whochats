@@ -47,6 +47,8 @@ use whochats::{
 };
 pub(crate) use window::{Error, open};
 
+actions!(whochats, [CloseContactSearch]);
+
 enum Selection {
     Initial,
     None,
@@ -119,6 +121,14 @@ pub struct ChatWindow {
     _pump: Task<()>,
 }
 impl ChatWindow {
+    fn close_contact_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_contact_search = false;
+        self.contact_search
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.chat_list.update(cx, |list, cx| list.focus(window, cx));
+        cx.notify();
+    }
+
     pub fn new(
         connection: Connection,
         colors: Palette,
@@ -892,9 +902,7 @@ impl ChatWindow {
                                     this.contact_search
                                         .update(cx, |input, cx| input.focus(window, cx));
                                 } else {
-                                    this.contact_search
-                                        .update(cx, |input, cx| input.set_value("", window, cx));
-                                    this.chat_list.update(cx, |list, cx| list.focus(window, cx));
+                                    this.close_contact_search(window, cx);
                                 }
                                 cx.notify();
                             })),
@@ -995,6 +1003,10 @@ impl ChatWindow {
             .when(self.show_contact_search, |sidebar| {
                 sidebar.child(
                     div()
+                        .key_context("ContactSearch")
+                        .on_action(cx.listener(|this, _: &CloseContactSearch, window, cx| {
+                            this.close_contact_search(window, cx);
+                        }))
                         .px_4()
                         .py_2()
                         .flex_shrink_0()
