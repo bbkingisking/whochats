@@ -24,7 +24,9 @@ pub enum Error {
     #[error("Could not spawn tray thread: {0}")]
     Thread(#[from] std::io::Error),
 }
-const SVG: &[u8] = include_bytes!("../assets/icons/wechat.svg");
+const SVG: &str = include_str!("../assets/icons/wechat.svg");
+const FRONT_BUBBLE: &str = r#"id="front-bubble""#;
+const UNREAD_BUBBLE: &str = r##"id="front-bubble" fill="#c4746e""##;
 const ICON_SIZES: [u32; 5] = [16, 24, 32, 48, 64];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,7 +132,8 @@ impl Service {
             .spawn(move || {
                 let result = (|| -> Result<()> {
                     let tray = Tray {
-                        icons: rasterize(SVG, &ICON_SIZES)?,
+                        icons: rasterize(SVG.as_bytes(), &ICON_SIZES)?,
+                        unread_icons: rasterize(unread_svg().as_bytes(), &ICON_SIZES)?,
                         needs_attention: false,
                         requests,
                         available: available.clone(),
@@ -181,6 +184,7 @@ impl Drop for Service {
 
 struct Tray {
     icons: Vec<ksni::Icon>,
+    unread_icons: Vec<ksni::Icon>,
     needs_attention: bool,
     requests: mpsc::Sender<Request>,
     available: Arc<AtomicU8>,
@@ -234,7 +238,16 @@ impl ksni::Tray for Tray {
     }
 
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        self.icons.clone()
+        // Bars that ignore NeedsAttention still need a visible unread state.
+        if self.needs_attention {
+            self.unread_icons.clone()
+        } else {
+            self.icons.clone()
+        }
+    }
+
+    fn attention_icon_pixmap(&self) -> Vec<ksni::Icon> {
+        self.unread_icons.clone()
     }
 
     fn status(&self) -> ksni::Status {
@@ -244,6 +257,10 @@ impl ksni::Tray for Tray {
             ksni::Status::Active
         }
     }
+}
+
+fn unread_svg() -> String {
+    SVG.replace(FRONT_BUBBLE, UNREAD_BUBBLE)
 }
 
 fn rasterize(svg: &[u8], sizes: &[u32]) -> Result<Vec<ksni::Icon>> {
@@ -288,6 +305,7 @@ mod tests {
         let (bridge, requests) = Bridge::channel();
         let mut tray = Tray {
             icons: Vec::new(),
+            unread_icons: Vec::new(),
             needs_attention: false,
             requests,
             available: bridge.available.clone(),
@@ -327,7 +345,8 @@ mod tests {
     #[test]
     fn embedded_icon_has_visible_pixels_at_every_advertised_size() {
         let tray = Tray {
-            icons: rasterize(SVG, &ICON_SIZES).unwrap(),
+            icons: rasterize(SVG.as_bytes(), &ICON_SIZES).unwrap(),
+            unread_icons: rasterize(unread_svg().as_bytes(), &ICON_SIZES).unwrap(),
             needs_attention: false,
             requests: mpsc::channel().0,
             available: Arc::new(AtomicU8::new(0)),
@@ -338,6 +357,42 @@ mod tests {
             assert_eq!(icon.data.len(), (size * size * 4) as usize);
             assert!(icon.data.chunks_exact(4).any(|p| p[0] == 255));
             assert!(icon.data.chunks_exact(4).any(|p| p[0] == 0));
+        }
+    }
+
+    #[test]
+    fn unread_front_bubble_is_distinct_without_changing_the_small_icon_shape() {
+        assert_eq!(SVG.matches(FRONT_BUBBLE).count(), 1);
+        let normal = rasterize(SVG.as_bytes(), &ICON_SIZES).unwrap();
+        let unread = rasterize(unread_svg().as_bytes(), &ICON_SIZES).unwrap();
+        for ((normal, unread), size) in normal.iter().zip(&unread).zip(ICON_SIZES) {
+            assert_eq!((unread.width, unread.height), (size as i32, size as i32));
+            let normal: Vec<_> = normal.data.as_chunks::<4>().0.iter().collect();
+            let unread: Vec<_> = unread.data.as_chunks::<4>().0.iter().collect();
+            assert_eq!(normal.len(), unread.len());
+            // Both bubbles remain recognizable at 16px: a substantial red
+            // front bubble, an unchanged rear bubble, and identical edges.
+            assert!(
+                unread
+                    .iter()
+                    .filter(|pixel| ***pixel == [255, 196, 116, 110])
+                    .count()
+                    >= (size * size / 10) as usize
+            );
+            assert!(
+                normal
+                    .iter()
+                    .zip(&unread)
+                    .filter(|(normal, unread)| { normal[0] == 255 && normal == unread })
+                    .count()
+                    >= (size * size / 10) as usize
+            );
+            assert!(
+                normal
+                    .iter()
+                    .zip(&unread)
+                    .all(|(normal, unread)| normal[0] == unread[0])
+            );
         }
     }
 
@@ -362,15 +417,31 @@ mod tests {
         ]))
         .unwrap();
         let mut tray = Tray {
-            icons: Vec::new(),
+            icons: rasterize(SVG.as_bytes(), &ICON_SIZES).unwrap(),
+            unread_icons: rasterize(unread_svg().as_bytes(), &ICON_SIZES).unwrap(),
             needs_attention: false,
             requests: mpsc::channel().0,
             available: Arc::new(AtomicU8::new(0)),
         };
+        let pixels = |tray: &Tray| {
+            tray.icon_pixmap()
+                .into_iter()
+                .map(|icon| icon.data)
+                .collect::<Vec<_>>()
+        };
+        let normal = pixels(&tray);
         assert_eq!(tray.status(), ksni::Status::Active);
         unread.update(&chats);
         tray.needs_attention = receiver.try_recv().unwrap().unwrap();
         assert_eq!(tray.status(), ksni::Status::NeedsAttention);
+        assert_ne!(pixels(&tray), normal);
+        assert_eq!(
+            pixels(&tray),
+            tray.attention_icon_pixmap()
+                .into_iter()
+                .map(|icon| icon.data)
+                .collect::<Vec<_>>()
+        );
         chats[0].unread_count = 1;
         chats[1].unread_count = 0;
         unread.update(&chats);
@@ -379,6 +450,7 @@ mod tests {
         unread.update(&chats);
         tray.needs_attention = receiver.try_recv().unwrap().unwrap();
         assert_eq!(tray.status(), ksni::Status::Active);
+        assert_eq!(pixels(&tray), normal);
         unread.update(&chats);
         assert!(receiver.try_recv().is_err());
         chats[0].unread_count = 1;
