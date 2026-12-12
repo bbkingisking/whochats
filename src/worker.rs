@@ -28,17 +28,20 @@ pub enum Command {
     RetrySend {
         key: String,
         new_key: String,
+        created_at: Option<String>,
     },
     SendVideo {
         thread: String,
         path: PathBuf,
         quality: crate::model::VideoSendQuality,
         key: String,
+        created_at: Option<String>,
     },
     SendImage {
         thread: String,
         path: PathBuf,
         key: String,
+        created_at: Option<String>,
     },
     DismissSend(String),
     StageReply {
@@ -50,6 +53,7 @@ pub enum Command {
         text: String,
         draft: crate::replies::Draft,
         key: String,
+        created_at: Option<String>,
     },
     CancelLogin,
     FlushDrafts,
@@ -71,6 +75,7 @@ pub enum Command {
         thread: String,
         text: String,
         key: String,
+        created_at: Option<String>,
     },
     StickerCollection(String),
     StageSticker {
@@ -81,6 +86,7 @@ pub enum Command {
         thread: String,
         draft: StickerDraft,
         key: String,
+        created_at: Option<String>,
     },
     OpenVideo(ImageKey),
     VideoOpened {
@@ -685,7 +691,11 @@ impl Worker {
     fn command(&mut self, command: Command) -> Result<()> {
         self.view.error = None;
         match command {
-            Command::RetrySend { key, new_key } => self.retry_send(&key, new_key),
+            Command::RetrySend {
+                key,
+                new_key,
+                created_at,
+            } => self.retry_send(&key, new_key, created_at),
             Command::DismissSend(key) => {
                 self.view.local.dismiss_unsent(&key)?;
                 self.save()
@@ -703,14 +713,21 @@ impl Worker {
                 path,
                 quality,
                 key,
-            } => self.send_video(thread, path, quality, key),
-            Command::SendImage { thread, path, key } => self.send_image(thread, path, key),
+                created_at,
+            } => self.send_video(thread, path, quality, key, created_at),
+            Command::SendImage {
+                thread,
+                path,
+                key,
+                created_at,
+            } => self.send_image(thread, path, key, created_at),
             Command::SendReply {
                 thread,
                 text,
                 draft,
                 key,
-            } => self.send_content(thread, SendContent::Reply { text, draft }, key),
+                created_at,
+            } => self.send_content(thread, SendContent::Reply { text, draft }, key, created_at),
             Command::CancelLogin => self.cancel_login(),
             Command::FlushDrafts => Ok(()),
             Command::MarkRead {
@@ -737,9 +754,12 @@ impl Worker {
                 }
                 Ok(())
             }
-            Command::SendSticker { thread, draft, key } => {
-                self.send_content(thread, SendContent::Sticker { draft }, key)
-            }
+            Command::SendSticker {
+                thread,
+                draft,
+                key,
+                created_at,
+            } => self.send_content(thread, SendContent::Sticker { draft }, key, created_at),
             Command::OpenVideo(key) => self.open_video(key),
             Command::VideoOpened { key, result } => {
                 Arc::make_mut(&mut self.view.opening_videos).remove(&key);
@@ -799,7 +819,12 @@ impl Worker {
                 self.view.quote_page = Some((request, error));
                 Ok(())
             }
-            Command::Send { thread, text, key } => self.send(thread, text, key),
+            Command::Send {
+                thread,
+                text,
+                key,
+                created_at,
+            } => self.send(thread, text, key, created_at),
             Command::Lookup(key) => self.lookup(&key),
         }
     }
@@ -850,10 +875,16 @@ impl Worker {
         self.view.older = self.cursor.is_some();
         Ok(())
     }
-    fn send(&mut self, thread: String, text: String, key: String) -> Result<()> {
-        self.send_content(thread, SendContent::Text { text }, key)
+    fn send(
+        &mut self,
+        thread: String,
+        text: String,
+        key: String,
+        created_at: Option<String>,
+    ) -> Result<()> {
+        self.send_content(thread, SendContent::Text { text }, key, created_at)
     }
-    fn retry_send(&mut self, key: &str, new_key: String) -> Result<()> {
+    fn retry_send(&mut self, key: &str, new_key: String, created_at: Option<String>) -> Result<()> {
         let send = self
             .view
             .local
@@ -898,20 +929,32 @@ impl Worker {
                 local_path: Some(path),
                 quality,
                 ..
-            } if source_id.is_empty() => self.send_video(send.thread, path, quality, new_key),
+            } if source_id.is_empty() => {
+                self.send_video(send.thread, path, quality, new_key, created_at)
+            }
             SendContent::Image {
                 source_id,
                 local_path: Some(path),
                 ..
-            } if source_id.is_empty() => self.send_image(send.thread, path, new_key),
-            content => self.send_content(send.thread, content, new_key),
+            } if source_id.is_empty() => self.send_image(send.thread, path, new_key, created_at),
+            content => self.send_content(send.thread, content, new_key, created_at),
         }
     }
-    fn send_content(&mut self, thread: String, content: SendContent, key: String) -> Result<()> {
+    fn send_content(
+        &mut self,
+        thread: String,
+        content: SendContent,
+        key: String,
+        created_at: Option<String>,
+    ) -> Result<()> {
         let account = self.view.account.clone().ok_or(Error::NoAccount)?;
-        self.view
-            .local
-            .begin_content(&account.id, &thread, content.clone(), key.clone())?;
+        self.view.local.begin_content_at(
+            &account.id,
+            &thread,
+            content.clone(),
+            key.clone(),
+            created_at,
+        )?;
         if !account.authenticated || account.connection != "online" {
             self.view.local.resolve(
                 &key,

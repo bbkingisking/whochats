@@ -384,11 +384,13 @@ impl ChatWindow {
                                     return;
                                 }
                                 let key = Uuid::new_v4().to_string();
+                                let created_at = Some(jiff::Timestamp::now().to_string());
                                 if this.command(Command::SendVideo {
                                     quality,
                                     thread: thread.clone(),
                                     path: path.clone(),
                                     key: key.clone(),
+                                    created_at: created_at.clone(),
                                 }) {
                                     this.show_submission(
                                         PendingSend::new(
@@ -401,7 +403,8 @@ impl ChatWindow {
                                                 local_path: Some(path.clone()),
                                             },
                                             key,
-                                        ),
+                                        )
+                                        .with_created_at(created_at),
                                         cx,
                                     );
                                 }
@@ -460,10 +463,12 @@ impl ChatWindow {
                                     return;
                                 }
                                 let key = Uuid::new_v4().to_string();
+                                let created_at = Some(jiff::Timestamp::now().to_string());
                                 if this.command(Command::SendImage {
                                     thread: thread.clone(),
                                     path: path.clone(),
                                     key: key.clone(),
+                                    created_at: created_at.clone(),
                                 }) {
                                     this.show_submission(
                                         PendingSend::new(
@@ -475,7 +480,8 @@ impl ChatWindow {
                                                 local_path: Some(path.clone()),
                                             },
                                             key,
-                                        ),
+                                        )
+                                        .with_created_at(created_at),
                                         cx,
                                     );
                                 }

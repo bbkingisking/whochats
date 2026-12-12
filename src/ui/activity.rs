@@ -194,6 +194,37 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn reading_anchor_survives_date_row_insertion_and_pending_receipt_reconciliation() {
+        let day = Some("2026-12-12".parse().unwrap());
+        let mut pending = PendingSend::new(
+            "account",
+            "chat",
+            SendContent::Text {
+                text: "answer".into(),
+            },
+            "key".into(),
+        );
+        pending.message_id = Some("receipt".into());
+        let old = vec![Row::Date(day), Row::Local(pending)];
+        let next = vec![
+            Row::Date(Some("2026-12-11".parse().unwrap())),
+            Row::Message(message("older", "incoming")),
+            Row::Date(day),
+            Row::Message(message("receipt", "outgoing")),
+        ];
+        let top = ListOffset {
+            item_ix: 0,
+            offset_in_item: px(4.),
+        };
+        let restored = reading_anchor(&old, &next, top).unwrap();
+        assert_eq!(restored.item_ix, 2);
+        assert_eq!(restored.offset_in_item, px(4.));
+        let restored = reading_anchor(&old, &next, ListOffset { item_ix: 1, ..top }).unwrap();
+        assert_eq!(restored.item_ix, 3);
+        assert_eq!(restored.offset_in_item, px(4.));
+    }
+
+    #[::core::prelude::v1::test]
     fn requests_coalesce_but_new_versions_chats_and_pages_are_immediate() {
         let mut gate = RequestGate::default();
         let now = Instant::now();

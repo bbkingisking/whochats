@@ -63,6 +63,7 @@ enum Submission {
 }
 #[derive(PartialEq, Eq)]
 enum RowIdentity {
+    Date(Option<jiff::civil::Date>),
     Message(String),
     Local(String),
 }
@@ -73,6 +74,7 @@ struct ReadingPosition {
 }
 fn row_identity(row: &Row) -> RowIdentity {
     match row {
+        Row::Date(date) => RowIdentity::Date(*date),
         Row::Message(message) => RowIdentity::Message(message.id.clone()),
         Row::Local(send) => RowIdentity::Local(send.key.clone()),
     }
@@ -115,6 +117,9 @@ pub struct ChatWindow {
     _chat_events: Subscription,
     activity: activity::Activity,
     rows: std::sync::Arc<Vec<Row>>,
+    timezone: jiff::tz::TimeZone,
+    today: jiff::civil::Date,
+    clock_check: std::time::Instant,
     immediate: Vec<PendingSend>,
     cleared_drafts: HashSet<String>,
     notice: Option<String>,
@@ -143,6 +148,10 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let timezone = jiff::tz::TimeZone::system();
+        let today = jiff::Timestamp::now()
+            .to_zoned_datetime(timezone.clone())
+            .date();
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("Write a message…")
@@ -248,6 +257,9 @@ impl ChatWindow {
             _chat_events: chat_events,
             activity: activity::Activity::default(),
             rows: Default::default(),
+            timezone,
+            today,
+            clock_check: std::time::Instant::now(),
             immediate: Vec::new(),
             cleared_drafts: HashSet::new(),
             notice: None,
@@ -319,6 +331,7 @@ impl ChatWindow {
                 }
             }
         }
+        self.refresh_calendar(cx);
         self.poll_view_requests(window, cx);
         self.advance_quote_navigation(window, cx);
         if changed {
@@ -499,17 +512,39 @@ impl ChatWindow {
             self.reading_positions.pop_front();
         }
     }
+    fn refresh_calendar(&mut self, cx: &mut Context<Self>) {
+        if self.clock_check.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.clock_check = std::time::Instant::now();
+        let timezone = jiff::tz::TimeZone::system();
+        let today = jiff::Timestamp::now()
+            .to_zoned_datetime(timezone.clone())
+            .date();
+        let timezone_changed = timezone != self.timezone;
+        if timezone_changed || today != self.today {
+            self.timezone = timezone;
+            self.today = today;
+            if timezone_changed {
+                self.sync_rows(false, cx);
+            }
+            cx.notify();
+        }
+    }
     fn sync_rows(&mut self, reset: bool, cx: &mut Context<Self>) {
         let next = match (&self.selection, &self.view.account) {
             (Selection::Chat(thread), Some(account))
                 if self.view.selected.as_ref() == Some(thread) =>
             {
-                timeline::rows(
-                    &self.view.messages,
-                    &self.view.local.outbox,
-                    &self.immediate,
-                    &account.id,
-                    thread,
+                timeline::with_dates(
+                    timeline::rows(
+                        &self.view.messages,
+                        &self.view.local.outbox,
+                        &self.immediate,
+                        &account.id,
+                        thread,
+                    ),
+                    &self.timezone,
                 )
             }
             _ => Vec::new(),
@@ -641,21 +676,27 @@ impl ChatWindow {
         let thread = thread.clone();
         let account = account.id.clone();
         let key = Uuid::new_v4().to_string();
+        let created_at = Some(jiff::Timestamp::now().to_string());
         let command = match &content {
             SendContent::Reply { text, draft } => Command::SendReply {
                 thread: thread.clone(),
                 text: text.clone(),
                 draft: draft.clone(),
                 key: key.clone(),
+                created_at: created_at.clone(),
             },
             _ => Command::Send {
                 thread: thread.clone(),
                 text,
                 key: key.clone(),
+                created_at: created_at.clone(),
             },
         };
         if self.command(command) {
-            self.show_submission(PendingSend::new(&account, &thread, content, key), cx);
+            self.show_submission(
+                PendingSend::new(&account, &thread, content, key).with_created_at(created_at),
+                cx,
+            );
             self.replies.remove(&thread);
             self.drafts.remove(&thread);
             self.input
@@ -863,13 +904,16 @@ impl ChatWindow {
             return;
         }
         let new_key = Uuid::new_v4().to_string();
+        let created_at = Some(jiff::Timestamp::now().to_string());
         if self.command(Command::RetrySend {
             key: key.into(),
             new_key: new_key.clone(),
+            created_at: created_at.clone(),
         }) {
             let _ = self.view.local.dismiss_unsent(key);
             self.show_submission(
-                PendingSend::new(&send.account, &send.thread, send.content, new_key),
+                PendingSend::new(&send.account, &send.thread, send.content, new_key)
+                    .with_created_at(created_at),
                 cx,
             );
         }
@@ -1143,6 +1187,9 @@ impl ChatWindow {
                             this.message_menu(message, bubble, cx)
                         }
                         Some(Row::Local(send)) => this.local_message(send, cx),
+                        Some(Row::Date(date)) => {
+                            date_separator(*date, this.today).into_any_element()
+                        }
                         None => div().into_any_element(),
                     })
                     .unwrap_or_else(|_| div().into_any_element())
@@ -1450,6 +1497,22 @@ fn bubble_tail_surface<E: Styled + ParentElement>(
             }
         }),
     )
+}
+
+fn date_separator(date: Option<jiff::civil::Date>, today: jiff::civil::Date) -> impl IntoElement {
+    let line = || div().flex_1().h(px(1.)).bg(rgb(BORDER));
+    div()
+        .id(SharedString::from(format!("date-{date:?}")))
+        .px_6()
+        .py_3()
+        .flex()
+        .items_center()
+        .gap_3()
+        .text_xs()
+        .text_color(rgb(MUTED))
+        .child(line())
+        .child(timeline::date_label(date, today))
+        .child(line())
 }
 
 fn message_width(content: impl IntoElement) -> Div {

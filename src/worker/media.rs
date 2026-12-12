@@ -158,6 +158,7 @@ impl Worker {
         path: PathBuf,
         quality: crate::model::VideoSendQuality,
         key: String,
+        created_at: Option<String>,
     ) -> Result<()> {
         let account = self.view.account.clone().ok_or(Error::NoAccount)?;
         let mut content = SendContent::Video {
@@ -193,12 +194,16 @@ impl Worker {
                 if let SendContent::Video { source_id, .. } = &mut content {
                     *source_id = id;
                 }
-                self.send_content(thread, content, key)
+                self.send_content(thread, content, key, created_at)
             }
             Err(error) => {
-                self.view
-                    .local
-                    .begin_content(&account.id, &thread, content, key.clone())?;
+                self.view.local.begin_content_at(
+                    &account.id,
+                    &thread,
+                    content,
+                    key.clone(),
+                    created_at,
+                )?;
                 self.view
                     .local
                     .resolve(&key, SendStage::Failed(error.to_string()));
@@ -206,7 +211,13 @@ impl Worker {
             }
         }
     }
-    pub(super) fn send_image(&mut self, thread: String, path: PathBuf, key: String) -> Result<()> {
+    pub(super) fn send_image(
+        &mut self,
+        thread: String,
+        path: PathBuf,
+        key: String,
+        created_at: Option<String>,
+    ) -> Result<()> {
         use std::io::Read;
         let account = self.view.account.clone().ok_or(Error::NoAccount)?;
         let filename = path
@@ -256,9 +267,10 @@ impl Worker {
                     local_path: Some(path.clone()),
                 },
                 key,
+                created_at,
             ),
             Err(error) => {
-                self.view.local.begin_content(
+                self.view.local.begin_content_at(
                     &account.id,
                     &thread,
                     SendContent::Image {
@@ -267,6 +279,7 @@ impl Worker {
                         local_path: Some(path.clone()),
                     },
                     key.clone(),
+                    created_at,
                 )?;
                 self.view
                     .local

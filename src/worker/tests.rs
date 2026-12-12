@@ -114,8 +114,28 @@ fn submission_content(response: Option<&'static str>, content: SendContent) -> (
         .drafts
         .insert("test-chat".into(), "hello".into());
     worker
-        .send_content("test-chat".into(), content, "retained-key".into())
+        .send_content(
+            "test-chat".into(),
+            content,
+            "retained-key".into(),
+            Some("2026-12-01T23:59:59Z".into()),
+        )
         .unwrap();
+    let immediate = crate::state::PendingSend::new(
+        "test-account",
+        "test-chat",
+        worker.view.local.outbox[0].content.clone(),
+        "retained-key".into(),
+    )
+    .with_created_at(Some("2026-12-01T23:59:59Z".into()));
+    assert_eq!(worker.view.local.outbox[0].created_at, immediate.created_at);
+    assert_eq!(
+        ClientState::load(&directory.join("client.json"))
+            .unwrap()
+            .outbox[0]
+            .created_at,
+        immediate.created_at
+    );
     (worker, directory)
 }
 #[test]
@@ -769,6 +789,7 @@ fn invalid_photo_fails_locally_without_an_upload_or_send() {
             "test-chat".into(),
             directory.join("not-photo.png"),
             "invalid-photo-key".into(),
+            None,
         )
         .unwrap();
     assert!(matches!(
@@ -798,7 +819,7 @@ fn failed_send_can_be_dismissed_without_network_and_unknown_outcomes_cannot_retr
     assert!(matches!(state.outbox[0].stage, SendStage::Failed(_)));
     assert!(
         worker
-            .retry_send("retained-key", "retry-dismissed".into())
+            .retry_send("retained-key", "retry-dismissed".into(), None)
             .is_err()
     );
     worker.view.local.outbox[0].dismissed = false;
@@ -808,7 +829,7 @@ fn failed_send_can_be_dismissed_without_network_and_unknown_outcomes_cannot_retr
         .resolve("retained-key", SendStage::Uncertain("unknown".into()));
     assert!(
         worker
-            .retry_send("retained-key", "retry-uncertain".into())
+            .retry_send("retained-key", "retry-uncertain".into(), None)
             .is_err()
     );
     worker
@@ -817,7 +838,7 @@ fn failed_send_can_be_dismissed_without_network_and_unknown_outcomes_cannot_retr
         .resolve("retained-key", SendStage::Accepted);
     assert!(
         worker
-            .retry_send("retained-key", "retry-accepted".into())
+            .retry_send("retained-key", "retry-accepted".into(), None)
             .is_err()
     );
     assert_eq!(worker.view.local.outbox.len(), 1);
@@ -839,7 +860,7 @@ fn retry_failed_text_journals_a_new_key_and_replaces_only_the_failed_bubble() {
         Ok(json!({"state":"accepted","localMessageId":"retried-history"}))
     }));
     worker
-        .retry_send("retained-key", "retry-key".into())
+        .retry_send("retained-key", "retry-key".into(), None)
         .unwrap();
     assert!(worker.view.local.outbox[0].dismissed);
     assert_eq!(worker.view.local.outbox[1].stage, SendStage::Accepted);
@@ -965,6 +986,7 @@ fn closing_session_joins_workers_and_flushes_pending_drafts() {
             thread: "queued".into(),
             text: "do not send".into(),
             key: "queued-send".into(),
+            created_at: None,
         })
         .unwrap();
     connection

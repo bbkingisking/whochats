@@ -1,3 +1,5 @@
+use jiff::{Timestamp, civil::Date, tz::TimeZone};
+
 use crate::{
     model::Message,
     state::{PendingSend, SendStage},
@@ -5,6 +7,7 @@ use crate::{
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Row {
+    Date(Option<Date>),
     Message(Message),
     Local(PendingSend),
 }
@@ -36,6 +39,46 @@ pub fn rows(
     rows
 }
 
+/// Add calendar rows after reconciliation, sorting stably by actual instants.
+/// Unknown dates stay together rather than acquiring the current day's label.
+pub fn with_dates(rows: Vec<Row>, timezone: &TimeZone) -> Vec<Row> {
+    let mut dated: Vec<_> = rows
+        .into_iter()
+        .filter_map(|row| {
+            let instant = match &row {
+                Row::Message(message) => message.created_at.parse::<Timestamp>().ok(),
+                Row::Local(send) => send
+                    .created_at
+                    .as_deref()
+                    .and_then(|value| value.parse::<Timestamp>().ok()),
+                Row::Date(_) => return None,
+            };
+            Some((instant, row))
+        })
+        .collect();
+    dated.sort_by_key(|(instant, _)| (instant.is_none(), *instant));
+    let mut result = Vec::with_capacity(dated.len());
+    let mut previous = None;
+    for (instant, row) in dated {
+        let date = instant.map(|instant| instant.to_zoned_datetime(timezone.clone()).date());
+        if previous != Some(date) {
+            result.push(Row::Date(date));
+            previous = Some(date);
+        }
+        result.push(row);
+    }
+    result
+}
+
+pub fn date_label(date: Option<Date>, today: Date) -> String {
+    match date {
+        None => "Date unavailable".into(),
+        Some(date) if date == today => "Today".into(),
+        Some(date) if today.yesterday().ok() == Some(date) => "Yesterday".into(),
+        Some(date) => date.strftime("%A, %-d %B %Y").to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -56,6 +99,105 @@ mod tests {
         )
         .unwrap()
     }
+    fn dated_message(id: &str, instant: &str) -> Row {
+        let mut message = message(id);
+        message.created_at = instant.into();
+        Row::Message(message)
+    }
+
+    fn dates(rows: &[Row]) -> Vec<Option<Date>> {
+        rows.iter()
+            .filter_map(|row| match row {
+                Row::Date(date) => Some(*date),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn separators_use_local_calendar_dates_through_midnight_and_dst() {
+        let timezone = TimeZone::get("America/New_York").unwrap();
+        let rows = with_dates(
+            vec![
+                dated_message("before-midnight", "2026-03-08T04:59:00Z"),
+                dated_message("after-midnight", "2026-03-08T05:01:00Z"),
+                dated_message("after-clock-change", "2026-03-08T07:01:00Z"),
+            ],
+            &timezone,
+        );
+        let yesterday = "2026-03-07".parse::<Date>().unwrap();
+        let today = "2026-03-08".parse::<Date>().unwrap();
+        assert_eq!(dates(&rows), vec![Some(yesterday), Some(today)]);
+        assert_eq!(date_label(Some(yesterday), today), "Yesterday");
+        assert_eq!(date_label(Some(today), today), "Today");
+        assert_eq!(
+            date_label(Some(yesterday), "2026-03-09".parse().unwrap()),
+            "Saturday, 7 March 2026"
+        );
+    }
+
+    #[test]
+    fn date_rows_keep_their_identity_across_prepends_and_relative_label_changes() {
+        let timezone = TimeZone::UTC;
+        let recent = dated_message("recent", "2026-12-12T12:00:00Z");
+        let before = with_dates(vec![recent.clone()], &timezone);
+        let after = with_dates(
+            vec![
+                dated_message("older", "2026-12-11T12:00:00Z"),
+                dated_message("same-day", "2026-12-12T10:00:00Z"),
+                recent,
+            ],
+            &timezone,
+        );
+        assert_eq!(before[0], after[2]);
+        let date = dates(&before)[0];
+        assert_eq!(date_label(date, "2026-12-12".parse().unwrap()), "Today");
+        assert_eq!(date_label(date, "2026-12-13".parse().unwrap()), "Yesterday");
+        assert_eq!(before[0], after[2]);
+    }
+
+    #[test]
+    fn dated_pending_rows_sort_stably_and_undated_legacy_rows_are_not_given_today() {
+        let timezone = TimeZone::UTC;
+        let mut pending = pending().with_created_at(Some("2026-12-11T12:00:00Z".into()));
+        let original = Row::Local(pending.clone());
+        let rows = with_dates(
+            vec![
+                dated_message("newer", "2026-12-12T12:00:00Z"),
+                original.clone(),
+                dated_message("same-time", "2026-12-11T12:00:00Z"),
+                Row::Message(message("unknown")),
+            ],
+            &timezone,
+        );
+        assert_eq!(rows[1], original);
+        assert!(matches!(&rows[2], Row::Message(message) if message.id == "same-time"));
+        assert_eq!(
+            dates(&rows),
+            vec![
+                Some("2026-12-11".parse().unwrap()),
+                Some("2026-12-12".parse().unwrap()),
+                None
+            ]
+        );
+        assert_eq!(
+            date_label(None, "2026-12-12".parse().unwrap()),
+            "Date unavailable"
+        );
+        pending.created_at = None;
+        let legacy = serde_json::from_value::<PendingSend>({
+            let mut value = serde_json::to_value(&pending).unwrap();
+            value.as_object_mut().unwrap().remove("created_at");
+            value
+        })
+        .unwrap();
+        assert_eq!(legacy.created_at, None);
+        assert_eq!(
+            dates(&with_dates(vec![Row::Local(legacy)], &timezone)),
+            vec![None]
+        );
+    }
+
     #[test]
     fn immediate_bubble_is_adopted_by_journal_and_replaced_only_by_exact_history_id() {
         let immediate = pending();

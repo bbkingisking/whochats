@@ -280,13 +280,16 @@ impl ChatWindow {
         }
         let thread = thread.clone();
         let key = Uuid::new_v4().to_string();
+        let created_at = Some(jiff::Timestamp::now().to_string());
         if self.command(Command::SendSticker {
             thread: thread.clone(),
             draft: draft.clone(),
             key: key.clone(),
+            created_at: created_at.clone(),
         }) {
             self.show_submission(
-                PendingSend::new(&account, &thread, SendContent::Sticker { draft }, key),
+                PendingSend::new(&account, &thread, SendContent::Sticker { draft }, key)
+                    .with_created_at(created_at),
                 cx,
             );
             self.stickers.close();

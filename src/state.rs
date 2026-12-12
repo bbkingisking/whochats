@@ -31,6 +31,8 @@ pub struct PendingSend {
     pub thread: String,
     pub content: SendContent,
     pub stage: SendStage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
     #[serde(default)]
     pub message_id: Option<String>,
     #[serde(default)]
@@ -49,11 +51,17 @@ impl PendingSend {
             thread: thread.into(),
             content,
             stage: SendStage::Submitting,
+            created_at: None,
             message_id: None,
             server_id: None,
             awaiting_history: true,
             dismissed: false,
         }
+    }
+
+    pub fn with_created_at(mut self, created_at: Option<String>) -> Self {
+        self.created_at = created_at;
+        self
     }
 
     pub fn matches_message(&self, message: &crate::model::Message) -> bool {
@@ -246,6 +254,16 @@ impl ClientState {
         content: SendContent,
         key: String,
     ) -> Result<()> {
+        self.begin_content_at(account, thread, content, key, None)
+    }
+    pub fn begin_content_at(
+        &mut self,
+        account: &str,
+        thread: &str,
+        content: SendContent,
+        key: String,
+        created_at: Option<String>,
+    ) -> Result<()> {
         if self.outbox.iter().any(|s| s.key == key) {
             bail!("Send key already exists");
         }
@@ -254,7 +272,7 @@ impl ClientState {
             bail!("Message is empty");
         }
         self.outbox
-            .push(PendingSend::new(account, thread, content, key));
+            .push(PendingSend::new(account, thread, content, key).with_created_at(created_at));
         Ok(())
     }
     pub fn resolve(&mut self, key: &str, stage: SendStage) {
