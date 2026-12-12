@@ -361,6 +361,15 @@ impl ChatWindow {
         self.refresh_calendar(cx);
         self.poll_view_requests(window, cx);
         self.advance_quote_navigation(window, cx);
+        let active = match &self.selection {
+            Selection::Chat(thread)
+                if window.is_window_active() && self.view.selected.as_ref() == Some(thread) =>
+            {
+                Some(thread.as_str())
+            }
+            _ => None,
+        };
+        crate::notifications::update(&self.view, active, cx);
         if changed {
             cx.notify();
         }

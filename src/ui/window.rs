@@ -41,6 +41,7 @@ pub(crate) fn open(connection: Connection, cx: &mut gpui_kit::App) -> Task<Resul
     crate::settings::init(cx);
     crate::settings_window::init(cx);
     super::lifecycle::init(cx);
+    crate::notifications::init(cx);
     let opening = open_sign_in(Source::Startup(connection), cx);
     cx.spawn(async move |cx| {
         opening.await?;

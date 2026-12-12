@@ -107,6 +107,7 @@ fn submission_content(response: Option<&'static str>, content: SendContent) -> (
         automatic_login_started: true,
         history: VecDeque::new(),
         refresh_selected: false,
+        notification_events: notifications::Events::default(),
     };
     worker
         .view
@@ -1191,6 +1192,52 @@ fn events_update_recalled_messages_in_inactive_history() {
     assert!(worker.history[0].messages[0].recall.is_some());
     assert!(worker.history[0].messages[0].body.is_empty());
     peer.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn notification_commit_summary_race_retries_after_failure_without_losing_or_replaying_the_notice() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (mut worker, directory) = submission(Some(r#"{"state":"accepted"}"#));
+    worker.view.local.outbox.clear();
+    worker.view.selected = None;
+    worker.initialized = true;
+    worker.events = Some("baseline".into());
+    worker
+        .notification_events
+        .observe("test-account", false, &[]);
+    let summaries = Arc::new(AtomicUsize::new(0));
+    let count = summaries.clone();
+    worker.backend = Some(Backend::stub(move |name, args| match name {
+        "accounts" => {
+            Ok(json!({"items":[{"id":"test-account","authenticated":true,"connection":"online"}]}))
+        }
+        "catalog" => {
+            assert_eq!(args["kind"], "threads");
+            match count.fetch_add(1, Ordering::SeqCst) {
+                0 => Ok(json!({"items":[{"id":"chat","unreadCount":0}]})),
+                1 => anyhow::bail!("summary refresh failed"),
+                _ => Ok(
+                    json!({"items":[{"id":"chat","unreadCount":1,"lastMessage":{"id":"new","direction":"incoming","text":"Hello"}}]}),
+                ),
+            }
+        }
+        "events" => Ok(
+            json!({"items":[{"kind":"message.committed","data":{"direction":"incoming","origin":"live","threadId":"chat","messageId":"new"}}],"nextCursor":"next"}),
+        ),
+        _ => panic!("notifications must not fetch individual messages: {name}"),
+    }));
+    assert!(worker.poll().is_err());
+    assert!(worker.view.notices.is_empty());
+    assert_eq!(worker.events.as_deref(), Some("baseline"));
+    worker.poll().unwrap();
+    assert_eq!(worker.view.notices.len(), 1);
+    assert_eq!(worker.view.notices[0].message, "new");
+    assert_eq!(worker.view.chats[0].unread_count, 1);
+    assert_eq!(worker.events.as_deref(), Some("next"));
+    assert_eq!(summaries.load(Ordering::SeqCst), 3);
+    worker.poll().unwrap();
+    assert_eq!(worker.view.notices.len(), 1);
     fs::remove_dir_all(directory).unwrap();
 }
 

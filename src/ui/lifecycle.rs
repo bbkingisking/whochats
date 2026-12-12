@@ -9,8 +9,21 @@ struct Windows {
     main: Option<(AnyWindowHandle, WeakEntity<ChatWindow>)>,
     hidden: Option<Retained>,
     opening: bool,
+    pending: Option<PendingTarget>,
 }
 impl Global for Windows {}
+
+#[derive(Clone)]
+struct PendingTarget {
+    target: crate::notifications::Target,
+    started: std::time::Instant,
+}
+
+enum TargetResult {
+    Accepted,
+    Busy,
+    Invalid,
+}
 
 pub(super) struct Retained {
     connection: Option<Connection>,
@@ -277,25 +290,29 @@ fn tick(cx: &mut App) {
             open(cx);
         }
     }
-    let chats = cx.update_global::<Windows, _>(|windows, _| {
+    let snapshot = cx.update_global::<Windows, _>(|windows, _| {
         windows.hidden.as_mut().map(|hidden| {
             hidden.drain();
-            hidden.snapshot.chats.clone()
+            hidden.snapshot.clone()
         })
     });
+    if let Some(snapshot) = &snapshot {
+        crate::notifications::update(snapshot, None, cx);
+    }
     #[cfg(target_os = "linux")]
-    if let Some(chats) = chats
+    if let Some(snapshot) = snapshot
         && let Some(unread) = cx.try_global::<crate::tray::Unread>()
     {
-        unread.update(&chats);
+        unread.update(&snapshot.chats);
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = chats;
+    let _ = snapshot;
     // The host can disappear after a successful close. Restore a visible path
     // rather than leave an unreachable process running indefinitely.
     if cx.global::<Windows>().hidden.is_some() && !tray_available(cx) {
         open(cx);
     }
+    retry_target(cx);
 }
 
 pub(super) fn attach(view: &Entity<ChatWindow>, window: &mut Window, cx: &mut App) {
@@ -308,6 +325,93 @@ pub(super) fn attach(view: &Entity<ChatWindow>, window: &mut Window, cx: &mut Ap
         weak.update(cx, |view, cx| request_close(view, window, cx))
             .unwrap_or(true)
     });
+    if let Some(pending) = cx.global::<Windows>().pending.clone() {
+        let result = if pending.started.elapsed() >= Duration::from_secs(10) {
+            TargetResult::Invalid
+        } else {
+            view.update(cx, |view, cx| {
+                select_target(view, &pending.target, window, cx)
+            })
+        };
+        if !matches!(result, TargetResult::Busy) {
+            cx.update_global::<Windows, _>(|windows, _| windows.pending = None);
+        }
+    }
+}
+
+fn target_exists(snapshot: &Snapshot, target: &crate::notifications::Target) -> bool {
+    snapshot
+        .account
+        .as_ref()
+        .is_some_and(|account| account.id == target.account && account.authenticated)
+        && snapshot.chats.iter().any(|chat| chat.id == target.thread)
+}
+
+fn select_target(
+    view: &mut ChatWindow,
+    target: &crate::notifications::Target,
+    window: &mut Window,
+    cx: &mut Context<ChatWindow>,
+) -> TargetResult {
+    if !target_exists(&view.view, target) {
+        return TargetResult::Invalid;
+    }
+    view.select(target.thread.clone(), window, cx);
+    if matches!(&view.selection, Selection::Chat(thread) if thread == &target.thread) {
+        view.input.read(cx).focus_handle(cx).focus(window, cx);
+        TargetResult::Accepted
+    } else {
+        TargetResult::Busy
+    }
+}
+
+fn retry_target(cx: &mut App) {
+    let Some(pending) = cx.global::<Windows>().pending.clone() else {
+        return;
+    };
+    if pending.started.elapsed() >= Duration::from_secs(10) {
+        cx.update_global::<Windows, _>(|windows, _| windows.pending = None);
+        return;
+    }
+    if let Some((handle, view)) = cx.global::<Windows>().main.clone() {
+        let result = handle.update(cx, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                select_target(view, &pending.target, window, cx)
+            })
+        });
+        if matches!(
+            result,
+            Ok(Ok(TargetResult::Accepted | TargetResult::Invalid))
+        ) {
+            cx.update_global::<Windows, _>(|windows, _| windows.pending = None);
+        }
+    }
+}
+
+/// A notification can name only a known conversation in the current account.
+/// The pending target survives asynchronous window recreation, not account changes.
+pub(crate) fn open_conversation(target: crate::notifications::Target, cx: &mut App) {
+    let windows = cx.global::<Windows>();
+    let valid = windows
+        .main
+        .as_ref()
+        .and_then(|(_, view)| view.upgrade())
+        .is_some_and(|view| target_exists(&view.read(cx).view, &target))
+        || windows
+            .hidden
+            .as_ref()
+            .is_some_and(|hidden| target_exists(&hidden.snapshot, &target));
+    if !valid {
+        return;
+    }
+    cx.update_global::<Windows, _>(|windows, _| {
+        windows.pending = Some(PendingTarget {
+            target,
+            started: std::time::Instant::now(),
+        })
+    });
+    open(cx);
+    retry_target(cx);
 }
 
 fn request_close(view: &mut ChatWindow, window: &mut Window, cx: &mut Context<ChatWindow>) -> bool {
@@ -408,6 +512,31 @@ pub(super) fn take_hidden(cx: &mut App) -> Retained {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn notification_activation_requires_a_known_chat_in_the_authenticated_account() {
+        let mut snapshot = Snapshot::default();
+        snapshot.account = Some(
+            serde_json::from_value(
+                serde_json::json!({"id":"account","authenticated":true,"connection":"online"}),
+            )
+            .unwrap(),
+        );
+        snapshot.chats = vec![serde_json::from_value(serde_json::json!({"id":"chat"})).unwrap()];
+        let mut target = crate::notifications::Target {
+            account: "account".into(),
+            thread: "chat".into(),
+        };
+        assert!(target_exists(&snapshot, &target));
+        target.account = "old-account".into();
+        assert!(!target_exists(&snapshot, &target));
+        target.account = "account".into();
+        target.thread = "missing-chat".into();
+        assert!(!target_exists(&snapshot, &target));
+        target.thread = "chat".into();
+        snapshot.account.as_mut().unwrap().authenticated = false;
+        assert!(!target_exists(&snapshot, &target));
+    }
 
     fn hidden() -> (
         Retained,
@@ -564,6 +693,9 @@ mod tests {
                         connection: "online".into(),
                     });
                     snapshot.selected = Some("chat".into());
+                    snapshot.chats = serde_json::from_value(serde_json::json!([
+                        {"id":"chat"}, {"id":"other-chat"}
+                    ])).unwrap();
                     updates.send(snapshot.clone()).unwrap();
                     cx.background_executor()
                         .timer(Duration::from_millis(500))
@@ -624,7 +756,7 @@ mod tests {
                                 .try_iter()
                                 .any(|command| matches!(command, Command::FlushDrafts))
                         );
-                        open(cx);
+                        open_conversation(crate::notifications::Target { account: "synthetic".into(), thread: "other-chat".into() }, cx);
                     });
                     cx.background_executor()
                         .timer(Duration::from_millis(350))
@@ -634,9 +766,27 @@ mod tests {
                         assert_ne!(handle, first);
                         view.update(cx, |view, cx| {
                             assert_eq!(view.drafts["chat"], "draft across close");
-                            assert_eq!(view.input.read(cx).value().as_str(), "draft across close");
+                            assert!(matches!(&view.selection, Selection::Chat(thread) if thread == "other-chat"));
+                            assert_eq!(view.input.read(cx).value().as_str(), "");
+                            while view.tx.try_send(Command::FlushDrafts).is_ok() {}
                         })
                         .unwrap();
+                        open_conversation(crate::notifications::Target { account: "old-account".into(), thread: "chat".into() }, cx);
+                        assert!(cx.global::<Windows>().pending.is_none());
+                        open_conversation(crate::notifications::Target { account: "synthetic".into(), thread: "chat".into() }, cx);
+                        assert!(cx.global::<Windows>().pending.is_some());
+                        view.update(cx, |view, _| assert!(matches!(&view.selection, Selection::Chat(thread) if thread == "other-chat"))).unwrap();
+                    });
+                    assert!(requests.try_iter().count() > 0);
+                    cx.background_executor().timer(Duration::from_millis(250)).await;
+                    cx.update(|cx| {
+                        assert!(cx.global::<Windows>().pending.is_none());
+                        let (handle, view) = cx.global::<Windows>().main.clone().unwrap();
+                        view.update(cx, |view, cx| {
+                            assert!(matches!(&view.selection, Selection::Chat(thread) if thread == "chat"));
+                            assert_eq!(view.input.read(cx).value().as_str(), "draft across close");
+                        }).unwrap();
+                        assert!(requests.try_iter().any(|command| matches!(command, Command::Select(thread) if thread == "chat")));
                         // Exercise the shortcut's route without depending on the
                         // compositor granting this synthetic window activation.
                         close_window(handle, cx);

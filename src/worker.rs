@@ -12,6 +12,8 @@ use std::collections::{HashMap, VecDeque};
 
 mod login;
 mod media;
+mod notifications;
+pub use notifications::Notice;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::{
@@ -115,6 +117,9 @@ pub enum Command {
 }
 #[derive(Clone, Default)]
 pub struct Snapshot {
+    /// Monotonic within this worker, including command and error publications.
+    pub revision: u64,
+    pub notices: Arc<Vec<Notice>>,
     pub needs_profile: bool,
     pub login: crate::login::Login,
     pub account: Option<Account>,
@@ -255,6 +260,7 @@ pub fn start_with<G: Send + 'static>(
                 automatic_login_started: false,
                 history: VecDeque::new(),
                 refresh_selected: false,
+                notification_events: notifications::Events::default(),
             };
             let mut next_poll = Instant::now();
             let mut save_due: Option<Instant> = None;
@@ -323,6 +329,7 @@ pub fn start_with<G: Send + 'static>(
                     }
                 }
                 worker.snapshot_history();
+                worker.view.revision = worker.view.revision.saturating_add(1);
                 if matches!(
                     tx.try_send(worker.view.clone()),
                     Err(mpsc::TrySendError::Disconnected(_))
@@ -363,6 +370,7 @@ struct Worker {
     // Oldest visited first. The active conversation lives only in `view`.
     history: VecDeque<CachedHistory>,
     refresh_selected: bool,
+    notification_events: notifications::Events,
 }
 const HISTORY_CONVERSATIONS: usize = 50;
 const HISTORY_MESSAGES: usize = 10_000;
@@ -471,6 +479,19 @@ impl Worker {
                 }
                 Err(error) => return Err(error.into()),
             };
+        self.notification_events
+            .observe(&account_id, self.events.is_some(), &events.items);
+        let published = self.view.notices.last().map_or(0, |notice| notice.serial);
+        if self
+            .notification_events
+            .needs_summary(published, &self.view.chats)
+        {
+            // A commit can race the summaries fetched above. Refresh once for
+            // this batch before interpreting unread/mute state or preview text.
+            // On failure the log remains pending and the event cursor stays put.
+            self.chats()?;
+        }
+        self.view.notices = Arc::new(self.notification_events.notices());
         for event in &events.items {
             // Recalls and edits can affect loaded history in inactive conversations.
             if let Some(id) = event.pointer("/data/messageId").and_then(Value::as_str)

@@ -29,6 +29,8 @@ pub struct Chat {
     pub unread_count: u64,
     #[serde(default)]
     pub read_state_version: Option<String>,
+    #[serde(default)]
+    pub muted: Option<bool>,
     pub last_message: Option<Preview>,
 }
 fn null_default<'de, T: Deserialize<'de> + Default, D: Deserializer<'de>>(
@@ -47,6 +49,10 @@ impl Chat {
 }
 #[derive(Clone, Debug, Deserialize)]
 pub struct Preview {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub direction: Option<String>,
     #[serde(default)]
     pub text: String,
 }
