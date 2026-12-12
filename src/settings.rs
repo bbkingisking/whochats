@@ -56,6 +56,11 @@ pub struct Preferences {
 impl Global for Preferences {}
 
 impl Preferences {
+    #[cfg(test)]
+    pub(crate) fn for_test(path: PathBuf) -> Self {
+        Self::read(path)
+    }
+
     fn read(path: PathBuf) -> Self {
         let mut preferences = Self {
             settings: Settings::default(),

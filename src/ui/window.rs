@@ -40,12 +40,7 @@ pub(crate) fn open(connection: Connection, cx: &mut gpui_kit::App) -> Task<Resul
     crate::appearance::init(cx);
     crate::settings::init(cx);
     crate::settings_window::init(cx);
-    cx.on_window_closed(|cx, _| {
-        if cx.windows().is_empty() {
-            cx.quit();
-        }
-    })
-    .detach();
+    super::lifecycle::init(cx);
     let opening = open_sign_in(Source::Startup(connection), cx);
     cx.spawn(async move |cx| {
         opening.await?;
@@ -58,6 +53,10 @@ pub(super) fn open_sign_in(
     source: Source,
     cx: &mut App,
 ) -> Task<Result<(WindowHandle<Root>, Entity<LoginWindow>), Error>> {
+    let active = match &source {
+        Source::Reauthenticate { active, .. } => Some(active.clone()),
+        Source::Startup(_) => None,
+    };
     let view = Rc::new(RefCell::new(None));
     let created_view = view.clone();
     let mut sign_in_options = options(
@@ -69,6 +68,12 @@ pub(super) fn open_sign_in(
     sign_in_options.kind = WindowKind::Dialog;
     sign_in_options.is_minimizable = false;
     let handle = cx.open_window(sign_in_options, move |window, cx| {
+        if active
+            .as_ref()
+            .is_some_and(|active| !active.load(std::sync::atomic::Ordering::Acquire))
+        {
+            window.remove_window();
+        }
         window.on_window_should_close(cx, |_, cx| {
             cx.quit();
             true
@@ -101,10 +106,6 @@ pub(super) fn open_conversations(
             cx,
         ),
         move |window, cx| {
-            window.on_window_should_close(cx, |_, cx| {
-                cx.quit();
-                true
-            });
             let view = cx.new(|cx| {
                 // GPUI calls this builder only after the native window opens.
                 // Leave the connection with sign-in if opening the window fails.
@@ -118,11 +119,34 @@ pub(super) fn open_conversations(
                 view.apply(snapshot, window, cx);
                 view
             });
+            super::lifecycle::attach(&view, window, cx);
             // Keep a window alive throughout the handoff so closing the sign-in
             // window cannot trigger the last-window quit handler.
             window.on_next_frame(move |_, cx| {
                 let _ = sign_in.update(cx, |_, window, _| window.remove_window());
             });
+            cx.new(|cx| Root::new(view, window, cx))
+        },
+    );
+    cx.spawn(async move |cx| {
+        opening.await.map_err(Error::Window)?;
+        cx.update(|cx| cx.activate(true));
+        Ok(())
+    })
+}
+
+pub(super) fn reopen_conversations(cx: &mut App) -> Task<Result<(), Error>> {
+    let opening = cx.open_window(
+        options(
+            crate::app::NAME,
+            size(px(1080.), px(760.)),
+            size(px(720.), px(480.)),
+            cx,
+        ),
+        |window, cx| {
+            let retained = super::lifecycle::take_hidden(cx);
+            let view = cx.new(|cx| retained.build(window, cx));
+            super::lifecycle::attach(&view, window, cx);
             cx.new(|cx| Root::new(view, window, cx))
         },
     );

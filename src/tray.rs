@@ -1,6 +1,14 @@
 use ksni::blocking::TrayMethods;
 use resvg::{tiny_skia, usvg};
-use std::{cell::Cell, sync::mpsc, thread};
+use std::{
+    cell::Cell,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU8, Ordering},
+        mpsc,
+    },
+    thread,
+};
 use whochats::model::Chat;
 
 type Result<T> = std::result::Result<T, Error>;
@@ -19,14 +27,40 @@ pub enum Error {
 const SVG: &[u8] = include_bytes!("../assets/icons/wechat.svg");
 const ICON_SIZES: [u32; 5] = [16, 24, 32, 48, 64];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Request {
+    Open,
+    Quit,
+}
+
+#[derive(Clone)]
+struct Bridge {
+    available: Arc<AtomicU8>,
+    requests: Arc<Mutex<mpsc::Receiver<Request>>>,
+}
+impl Bridge {
+    fn channel() -> (Self, mpsc::Sender<Request>) {
+        let (sender, receiver) = mpsc::channel();
+        (
+            Self {
+                available: Arc::new(AtomicU8::new(0)),
+                requests: Arc::new(Mutex::new(receiver)),
+            },
+            sender,
+        )
+    }
+}
+
 pub struct Service {
     updates: mpsc::Sender<Option<bool>>,
     thread: Option<thread::JoinHandle<()>>,
+    bridge: Bridge,
 }
 
 pub struct Unread {
     updates: mpsc::Sender<Option<bool>>,
     needs_attention: Cell<bool>,
+    bridge: Bridge,
 }
 
 impl gpui_kit::Global for Unread {}
@@ -46,13 +80,34 @@ pub(crate) fn install(unread: Option<Unread>, cx: &mut gpui_kit::App) {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn install_test_bridge(cx: &mut gpui_kit::App) -> Arc<AtomicU8> {
+    let (bridge, _) = Bridge::channel();
+    bridge.available.store(1, Ordering::Release);
+    let available = bridge.available.clone();
+    cx.set_global(Unread {
+        updates: mpsc::channel().0,
+        needs_attention: Cell::new(false),
+        bridge,
+    });
+    available
+}
+
+pub(crate) fn usable(cx: &gpui_kit::App) -> bool {
+    cx.try_global::<Unread>()
+        .is_some_and(|unread| unread.bridge.available.load(Ordering::Acquire) == 1)
+}
+
+pub(crate) fn requests(cx: &gpui_kit::App) -> Vec<Request> {
+    cx.try_global::<Unread>()
+        .and_then(|unread| unread.bridge.requests.lock().ok())
+        .map(|receiver| receiver.try_iter().collect())
+        .unwrap_or_default()
+}
+
 impl Service {
     pub(crate) fn start_optional() -> Option<Self> {
-        // D-Bus registration is optional and must never delay the first window.
-        match Self::spawn(|receiver| match Self::open_handle() {
-            Ok(handle) => Self::listen(handle, receiver),
-            Err(error) => eprintln!("Could not start Whochats tray: {error}"),
-        }) {
+        match Self::spawn(false) {
             Ok(service) => Some(service),
             Err(error) => {
                 eprintln!("Could not start Whochats tray: {error}");
@@ -63,34 +118,46 @@ impl Service {
 
     #[cfg(test)]
     pub fn start() -> Result<Self> {
-        let handle = Self::open_handle()?;
-        Self::spawn(move |receiver| Self::listen(handle, receiver))
+        Self::spawn(true)
     }
 
-    fn open_handle() -> Result<ksni::blocking::Handle<Tray>> {
-        let tray = Tray {
-            icons: rasterize(SVG, &ICON_SIZES)?,
-            needs_attention: false,
-        };
-        // Keep listening if the bar starts after us or is restarted.
-        Ok(tray.assume_sni_available(true).spawn()?)
-    }
-
-    fn listen(handle: ksni::blocking::Handle<Tray>, receiver: mpsc::Receiver<Option<bool>>) {
-        while let Ok(Some(needs_attention)) = receiver.recv() {
-            handle.update(|tray| tray.needs_attention = needs_attention);
-        }
-        handle.shutdown().wait();
-    }
-
-    fn spawn(run: impl FnOnce(mpsc::Receiver<Option<bool>>) + Send + 'static) -> Result<Self> {
+    fn spawn(assume_available: bool) -> Result<Self> {
         let (updates, receiver) = mpsc::channel();
+        let (bridge, requests) = Bridge::channel();
+        let available = bridge.available.clone();
         let thread = thread::Builder::new()
             .name("whochats-tray".into())
-            .spawn(move || run(receiver))?;
+            .spawn(move || {
+                let result = (|| -> Result<()> {
+                    let tray = Tray {
+                        icons: rasterize(SVG, &ICON_SIZES)?,
+                        needs_attention: false,
+                        requests,
+                        available: available.clone(),
+                    };
+                    // A successful real watcher registration is a usable reopen path.
+                    // Merely exporting SNI on a bus without a host is not one.
+                    let handle = tray.assume_sni_available(assume_available).spawn()?;
+                    if !assume_available {
+                        // An offline callback racing registration must win.
+                        let _ =
+                            available.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire);
+                    }
+                    while let Ok(Some(needs_attention)) = receiver.recv() {
+                        handle.update(|tray| tray.needs_attention = needs_attention);
+                    }
+                    handle.shutdown().wait();
+                    Ok(())
+                })();
+                available.store(2, Ordering::Release);
+                if let Err(error) = result {
+                    eprintln!("Could not start Whochats tray: {error}");
+                }
+            })?;
         Ok(Self {
             updates,
             thread: Some(thread),
+            bridge,
         })
     }
 
@@ -98,6 +165,7 @@ impl Service {
         Unread {
             updates: self.updates.clone(),
             needs_attention: Cell::new(false),
+            bridge: self.bridge.clone(),
         }
     }
 }
@@ -114,6 +182,8 @@ impl Drop for Service {
 struct Tray {
     icons: Vec<ksni::Icon>,
     needs_attention: bool,
+    requests: mpsc::Sender<Request>,
+    available: Arc<AtomicU8>,
 }
 
 impl ksni::Tray for Tray {
@@ -127,6 +197,40 @@ impl ksni::Tray for Tray {
 
     fn category(&self) -> ksni::Category {
         ksni::Category::Communications
+    }
+
+    fn activate(&mut self, _: i32, _: i32) {
+        let _ = self.requests.send(Request::Open);
+    }
+
+    fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
+        vec![
+            ksni::menu::StandardItem {
+                label: "Open Whochats".into(),
+                activate: Box::new(|tray: &mut Self| {
+                    let _ = tray.requests.send(Request::Open);
+                }),
+                ..Default::default()
+            }
+            .into(),
+            ksni::MenuItem::Separator,
+            ksni::menu::StandardItem {
+                label: "Quit".into(),
+                activate: Box::new(|tray: &mut Self| {
+                    let _ = tray.requests.send(Request::Quit);
+                }),
+                ..Default::default()
+            }
+            .into(),
+        ]
+    }
+
+    fn watcher_online(&self) {
+        self.available.store(1, Ordering::Release);
+    }
+    fn watcher_offline(&self, _: ksni::OfflineReason) -> bool {
+        self.available.store(2, Ordering::Release);
+        true
     }
 
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
@@ -180,10 +284,53 @@ mod tests {
     use ksni::Tray as _;
 
     #[test]
+    fn tray_activation_menu_and_host_lifecycle_use_the_app_bridge() {
+        let (bridge, requests) = Bridge::channel();
+        let mut tray = Tray {
+            icons: Vec::new(),
+            needs_attention: false,
+            requests,
+            available: bridge.available.clone(),
+        };
+        tray.activate(0, 0);
+        let menu = tray.menu();
+        let ksni::MenuItem::Standard(open) = &menu[0] else {
+            panic!("Open menu item")
+        };
+        let ksni::MenuItem::Standard(quit) = &menu[2] else {
+            panic!("Quit menu item")
+        };
+        (open.activate)(&mut tray);
+        (quit.activate)(&mut tray);
+        assert_eq!(
+            bridge
+                .requests
+                .lock()
+                .unwrap()
+                .try_iter()
+                .collect::<Vec<_>>(),
+            vec![Request::Open, Request::Open, Request::Quit]
+        );
+        tray.watcher_online();
+        assert_eq!(bridge.available.load(Ordering::Acquire), 1);
+        assert!(tray.watcher_offline(ksni::OfflineReason::No));
+        // Registration completion cannot override a concurrent offline event.
+        assert!(
+            bridge
+                .available
+                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        );
+        assert_eq!(bridge.available.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
     fn embedded_icon_has_visible_pixels_at_every_advertised_size() {
         let tray = Tray {
             icons: rasterize(SVG, &ICON_SIZES).unwrap(),
             needs_attention: false,
+            requests: mpsc::channel().0,
+            available: Arc::new(AtomicU8::new(0)),
         };
         assert!(tray.icon_name().is_empty());
         for (icon, size) in tray.icon_pixmap().iter().zip(ICON_SIZES) {
@@ -207,6 +354,7 @@ mod tests {
         let unread = Unread {
             updates,
             needs_attention: Cell::new(false),
+            bridge: Bridge::channel().0,
         };
         let mut chats: Vec<Chat> = serde_json::from_value(serde_json::json!([
             {"id": "first", "unreadCount": 0},
@@ -216,6 +364,8 @@ mod tests {
         let mut tray = Tray {
             icons: Vec::new(),
             needs_attention: false,
+            requests: mpsc::channel().0,
+            available: Arc::new(AtomicU8::new(0)),
         };
         assert_eq!(tray.status(), ksni::Status::Active);
         unread.update(&chats);

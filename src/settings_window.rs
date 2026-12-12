@@ -58,6 +58,11 @@ pub fn init(cx: &mut App) {
     .detach();
 }
 
+pub(crate) fn is_settings_window(handle: AnyWindowHandle, cx: &App) -> bool {
+    cx.try_global::<Open>()
+        .is_some_and(|open| open.child == Some(handle))
+}
+
 pub fn open(parent: &mut Window, cx: &mut App) {
     if let Some(handle) = cx.global::<Open>().child {
         if handle

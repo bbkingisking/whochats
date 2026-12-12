@@ -1,6 +1,7 @@
 use crate::appearance::{BG, BORDER, MUTED, PANEL, Palette, TEXT};
 mod activity;
 mod chats;
+pub(crate) mod lifecycle;
 mod login;
 mod logo;
 mod messages;
@@ -95,7 +96,7 @@ pub struct ChatWindow {
     colors: Palette,
     draft_mailbox: whochats::drafts::Mailbox,
     tx: SyncSender<Command>,
-    rx: Receiver<Snapshot>,
+    rx: Option<Receiver<Snapshot>>,
     view: Snapshot,
     selection: Selection,
     submission: Submission,
@@ -127,12 +128,13 @@ pub struct ChatWindow {
     stickers: stickers::StickerUi,
     pending_photo: Option<whochats::stickers::ImageKey>,
     opening_login: Option<Task<()>>,
+    reauth_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
     login_window: Option<(
         WindowHandle<gpui_kit::component::Root>,
         Entity<login::LoginWindow>,
     )>,
     _events: Subscription,
-    _pump: Task<()>,
+    _pump: Option<Task<()>>,
 }
 impl ChatWindow {
     fn close_contact_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -253,7 +255,7 @@ impl ChatWindow {
             colors,
             draft_mailbox: connection.drafts,
             tx: connection.commands,
-            rx: connection.updates,
+            rx: Some(connection.updates),
             view: Snapshot::default(),
             selection: Selection::Initial,
             submission: Submission::Idle,
@@ -285,9 +287,10 @@ impl ChatWindow {
             stickers: stickers::StickerUi::default(),
             pending_photo: None,
             opening_login: None,
+            reauth_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             login_window: None,
             _events: events,
-            _pump: pump,
+            _pump: Some(pump),
         }
     }
     fn command(&mut self, command: Command) -> bool {
@@ -332,7 +335,12 @@ impl ChatWindow {
     fn drain(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut changed = false;
         loop {
-            match self.rx.try_recv() {
+            match self
+                .rx
+                .as_ref()
+                .expect("attached view owns receiver")
+                .try_recv()
+            {
                 Ok(snapshot) => {
                     self.apply(snapshot, window, cx);
                     changed = true;
@@ -373,11 +381,21 @@ impl ChatWindow {
                     login::Source::Reauthenticate {
                         commands: self.tx.clone(),
                         snapshot: snapshot.clone(),
+                        active: self.reauth_active.clone(),
                     },
                     cx,
                 );
+                let active = self.reauth_active.clone();
                 self.opening_login = Some(cx.spawn(async move |this, cx| {
                     let result = opening.await;
+                    if !active.load(std::sync::atomic::Ordering::Acquire) {
+                        if let Ok((handle, _)) = result {
+                            cx.update(|cx| {
+                                let _ = handle.update(cx, |_, window, _| window.remove_window());
+                            });
+                        }
+                        return;
+                    }
                     let _ = this.update(cx, |this, cx| {
                         this.opening_login = None;
                         match result {
@@ -433,38 +451,16 @@ impl ChatWindow {
         {
             self.submission = Submission::Idle;
         }
-        // A manual lookup can also resolve a previously lost response, after
-        // the immediate submission UI has ended. Clear only its matching draft.
-        for send in &snapshot.local.outbox {
-            let was_accepted = self
-                .view
-                .local
-                .outbox
-                .iter()
-                .any(|old| old.key == send.key && old.stage == SendStage::Accepted);
-            if send.stage == SendStage::Accepted
-                && !was_accepted
-                && !self.cleared_drafts.contains(&send.key)
-                && self
-                    .drafts
-                    .get(&send.thread)
-                    .is_some_and(|text| send.content.matches_text(text))
-            {
-                self.drafts.remove(&send.thread);
-                if matches!(&self.selection, Selection::Chat(id) if id == &send.thread) {
-                    self.input
-                        .update(cx, |input, cx| input.set_value("", window, cx));
-                }
-            }
-        }
-        for send in &snapshot.local.outbox {
-            if send.stage == SendStage::Accepted
-                && !self.cleared_drafts.contains(&send.key)
-                && let SendContent::Reply { draft, .. } = &send.content
-                && self.replies.get(&send.thread) == Some(draft)
-            {
-                self.replies.remove(&send.thread);
-            }
+        let cleared = lifecycle::settle_drafts(
+            &self.view,
+            &snapshot,
+            &mut self.drafts,
+            &mut self.replies,
+            &self.cleared_drafts,
+        );
+        if matches!(&self.selection, Selection::Chat(thread) if cleared.contains(thread)) {
+            self.input
+                .update(cx, |input, cx| input.set_value("", window, cx));
         }
         if let Selection::Chat(thread) = &self.selection {
             snapshot.retain_selection(thread, &self.view);

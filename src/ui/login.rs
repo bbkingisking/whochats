@@ -6,6 +6,7 @@ pub(super) enum Source {
     Reauthenticate {
         commands: SyncSender<Command>,
         snapshot: Snapshot,
+        active: std::sync::Arc<std::sync::atomic::AtomicBool>,
     },
 }
 
@@ -27,7 +28,9 @@ impl LoginWindow {
                 let tx = connection.commands.clone();
                 (Some(connection), tx, Snapshot::default())
             }
-            Source::Reauthenticate { commands, snapshot } => (None, commands, snapshot),
+            Source::Reauthenticate {
+                commands, snapshot, ..
+            } => (None, commands, snapshot),
         };
         let pump = connection.as_ref().map(|_| {
             cx.spawn_in(window, async move |this, cx| {
