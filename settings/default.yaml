@@ -1,0 +1,6 @@
+# Closing the main window: keep_running or quit.
+closing: keep_running
+# Base text size in pixels, from 11 through 20.
+font_size: 14
+# Follow the operating system, reduce motion, or allow motion: system/on/off.
+reduce_motion: system

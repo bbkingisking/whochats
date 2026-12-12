@@ -38,6 +38,8 @@ pub(crate) fn open(connection: Connection, cx: &mut gpui_kit::App) -> Task<Resul
     ]);
     cx.set_app_identity(crate::app::ID, crate::app::NAME);
     crate::appearance::init(cx);
+    crate::settings::init(cx);
+    crate::settings_window::init(cx);
     cx.on_window_closed(|cx, _| {
         if cx.windows().is_empty() {
             cx.quit();

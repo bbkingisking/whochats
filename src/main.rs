@@ -2,6 +2,8 @@ mod app;
 mod appearance;
 mod assets;
 mod fonts;
+mod settings;
+mod settings_window;
 #[cfg(target_os = "linux")]
 mod tray;
 mod ui;

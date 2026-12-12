@@ -16,6 +16,7 @@ pub(super) struct LoginWindow {
     view: Snapshot,
     fallback_image: Option<std::sync::Arc<RenderImage>>,
     _pump: Option<Task<()>>,
+    _preferences: Subscription,
     visual: Visual,
 }
 
@@ -50,6 +51,11 @@ impl LoginWindow {
             view: Snapshot::default(),
             fallback_image: None,
             _pump: pump,
+            _preferences: cx.observe_window_activation(window, |_, window, cx| {
+                if window.is_window_active() {
+                    crate::settings::reload(cx);
+                }
+            }),
             visual: Visual::default(),
         };
         view.set_snapshot(snapshot, cx);
@@ -146,6 +152,7 @@ impl LoginWindow {
 impl Render for LoginWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -154,6 +161,16 @@ impl Render for LoginWindow {
             .font(crate::fonts::ui_font(cx))
             .text_base()
             .child(self.login_panel(window, cx))
+            .child(
+                div().absolute().top_2().right_2().child(
+                    Button::new("login-settings")
+                        .ghost()
+                        .icon(gpui_kit::assets::IconName::Settings)
+                        .tooltip("Settings")
+                        .accessibility_label("Settings")
+                        .on_click(|_, window, cx| crate::settings_window::open(window, cx)),
+                ),
+            )
     }
 }
 impl LoginWindow {

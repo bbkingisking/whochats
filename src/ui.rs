@@ -115,6 +115,7 @@ pub struct ChatWindow {
     contact_search: Entity<InputState>,
     _search_events: Subscription,
     _chat_events: Subscription,
+    _preferences: Vec<Subscription>,
     activity: activity::Activity,
     rows: std::sync::Arc<Vec<Row>>,
     timezone: jiff::tz::TimeZone,
@@ -159,6 +160,23 @@ impl ChatWindow {
                 .submit_on_enter(true)
         });
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
+        let mut font_size = crate::settings::Settings::get(cx).font_size;
+        let preferences = vec![
+            cx.observe_global::<crate::settings::Preferences>(move |this, cx| {
+                let updated = crate::settings::Settings::get(cx).font_size;
+                if updated != font_size {
+                    font_size = updated;
+                    this.scroller
+                        .update(cx, |scroller, cx| scroller.remeasure(cx));
+                }
+                cx.notify();
+            }),
+            cx.observe_window_activation(window, |_, window, cx| {
+                if window.is_window_active() {
+                    crate::settings::reload(cx);
+                }
+            }),
+        ];
         let scroll_events = cx.observe(&scroller, |this, scroller, cx| {
             if !scroller.read(cx).is_scrolled_up() && this.new_messages.clear() {
                 cx.notify();
@@ -255,6 +273,7 @@ impl ChatWindow {
             contact_search,
             _search_events: search_events,
             _chat_events: chat_events,
+            _preferences: preferences,
             activity: activity::Activity::default(),
             rows: Default::default(),
             timezone,
@@ -1010,7 +1029,8 @@ impl ChatWindow {
                             .h(px(40.))
                             .text_color(rgb(TEXT))
                             .tooltip("Settings")
-                            .accessibility_label("Settings"),
+                            .accessibility_label("Settings")
+                            .on_click(|_, window, cx| crate::settings_window::open(window, cx)),
                     )
             })
             .child(toggle);
