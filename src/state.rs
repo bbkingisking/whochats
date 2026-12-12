@@ -72,7 +72,7 @@ pub enum SendContent {
         source_id: String,
         filename: String,
         local_path: Option<PathBuf>,
-        quality: wechat_core::media_types::VideoSendQuality,
+        quality: crate::model::VideoSendQuality,
     },
     Image {
         source_id: String,

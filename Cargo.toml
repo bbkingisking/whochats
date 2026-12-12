@@ -6,18 +6,14 @@ edition = "2024"
 [features]
 default = ["bundled-fonts"]
 bundled-fonts = []
-simulator = ["dep:wechat-simulator", "dep:axum", "dep:wechat-platform"]
+simulator = []
 x11 = ["gpui-kit/x11"]
 
 [dependencies]
-axum = { version = "0.8", optional = true }
-wechat-platform = { git = "https://github.com/thisnick/agent-wechat", rev = "d770a28272e854a60f7a673b5096e594aac84064", optional = true }
-wechat-simulator = { git = "https://github.com/thisnick/agent-wechat", rev = "d770a28272e854a60f7a673b5096e594aac84064", optional = true, default-features = false }
 rusqlite = { version = "0.32", features = ["bundled-sqlcipher-vendored-openssl"] }
-wechat-core = { git = "https://github.com/thisnick/agent-wechat", rev = "d770a28272e854a60f7a673b5096e594aac84064" }
-wechat-media = { git = "https://github.com/thisnick/agent-wechat", rev = "d770a28272e854a60f7a673b5096e594aac84064" }
-wechat-store = { git = "https://github.com/thisnick/agent-wechat", rev = "d770a28272e854a60f7a673b5096e594aac84064" }
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net"] }
+wechat-hub = { git = "https://github.com/thisnick/agent-wechat", tag = "v4.6.1" }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "multipart"] }
+tokio = { version = "1", features = ["rt", "sync", "time", "net"] }
 qrcodegen = "1.8"
 rqrr = "0.11"
 anyhow = "1"

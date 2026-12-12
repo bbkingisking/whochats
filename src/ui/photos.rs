@@ -370,9 +370,9 @@ impl ChatWindow {
                         .disabled(!ready)
                         .on_click(move |_, window, cx| {
                             let quality = if original.get() {
-                                wechat_core::media_types::VideoSendQuality::Original
+                                whochats::model::VideoSendQuality::Original
                             } else {
-                                wechat_core::media_types::VideoSendQuality::Normal
+                                whochats::model::VideoSendQuality::Normal
                             };
                             let _ = owner.update(cx, |this, cx| {
                                 if this.view.account.as_ref().is_none_or(|a| {

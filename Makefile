@@ -1,14 +1,17 @@
-.PHONY: install simulator loading-animation dummy
+.PHONY: install simulator simulator-tools loading-animation dummy
 
 install:
 	cargo build --release --locked --target-dir target
 	install -Dm755 target/release/whochats "$(HOME)/bin/whochats"
 
-simulator:
+simulator-tools:
+	cargo install --locked --git https://github.com/thisnick/agent-wechat --tag v4.6.1 --no-default-features --bin wx-dev --root "$(CURDIR)/target/simulator-tools" --target-dir "$(CURDIR)/target/simulator-build" wechat-simulator
+
+simulator: simulator-tools
 	test ! -L ./simulator
 	mkdir -p -m 700 ./simulator
 	chmod 700 ./simulator
-	WHOCHATS_SIMULATOR_DATA_DIR=./simulator cargo run --release --locked --features simulator
+	WHOCHATS_WX_DEV="$(CURDIR)/target/simulator-tools/bin/wx-dev" WHOCHATS_SIMULATOR_DATA_DIR=./simulator cargo run --release --locked --features simulator
 
 loading-animation:
 	cargo run --release --locked --example loading-animation

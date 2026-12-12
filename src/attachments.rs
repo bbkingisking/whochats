@@ -20,11 +20,56 @@ pub fn kind(path: &Path) -> Result<Kind> {
     ) {
         return Ok(Kind::Image);
     }
-    if wechat_media::inspect_video_reader(&mut file, metadata.len()).is_ok() {
-        ensure!(metadata.len() <= 512 * 1024 * 1024, "Video exceeds 512 MiB");
+    ensure!(metadata.len() <= 512 * 1024 * 1024, "Video exceeds 512 MiB");
+    if video_mime(path).is_ok() {
         return Ok(Kind::Video);
     }
     bail!("Choose a PNG, JPEG, WebP image or MP4 / MOV video")
+}
+
+/// Probe container and video stream together; the backend validates again on upload.
+pub fn video_mime(path: &Path) -> Result<&'static str> {
+    let metadata = std::fs::metadata(path).context("Cannot open video")?;
+    ensure!(metadata.is_file(), "Choose a video file");
+    ensure!(metadata.len() <= 512 * 1024 * 1024, "Video exceeds 512 MiB");
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=codec_type:format=format_name:format_tags=major_brand",
+            "-of",
+            "json",
+        ])
+        .arg("-i")
+        .arg(path)
+        .output()
+        .context("Cannot inspect video; FFprobe is required")?;
+    ensure!(output.status.success(), "Choose a valid MP4 or MOV video");
+    let probe: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    ensure!(
+        probe["streams"]
+            .as_array()
+            .is_some_and(|streams| streams.iter().any(|stream| stream["codec_type"] == "video")),
+        "Choose a video file"
+    );
+    let format = probe["format"]["format_name"].as_str().unwrap_or_default();
+    ensure!(
+        format.split(',').any(|name| matches!(name, "mov" | "mp4")),
+        "Choose an MP4 or MOV video"
+    );
+    Ok(
+        if probe["format"]["tags"]["major_brand"]
+            .as_str()
+            .is_some_and(|brand| brand.trim() == "qt")
+        {
+            "video/quicktime"
+        } else {
+            "video/mp4"
+        },
+    )
 }
 
 pub fn image_thumbnail(path: &Path) -> Result<image::Frame> {
@@ -150,7 +195,7 @@ mod tests {
             bytes.extend_from_slice(body);
         }
         std::fs::write(&video, bytes).unwrap();
-        assert_eq!(kind(&video).unwrap(), Kind::Video);
+        assert!(kind(&video).is_err());
         std::fs::write(&video, b"not media").unwrap();
         assert!(kind(&video).is_err());
         assert!(kind(directory.path()).is_err());

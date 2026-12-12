@@ -1,25 +1,42 @@
-//! Synchronous worker-facing adapter to the embedded asynchronous WeChat core.
+//! Synchronous HTTP adapter shared by the UI worker and media pool.
 use crate::{state::SendContent, stickers::StickerSource};
 mod error;
 pub use error::{Error, Result};
+use reqwest::{
+    Method,
+    blocking::{Client, RequestBuilder, Response, multipart},
+};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::{
-    future::Future,
-    io::{Cursor, Read},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
-use tokio::runtime::{Handle, Runtime};
-use wechat_core::{CatalogQuery, Core, StickerId, StickerPackId};
+use tokio::runtime::Runtime;
 
 #[cfg(feature = "simulator")]
 #[path = "simulator.rs"]
 mod simulator;
 
+#[derive(Clone, Default, serde::Serialize)]
+pub struct CatalogQuery {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
 pub fn has_code(error: &(dyn std::error::Error + 'static), code: &str) -> bool {
     let mut cause = Some(error);
     while let Some(error) = cause {
+        if let Some(Error::Api { code: actual, .. }) = error.downcast_ref::<Error>() {
+            return actual == code;
+        }
+        // Local validation errors and test doubles also carry machine codes.
         if error.to_string() == code {
             return true;
         }
@@ -28,12 +45,11 @@ pub fn has_code(error: &(dyn std::error::Error + 'static), code: &str) -> bool {
     false
 }
 
-/// The application owns the runtime until all UI workers have stopped.
+/// Retained by the worker until requests and local edits have drained.
 pub struct Engine {
     runtime: Runtime,
+    hub: Option<wechat_hub::Hub>,
     backend: Backend,
-    #[cfg(feature = "simulator")]
-    _simulator_lease: Option<std::fs::File>,
     #[cfg(feature = "simulator")]
     preview: Option<simulator::Session>,
 }
@@ -41,59 +57,84 @@ pub struct Engine {
 pub struct Backend {
     #[cfg(test)]
     stub: Option<Arc<TestStub>>,
-    core: Arc<Core>,
-    runtime: Handle,
+    connection: Arc<Connection>,
+}
+struct Connection {
+    client: Client,
+    endpoint: url::Url,
+    token: String,
+    server_id: String,
+    stopping: AtomicBool,
+}
+impl Connection {
+    fn request(&self, method: Method, parts: &[&str]) -> RequestBuilder {
+        let mut url = self.endpoint.clone();
+        url.path_segments_mut()
+            .expect("HTTP base URL")
+            .clear()
+            .extend(parts);
+        self.client.request(method, url).bearer_auth(&self.token)
+    }
 }
 impl Engine {
     pub fn open(path: &Path) -> Result<Self> {
-        Self::start(|| Ok(Core::new(Arc::new(wechat_store::Store::open(path)?), None)?))
-    }
-
-    fn start(create: impl FnOnce() -> Result<Arc<Core>>) -> Result<Self> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .thread_name("whochats-core")
-            .build()?;
-        let core = {
-            let _entered = runtime.enter();
-            create()?
-        };
-        {
-            let _entered = runtime.enter();
-            if let Err(error) = core.start_workers() {
-                runtime.block_on(core.shutdown_gracefully());
-                return Err(error.into());
-            }
-        }
-        let backend = Backend {
-            #[cfg(test)]
-            stub: None,
-            core,
-            runtime: runtime.handle().clone(),
-        };
+        let runtime = Self::runtime()?;
+        let hub = runtime.block_on(wechat_hub::start(wechat_hub::Options::new(path)))?;
+        let backend =
+            match Backend::connect(hub.address(), hub.token().into(), hub.server_id().into()) {
+                Ok(backend) => backend,
+                Err(error) => {
+                    if let Err(shutdown) = runtime.block_on(hub.shutdown()) {
+                        eprintln!(
+                            "Could not shut down backend after startup failure: {shutdown:#}"
+                        );
+                    }
+                    return Err(error);
+                }
+            };
         Ok(Self {
             runtime,
+            hub: Some(hub),
             backend,
-            #[cfg(feature = "simulator")]
-            _simulator_lease: None,
             #[cfg(feature = "simulator")]
             preview: None,
         })
     }
+    fn runtime() -> Result<Runtime> {
+        Ok(tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?)
+    }
     pub fn backend(&self) -> Backend {
         self.backend.clone()
+    }
+    pub fn shutdown(&mut self) -> Result<()> {
+        self.backend
+            .connection
+            .stopping
+            .store(true, Ordering::Release);
+        if let Some(hub) = self.hub.take() {
+            self.runtime.block_on(hub.shutdown())?;
+        }
+        #[cfg(feature = "simulator")]
+        if let Some(mut preview) = self.preview.take() {
+            preview.shutdown()?;
+        }
+        Ok(())
     }
 }
 impl Drop for Engine {
     fn drop(&mut self) {
-        self.runtime
-            .block_on(self.backend.core.shutdown_gracefully());
+        if let Err(error) = self.shutdown() {
+            eprintln!("Could not shut down WeChat backend: {error:#}");
+        }
     }
 }
 pub fn default_data_dir() -> Result<PathBuf> {
     Ok(crate::paths::data_dir()?.join("backend"))
 }
 
+#[cfg(test)]
 fn convert<T: DeserializeOwned>(value: impl serde::Serialize) -> Result<T> {
     Ok(serde_json::from_value(serde_json::to_value(value)?)?)
 }
@@ -108,59 +149,96 @@ macro_rules! test_reply {
     };
 }
 impl Backend {
-    pub(crate) fn cache_namespace(&self) -> &str {
-        &self.core.store.server_id
+    fn connect(address: std::net::SocketAddr, token: String, server_id: String) -> Result<Self> {
+        if !address.ip().is_loopback() {
+            return Err(Error::NonLoopback);
+        }
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(60))
+            .build()?;
+        Ok(Self {
+            #[cfg(test)]
+            stub: None,
+            connection: Arc::new(Connection {
+                client,
+                endpoint: url::Url::parse(&format!("http://{address}/"))
+                    .expect("socket address URL"),
+                token,
+                server_id,
+                stopping: AtomicBool::new(false),
+            }),
+        })
     }
-
+    pub(crate) fn cache_namespace(&self) -> &str {
+        &self.connection.server_id
+    }
     #[cfg(test)]
     pub(crate) fn stub(
         handler: impl Fn(&str, Value) -> anyhow::Result<Value> + Send + Sync + 'static,
     ) -> Self {
-        static ENGINE: std::sync::OnceLock<Engine> = std::sync::OnceLock::new();
-        let engine = ENGINE.get_or_init(|| {
-            let path = std::env::temp_dir().join(format!("whochats-stub-{}", uuid::Uuid::new_v4()));
-            Engine::open(&path).unwrap()
-        });
-        let mut backend = engine.backend();
+        let mut backend = Self::connect(
+            "127.0.0.1:1".parse().unwrap(),
+            "unused".into(),
+            "test".into(),
+        )
+        .unwrap();
         backend.stub = Some(Arc::new(handler));
         backend
     }
-    fn active(&self) -> Result<()> {
-        if self
-            .core
-            .stopping
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
+    fn request(&self, method: Method, parts: &[&str]) -> Result<RequestBuilder> {
+        if self.connection.stopping.load(Ordering::Acquire) {
             return Err(Error::ShuttingDown);
         }
-        Ok(())
+        Ok(self.connection.request(method, parts))
     }
-    fn run<T, E: Into<Error>>(
-        &self,
-        future: impl Future<Output = std::result::Result<T, E>>,
-    ) -> Result<T> {
-        self.active()?;
-        self.runtime.block_on(future).map_err(Into::into)
+    fn account(&self, method: Method, account: &str, parts: &[&str]) -> Result<RequestBuilder> {
+        let mut path = vec!["v1", "accounts", account];
+        path.extend_from_slice(parts);
+        self.request(method, &path)
+    }
+    fn response(request: RequestBuilder) -> Result<Response> {
+        let response = request.send()?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response);
+        }
+        let body: Value = response.json().map_err(|_| Error::InvalidErrorResponse {
+            status: status.as_u16(),
+        })?;
+        let code = body["error"]["code"]
+            .as_str()
+            .ok_or(Error::InvalidErrorResponse {
+                status: status.as_u16(),
+            })?;
+        Err(Error::Api {
+            status: status.as_u16(),
+            code: code.into(),
+        })
+    }
+    fn json<T: DeserializeOwned>(request: RequestBuilder) -> Result<T> {
+        Ok(Self::response(request)?.json()?)
+    }
+    fn bytes(request: RequestBuilder) -> Result<Vec<u8>> {
+        Ok(Self::response(request)?.bytes()?.to_vec())
+    }
+    fn discard(request: RequestBuilder) -> Result<()> {
+        // Consume small JSON receipts so the pooled connection can be reused.
+        Self::response(request)?.bytes()?;
+        Ok(())
     }
     pub fn accounts<T: DeserializeOwned>(&self) -> Result<T> {
         test_reply!(self, "accounts", json!({}));
-        self.active()?;
-        let _entered = self.runtime.enter();
-        let items = self
-            .core
-            .store
-            .accounts()?
-            .iter()
-            .map(|a| self.core.account_status(&a.id))
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        convert(json!({"items":items}))
+        Self::json(self.request(Method::GET, &["v1", "accounts"])?)
     }
     pub fn create_account(&self, id: &str) -> Result<()> {
         test_reply!(self, "create_account", json!({"id":id}));
-        self.active()?;
-        let _entered = self.runtime.enter();
-        self.core.create_account(id)?;
-        Ok(())
+        Self::discard(
+            self.request(Method::POST, &["v1", "accounts"])?
+                .json(&json!({"id":id})),
+        )
     }
     pub fn catalog<T: DeserializeOwned>(
         &self,
@@ -174,17 +252,17 @@ impl Backend {
             "catalog",
             json!({"account":account,"kind":kind,"subject":subject,"limit":query.limit,"cursor":query.cursor})
         );
-        let a = account.to_owned();
-        let subject = subject.map(str::to_owned);
-        convert(self.run(self.core.read(account, move |core| {
-            core.catalog_page(&a, kind, subject.as_deref(), &query)
-        }))?)
+        let path = match (kind, subject) {
+            ("threads", None) => vec!["threads"],
+            ("messages", Some(thread)) => vec!["threads", thread, "messages"],
+            ("messages", None) => vec!["messages"],
+            _ => return Err(Error::InvalidCatalog),
+        };
+        Self::json(self.account(Method::GET, account, &path)?.query(&query))
     }
     pub fn message<T: DeserializeOwned>(&self, account: &str, id: &str) -> Result<T> {
         test_reply!(self, "message", json!({"account":account,"id":id}));
-        let a = account.to_owned();
-        let id = id.to_owned();
-        convert(self.run(self.core.read(account, move |core| core.message(&a, &id)))?)
+        Self::json(self.account(Method::GET, account, &["messages", id])?)
     }
     pub fn events<T: DeserializeOwned>(
         &self,
@@ -197,47 +275,36 @@ impl Backend {
             "events",
             json!({"account":account,"after":after,"limit":limit})
         );
-        self.active()?;
-        let _entered = self.runtime.enter();
-        let items = match after {
-            Some(after) => self.core.store.events(account, after.parse()?, limit)?,
-            None => self.core.store.newest_events(account, limit)?,
+        let request = self
+            .account(Method::GET, account, &["events"])?
+            .query(&[("limit", limit)]);
+        let request = match after {
+            Some(cursor) => request.query(&[("after", cursor)]),
+            None => request.query(&[("newest", true)]),
         };
-        let next = items
-            .last()
-            .map(|e| e.cursor.clone())
-            .unwrap_or_else(|| after.unwrap_or("0").into());
-        convert(json!({"items":items,"nextCursor":next}))
+        Self::json(request)
     }
     pub fn operation<T: DeserializeOwned>(&self, account: &str, id: &str) -> Result<Option<T>> {
         test_reply!(self, "operation", json!({"account":account,"id":id}));
-        self.active()?;
-        let _entered = self.runtime.enter();
-        match self.core.store.operation(account, id) {
-            Ok(op) => Ok(Some(convert(op)?)),
+        match Self::json(self.account(Method::GET, account, &["account-operations", id])?) {
+            Ok(operation) => Ok(Some(operation)),
             Err(error)
-                if has_code(error.as_ref(), "operation_expired")
-                    || error
-                        .downcast_ref::<rusqlite::Error>()
-                        .is_some_and(|e| matches!(e, rusqlite::Error::QueryReturnedNoRows)) =>
+                if has_code(&error, "operation_expired") || has_code(&error, "not_found") =>
             {
                 Ok(None)
             }
-            Err(error) => Err(error.into()),
+            Err(error) => Err(error),
         }
     }
     pub fn cancel_login(&self, account: &str, id: &str) -> Result<()> {
         test_reply!(self, "cancel_login", json!({"account":account,"id":id}));
-        self.active()?;
-        let _entered = self.runtime.enter();
-        self.core.cancel_operation(account, id)?;
-        Ok(())
+        Self::discard(self.account(Method::DELETE, account, &["account-operations", id])?)
     }
     pub fn login<T: DeserializeOwned>(&self, account: &str, qr: bool, key: &str) -> Result<T> {
         test_reply!(self, "login", json!({"account":account,"qr":qr,"key":key}));
-        let request = serde_json::from_value(json!({"strategy":if qr {"qr"} else {"auto"},
-            "qrRefresh":{"mode":"manual","maxRefreshes":0},"timeoutSeconds":300}))?;
-        convert(self.run(self.core.login_keyed(account, request, Some(key)))?)
+        Self::json(self.account(Method::POST, account, &["auth", "login"])?
+            .header("Idempotency-Key", key)
+            .json(&json!({"strategy":if qr {"qr"} else {"auto"}, "qrRefresh":{"mode":"manual","maxRefreshes":0},"timeoutSeconds":300})))
     }
     pub fn qr(&self, account: &str, id: &str, generation: Option<u64>) -> Result<Vec<u8>> {
         test_reply!(
@@ -245,24 +312,11 @@ impl Backend {
             "qr",
             json!({"account":account,"id":id,"generation":generation})
         );
-        self.active()?;
-        // Login owns the account gate until the phone responds. Challenge reads
-        // must remain available during that wait. Refresh is manual: each new
-        // request has its own operation ID, and generations are checked on both
-        // sides of the read to reject a superseded challenge.
-        let check_generation = || -> Result<()> {
-            if let Some(expected) = generation
-                && self.core.store.operation(account, id)?.result["qrGeneration"].as_u64()
-                    != Some(expected)
-            {
-                return Err(Error::LoginChallengeSuperseded);
-            }
-            Ok(())
-        };
-        check_generation()?;
-        let bytes = self.core.qr(account, id)?;
-        check_generation()?;
-        Ok(bytes)
+        let mut request = self.account(Method::GET, account, &["account-operations", id, "qr"])?;
+        if let Some(generation) = generation {
+            request = request.query(&[("generation", generation)]);
+        }
+        Self::bytes(request)
     }
     pub fn mark_read(&self, account: &str, thread: &str, version: &str) -> Result<()> {
         test_reply!(
@@ -270,8 +324,10 @@ impl Backend {
             "mark_read",
             json!({"account":account,"thread":thread,"version":version})
         );
-        self.run(self.core.mark_thread_read(account, thread, version))?;
-        Ok(())
+        Self::discard(
+            self.account(Method::POST, account, &["threads", thread, "read-state"])?
+                .json(&json!({"expectedVersion":version})),
+        )
     }
     pub fn send(
         &self,
@@ -291,77 +347,44 @@ impl Backend {
         {
             return Err(Error::InvalidSendKey);
         }
-        self.run(async {
-            match content {
-                SendContent::Text { text } => Ok::<_, Error>(serde_json::to_value(
-                    self.core.send_text(account, key, thread, text).await?,
-                )?),
-                SendContent::Reply { text, draft } => {
-                    let reference = wechat_core::QuoteSendReference {
-                        message_id: draft.reference.message_id.clone(),
-                        server_id: draft.reference.server_id.clone(),
-                    };
-                    Ok(serde_json::to_value(
-                        self.core
-                            .send_quoted_text(account, key, thread, text, reference)
-                            .await?,
-                    )?)
-                }
-                SendContent::Sticker { .. } => {
-                    let request = serde_json::from_value(content.body(thread))?;
-                    let stickers = self.core.stickers(account)?;
-                    Ok(serde_json::to_value(stickers.send(key, request).await?)?)
-                }
-                SendContent::Image { .. } | SendContent::Video { .. } => {
-                    let request = serde_json::from_value(content.body(thread))?;
-                    Ok(serde_json::to_value(
-                        self.core.send_media(account, key, request)?,
-                    )?)
-                }
-            }
-        })
+        Self::json(
+            self.account(Method::POST, account, &["sends"])?
+                .header("Idempotency-Key", key)
+                .json(&content.body(thread)),
+        )
     }
     pub fn send_by_key<T: DeserializeOwned>(&self, account: &str, key: &str) -> Result<T> {
         test_reply!(self, "send_by_key", json!({"account":account,"key":key}));
-        self.active()?;
-        let _entered = self.runtime.enter();
-        match self.core.store.send_by_key(account, key) {
-            Ok(send) => convert(send),
-            Err(error)
-                if error
-                    .downcast_ref::<rusqlite::Error>()
-                    .is_some_and(|e| matches!(e, rusqlite::Error::QueryReturnedNoRows)) =>
-            {
-                convert(self.core.media(account).job_by_key(key)?)
-            }
-            Err(error) => Err(error.into()),
-        }
+        Self::json(
+            self.account(Method::GET, account, &["sends", "by-idempotency-key"])?
+                .query(&[("key", key)]),
+        )
     }
     pub fn job<T: DeserializeOwned>(&self, account: &str, id: &str) -> Result<T> {
         test_reply!(self, "job", json!({"account":account,"id":id}));
-        self.active()?;
-        let _entered = self.runtime.enter();
-        convert(self.core.media(account).job(id)?)
+        Self::json(self.account(Method::GET, account, &["media-jobs", id])?)
     }
-    pub fn upload_video(&self, account: &str, path: &std::path::Path) -> Result<Value> {
+    pub fn upload_video(&self, account: &str, path: &Path) -> Result<Value> {
         test_reply!(self, "upload_video", json!({"account":account,"path":path}));
-        let mut file = std::fs::File::open(path).map_err(|source| Error::OpenVideo {
-            path: path.into(),
-            source,
-        })?;
-        if !file.metadata()?.is_file() {
-            return Err(Error::NotVideoFile);
-        }
+        let mime = crate::attachments::video_mime(path).map_err(Error::InvalidVideo)?;
+        let file = std::fs::File::open(path)?;
         let length = file.metadata()?.len();
-        if length > 512 * 1024 * 1024 {
-            return Err(Error::VideoTooLarge);
-        }
-        let mime =
-            wechat_media::inspect_video_reader(&mut file, length).map_err(Error::InvalidVideo)?;
-        use std::io::{Seek, SeekFrom};
-        file.seek(SeekFrom::Start(0))?;
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        convert(self.run(self.core.media(account).upload(&name, mime, file))?)
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let part = multipart::Part::reader_with_length(file, length)
+            .file_name(name)
+            .mime_str(mime)?;
+        self.upload(account, part)
+    }
+    fn upload(&self, account: &str, part: multipart::Part) -> Result<Value> {
+        Self::json(
+            self.account(Method::POST, account, &["uploads"])?
+                .timeout(Duration::from_secs(300))
+                .multipart(multipart::Form::new().part("file", part)),
+        )
     }
     pub fn upload_image(&self, account: &str, bytes: Vec<u8>, mime: &str) -> Result<Value> {
         test_reply!(
@@ -369,17 +392,16 @@ impl Backend {
             "upload_image",
             json!({"account":account,"bytes":bytes,"mime":mime})
         );
-        convert(
-            self.run(
-                self.core
-                    .media(account)
-                    .upload("photo", mime, Cursor::new(bytes)),
-            )?,
+        self.upload(
+            account,
+            multipart::Part::bytes(bytes)
+                .file_name("photo")
+                .mime_str(mime)?,
         )
     }
     pub fn collections<T: DeserializeOwned>(&self, account: &str) -> Result<T> {
         test_reply!(self, "collections", json!({"account":account}));
-        self.run(async { convert(self.core.stickers(account)?.collections().await?) })
+        Self::json(self.account(Method::GET, account, &["sticker-collections"])?)
     }
     pub fn sticker_items<T: DeserializeOwned>(
         &self,
@@ -391,39 +413,22 @@ impl Backend {
             "sticker_items",
             json!({"account":account,"pack":pack})
         );
-        self.run(async {
-            let stickers = self.core.stickers(account)?;
-            match pack {
-                Some(pack) => convert(stickers.items(&StickerPackId::parse(pack)?, "en").await?),
-                None => convert(stickers.list().await?),
-            }
-        })
+        let path = match pack {
+            Some(pack) => vec!["sticker-packs", pack, "stickers"],
+            None => vec!["custom-stickers"],
+        };
+        Self::json(self.account(Method::GET, account, &path)?)
     }
     pub fn sticker<T: DeserializeOwned>(&self, account: &str, source: &StickerSource) -> Result<T> {
         test_reply!(self, "sticker", json!({"account":account,"source":source}));
-        self.run(async {
-            let stickers = self.core.stickers(account)?;
-            match source {
-                StickerSource::Saved { sticker_id } => {
-                    convert(stickers.get(&StickerId::parse(sticker_id)?).await?)
-                }
-                StickerSource::Pack {
-                    pack_id,
-                    sticker_id,
-                } => {
-                    let items = stickers
-                        .items(&StickerPackId::parse(pack_id)?, "en")
-                        .await?;
-                    convert(
-                        items
-                            .items
-                            .into_iter()
-                            .find(|i| i.id == *sticker_id)
-                            .ok_or(Error::StickerNotFound)?,
-                    )
-                }
-            }
-        })
+        let path = match source {
+            StickerSource::Saved { sticker_id } => vec!["custom-stickers", sticker_id],
+            StickerSource::Pack {
+                pack_id,
+                sticker_id,
+            } => vec!["sticker-packs", pack_id, "stickers", sticker_id],
+        };
+        Self::json(self.account(Method::GET, account, &path)?)
     }
     pub fn download_sticker(&self, account: &str, source: &StickerSource) -> Result<Value> {
         test_reply!(
@@ -431,30 +436,21 @@ impl Backend {
             "download_sticker",
             json!({"account":account,"source":source})
         );
-        self.run(async {
-            let stickers = self.core.stickers(account)?;
-            let key = uuid::Uuid::new_v4().to_string();
-            let job = match source {
-                StickerSource::Saved { sticker_id } => {
-                    stickers
-                        .acquire(&key, &StickerId::parse(sticker_id)?)
-                        .await?
-                }
-                StickerSource::Pack {
-                    pack_id,
-                    sticker_id,
-                } => {
-                    stickers
-                        .acquire_pack(
-                            &key,
-                            &StickerPackId::parse(pack_id)?,
-                            Some(&StickerId::parse(sticker_id)?),
-                        )
-                        .await?
-                }
-            };
-            Ok::<_, Error>(serde_json::to_value(job)?)
-        })
+        let body = match source {
+            StickerSource::Saved { sticker_id } => json!({"stickerId":sticker_id}),
+            StickerSource::Pack {
+                pack_id,
+                sticker_id,
+            } => json!({"packId":pack_id,"stickerId":sticker_id}),
+        };
+        self.acquire_sticker(account, body)
+    }
+    fn acquire_sticker(&self, account: &str, body: Value) -> Result<Value> {
+        Self::json(
+            self.account(Method::POST, account, &["sticker-downloads"])?
+                .header("Idempotency-Key", uuid::Uuid::new_v4().to_string())
+                .json(&body),
+        )
     }
     pub fn download_preview(&self, account: &str, asset: &str) -> Result<Value> {
         test_reply!(
@@ -462,24 +458,15 @@ impl Backend {
             "download_preview",
             json!({"account":account,"asset":asset})
         );
-        self.run(async {
-            Ok::<_, Error>(serde_json::to_value(
-                self.core
-                    .stickers(account)?
-                    .acquire_preview(&uuid::Uuid::new_v4().to_string(), asset)
-                    .await?,
-            )?)
-        })
+        self.acquire_sticker(account, json!({"assetId":asset}))
     }
     pub fn media_asset<T: DeserializeOwned>(&self, account: &str, id: &str) -> Result<T> {
         test_reply!(self, "media_asset", json!({"account":account,"id":id}));
-        convert(self.run(self.core.media(account).asset(id))?)
+        Self::json(self.account(Method::GET, account, &["media", id])?)
     }
     pub fn message_media<T: DeserializeOwned>(&self, account: &str, id: &str) -> Result<T> {
         test_reply!(self, "message_media", json!({"account":account,"id":id}));
-        let rows = self.run(self.core.media(account).assets(vec![id.to_owned()]))?;
-        let (_, assets) = rows.into_iter().next().ok_or(Error::MissingMessageMedia)?;
-        convert(json!({"items":assets?}))
+        Self::json(self.account(Method::GET, account, &["messages", id, "media"])?)
     }
     pub fn download_message_media(&self, account: &str, id: &str, quality: &str) -> Result<Value> {
         test_reply!(
@@ -487,38 +474,41 @@ impl Backend {
             "download_message_media",
             json!({"account":account,"id":id,"quality":quality})
         );
-        let request = serde_json::from_value(json!({"messageId":id,"quality":quality}))?;
-        convert(self.run(self.core.media(account).transfer(request))?)
+        Self::json(
+            self.account(Method::POST, account, &["messages", id, "media-transfers"])?
+                .json(&json!({"messageId":id,"quality":quality})),
+        )
     }
     pub fn avatar(&self, account: &str, id: &str) -> Result<Vec<u8>> {
         test_reply!(self, "avatar", json!({"account":account,"id":id}));
-        self.run(async {
-            let contacts = self.core.contact_account(account);
-            match contacts.avatar(id).await {
-                Ok(cached) => return Ok::<_, Error>(cached.bytes),
-                Err(error) if has_code(error.as_ref(), "requested bytes are not cached") => {}
-                Err(error) => return Err(error.into()),
-            }
-            // Reading an avatar only consults the profile cache. Populate it through
-            // the normal metadata operation before asking the reader again.
-            let operation = contacts.refresh_avatar(id.to_owned(), None)?;
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-            loop {
-                let current =
-                    serde_json::to_value(self.core.store.operation(account, &operation.id)?)?;
-                match current["state"].as_str() {
-                    Some("succeeded") => return Ok(contacts.avatar(id).await?.bytes),
-                    Some("failed" | "expired" | "rejected" | "cancelled" | "needs_login") => {
-                        return Err(Error::AvatarRefresh(current["result"].clone()));
-                    }
-                    _ => {}
+        let read = || Self::bytes(self.account(Method::GET, account, &["avatars", id])?);
+        match read() {
+            Ok(bytes) => return Ok(bytes),
+            Err(error) if has_code(&error, "media_not_cached") => {}
+            Err(error) => return Err(error),
+        }
+        let operation: Value = Self::json(
+            self.account(Method::POST, account, &["avatars", id, "refresh"])?
+                .json(&json!({})),
+        )?;
+        let operation_id = operation["id"].as_str().ok_or(Error::MissingOperationId)?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let current: Value = self
+                .operation(account, operation_id)?
+                .ok_or(Error::AvatarRefresh(json!({"code":"operation_expired"})))?;
+            match current["state"].as_str() {
+                Some("succeeded") => return read(),
+                Some("failed" | "expired" | "rejected" | "cancelled" | "needs_login") => {
+                    return Err(Error::AvatarRefresh(current["result"].clone()));
                 }
-                if std::time::Instant::now() >= deadline {
-                    return Err(Error::AvatarTimeout);
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                _ => {}
             }
-        })
+            if Instant::now() >= deadline {
+                return Err(Error::AvatarTimeout);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
     pub fn copy_media(&self, account: &str, id: &str, mut file: std::fs::File) -> Result<()> {
         #[cfg(test)]
@@ -527,15 +517,12 @@ impl Backend {
             file.write_all(&self.media_content(account, id, false)?)?;
             return Ok(());
         }
-        self.run(async {
-            let (mut content, _) = self.core.media(account).content(id, |_, _| None).await?;
-            tokio::task::spawn_blocking(move || {
-                std::io::copy(&mut content.body, &mut file)?;
-                Ok::<_, std::io::Error>(())
-            })
-            .await??;
-            Ok::<_, Error>(())
-        })
+        let mut response = Self::response(
+            self.account(Method::GET, account, &["media", id, "content"])?
+                .timeout(Duration::from_secs(300)),
+        )?;
+        std::io::copy(&mut response, &mut file)?;
+        Ok(())
     }
     pub fn media_content(&self, account: &str, id: &str, preview: bool) -> Result<Vec<u8>> {
         test_reply!(
@@ -543,196 +530,17 @@ impl Backend {
             "media_content",
             json!({"account":account,"id":id,"preview":preview})
         );
-        self.run(async {
-            let media = self.core.media(account);
-            if preview {
-                return Ok::<_, Error>(media.preview(id).await?.0.bytes);
-            }
-            let (mut content, _) = media.content(id, |_, _| None).await?;
-            tokio::task::spawn_blocking(move || {
-                let mut bytes = Vec::new();
-                content.body.read_to_end(&mut bytes)?;
-                Ok::<_, std::io::Error>(bytes)
-            })
-            .await?
-            .map_err(Error::Io)
-        })
+        Self::bytes(
+            self.account(Method::GET, account, &["media", id, "content"])?
+                .timeout(Duration::from_secs(300))
+                .query(&[(
+                    "representation",
+                    if preview { "preview" } else { "original" },
+                )]),
+        )
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn invalid_send_keys_are_rejected_before_accessing_an_account() {
-        let directory = tempfile::tempdir().unwrap();
-        let engine = Engine::open(&directory.path().join("backend")).unwrap();
-        let backend = engine.backend();
-        let content = SendContent::Text {
-            text: "hello".into(),
-        };
-        for key in [String::new(), "x".repeat(201), "bad\nkey".into()] {
-            assert!(matches!(
-                backend.send("missing", "thread", &content, &key),
-                Err(Error::InvalidSendKey)
-            ));
-        }
-        let accounts: Value = backend.accounts().unwrap();
-        assert_eq!(accounts["items"], json!([]));
-    }
-
-    #[test]
-    fn upstream_error_codes_survive_typed_worker_wrapping() {
-        let source = anyhow::anyhow!("event_cursor_expired").context("Could not read events");
-        let error = crate::worker::Error::from(Error::Upstream(source));
-        assert!(has_code(&error, "event_cursor_expired"));
-        assert!(!has_code(&error, "pagination_cursor_expired"));
-    }
-
-    #[test]
-    fn embedded_engine_preserves_registry_and_exclusive_ownership_without_http_credentials() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("backend");
-        let cache_namespace;
-        {
-            let engine = Engine::open(&path).unwrap();
-            let backend = engine.backend();
-            cache_namespace = backend.cache_namespace().to_owned();
-            let other = Engine::open(&directory.path().join("other-backend")).unwrap();
-            assert_ne!(other.backend().cache_namespace(), cache_namespace);
-            let accounts: Value = backend.accounts().unwrap();
-            assert_eq!(accounts["items"], json!([]));
-            backend.create_account("fixture").unwrap();
-            let accounts: Value = backend.accounts().unwrap();
-            assert_eq!(accounts["items"][0]["id"], "fixture");
-            assert_eq!(accounts["items"][0]["authenticated"], false);
-            assert!(!path.join("api-token").exists());
-            assert!(Engine::open(&path).is_err());
-            assert!(
-                backend
-                    .operation::<Value>("fixture", "missing")
-                    .unwrap()
-                    .is_none()
-            );
-        }
-        let engine = Engine::open(&path).unwrap();
-        assert_eq!(engine.backend().cache_namespace(), cache_namespace);
-        let accounts: Value = engine.backend().accounts().unwrap();
-        assert_eq!(accounts["items"].as_array().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn qr_generation_is_checked_before_reading_challenge_bytes() {
-        let directory = tempfile::tempdir().unwrap();
-        let engine = Engine::open(&directory.path().join("backend")).unwrap();
-        let backend = engine.backend();
-        backend.create_account("fixture").unwrap();
-        backend
-            .core
-            .store
-            .save_operation(&wechat_store::Operation {
-                id: "login".into(),
-                account_id: "fixture".into(),
-                kind: "login".into(),
-                state: "awaiting_scan".into(),
-                result: json!({"qrGeneration":2}),
-                created_at: "2026-12-01T10:00:00Z".into(),
-                updated_at: "2026-12-01T10:00:00Z".into(),
-            })
-            .unwrap();
-        let error = backend.qr("fixture", "login", Some(1)).unwrap_err();
-        assert!(matches!(error, Error::LoginChallengeSuperseded));
-    }
-
-    #[test]
-    fn qr_remains_readable_while_login_holds_the_account_gate() {
-        let directory = tempfile::tempdir().unwrap();
-        let engine = Engine::open(&directory.path().join("backend")).unwrap();
-        let backend = engine.backend();
-        backend.create_account("fixture").unwrap();
-        backend
-            .core
-            .store
-            .save_operation(&wechat_store::Operation {
-                id: "login".into(),
-                account_id: "fixture".into(),
-                kind: "login".into(),
-                state: "awaiting_scan".into(),
-                result: json!({"qrGeneration":1}),
-                created_at: "2026-12-01T10:00:00Z".into(),
-                updated_at: "2026-12-01T10:00:00Z".into(),
-            })
-            .unwrap();
-        let guard = engine
-            .runtime
-            .block_on(backend.core.lock_account("fixture"))
-            .unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let reader = std::thread::spawn(move || {
-            let _ = tx.send(backend.qr("fixture", "login", Some(1)));
-        });
-        let result = rx.recv_timeout(std::time::Duration::from_secs(2));
-        drop(guard);
-        reader.join().unwrap();
-        let error = result.expect("QR read blocked behind login").unwrap_err();
-        assert!(has_code(&error, "login_challenge_unavailable"));
-    }
-
-    #[test]
-    fn video_upload_validates_container_and_streams_into_owned_store() {
-        let directory = tempfile::tempdir().unwrap();
-        let engine = Engine::open(&directory.path().join("backend")).unwrap();
-        let backend = engine.backend();
-        backend.create_account("fixture").unwrap();
-        let path = directory.path().join("movie.mp4");
-        std::fs::write(&path, b"invalid").unwrap();
-        assert!(backend.upload_video("fixture", &path).is_err());
-        let mut bytes = Vec::new();
-        for (kind, body) in [
-            (b"ftyp", b"isom\0\0\0\0".as_slice()),
-            (b"moov", b"metadata".as_slice()),
-            (b"mdat", b"media".as_slice()),
-        ] {
-            bytes.extend_from_slice(&((body.len() + 8) as u32).to_be_bytes());
-            bytes.extend_from_slice(kind);
-            bytes.extend_from_slice(body);
-        }
-        std::fs::write(&path, &bytes).unwrap();
-        let source = backend.upload_video("fixture", &path).unwrap();
-        assert!(source["id"].as_str().is_some_and(|id| !id.is_empty()));
-        assert_eq!(source["mediaType"], "video/mp4");
-        assert!(
-            backend
-                .core
-                .store
-                .queued_sends("fixture")
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn image_upload_is_staged_directly_in_the_owned_store() {
-        let directory = tempfile::tempdir().unwrap();
-        let engine = Engine::open(&directory.path().join("backend")).unwrap();
-        let backend = engine.backend();
-        backend.create_account("fixture").unwrap();
-        let mut bytes = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::new_rgb8(2, 2)
-            .write_to(&mut bytes, image::ImageFormat::Png)
-            .unwrap();
-        let source = backend
-            .upload_image("fixture", bytes.into_inner(), "image/png")
-            .unwrap();
-        assert!(source["id"].as_str().is_some_and(|id| !id.is_empty()));
-        assert!(
-            backend
-                .core
-                .store
-                .queued_sends("fixture")
-                .unwrap()
-                .is_empty()
-        );
-    }
-}
+#[path = "backend/tests.rs"]
+mod tests;

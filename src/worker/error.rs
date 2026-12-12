@@ -54,7 +54,7 @@ pub enum Error {
     PhotoTooLarge,
     #[error("Choose a PNG, JPEG, or WebP photo")]
     UnsupportedImage,
-    #[error(transparent)]
+    #[error("{0}")]
     Backend(#[from] crate::backend::Error),
     #[error("Client state failed: {0}")]
     State(#[from] anyhow::Error),

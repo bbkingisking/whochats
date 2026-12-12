@@ -156,7 +156,7 @@ impl Worker {
         &mut self,
         thread: String,
         path: PathBuf,
-        quality: wechat_core::media_types::VideoSendQuality,
+        quality: crate::model::VideoSendQuality,
         key: String,
     ) -> Result<()> {
         let account = self.view.account.clone().ok_or(Error::NoAccount)?;

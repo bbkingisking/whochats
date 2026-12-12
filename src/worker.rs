@@ -2,7 +2,7 @@
 //! reads may reconnect, but sends are submitted once and recovered by key.
 use crate::stickers::{self, ImageKey, ImageLoad, Library, Pixels, StickerDraft};
 use crate::{
-    backend::Backend,
+    backend::{Backend, CatalogQuery},
     model::{Account, Chat, Message, Page, merge_messages, send_outcome},
     state::{ClientState, SendContent, SendStage},
 };
@@ -23,7 +23,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use wechat_core::CatalogQuery;
 
 pub enum Command {
     RetrySend {
@@ -33,7 +32,7 @@ pub enum Command {
     SendVideo {
         thread: String,
         path: PathBuf,
-        quality: wechat_core::media_types::VideoSendQuality,
+        quality: crate::model::VideoSendQuality,
         key: String,
     },
     SendImage {
@@ -487,7 +486,6 @@ impl Worker {
                 CatalogQuery {
                     limit: Some(200),
                     cursor,
-                    ..Default::default()
                 },
             )?;
             items.extend(page.items);
@@ -583,7 +581,6 @@ impl Worker {
                     CatalogQuery {
                         limit: Some(50),
                         cursor: Some(next_cursor),
-                        ..Default::default()
                     },
                 )?;
                 cursor = older.next_cursor;
@@ -772,7 +769,6 @@ impl Worker {
                     CatalogQuery {
                         limit: Some(50),
                         cursor: Some(cursor.clone()),
-                        ..Default::default()
                     },
                 ) {
                     Ok(page) => page,

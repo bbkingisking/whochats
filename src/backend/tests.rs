@@ -1,0 +1,337 @@
+use super::*;
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
+};
+
+// A real TCP peer checks the transport boundary without depending on backend internals.
+fn peer(
+    replies: Vec<(&'static str, &'static str)>,
+) -> (Backend, std::thread::JoinHandle<Vec<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let backend = Backend::connect(
+        listener.local_addr().unwrap(),
+        "test-secret".into(),
+        "test-server".into(),
+    )
+    .unwrap();
+    let thread = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        for (status, body) in replies {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut request = String::new();
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+                request.push_str(&line);
+            }
+            let mut body_bytes = vec![0; length];
+            reader.read_exact(&mut body_bytes).unwrap();
+            request.push_str(&String::from_utf8_lossy(&body_bytes));
+            requests.push(request);
+            write!(reader.get_mut(), "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+        requests
+    });
+    (backend, thread)
+}
+
+#[test]
+fn event_queries_preserve_newest_and_opaque_resume_cursors() {
+    let (backend, peer) = peer(vec![("200 OK", r#"{"items":[],"nextCursor":"42"}"#); 2]);
+    let _: Value = backend.events("account", None, 100).unwrap();
+    let _: Value = backend.events("account", Some("42"), 50).unwrap();
+    let requests = peer.join().unwrap();
+    assert!(requests[0].starts_with("GET /v1/accounts/account/events?limit=100&newest=true "));
+    assert!(requests[1].starts_with("GET /v1/accounts/account/events?limit=50&after=42 "));
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.contains("authorization: Bearer test-secret\r\n"))
+    );
+}
+
+#[test]
+fn qr_generation_and_api_errors_survive_worker_wrapping() {
+    let (backend, peer) = peer(vec![(
+        "409 Conflict",
+        r#"{"error":{"code":"login_challenge_superseded"}}"#,
+    )]);
+    let error =
+        crate::worker::Error::from(backend.qr("account", "operation", Some(7)).unwrap_err());
+    assert!(has_code(&error, "login_challenge_superseded"));
+    assert!(!has_code(&error, "event_cursor_expired"));
+    assert!(
+        peer.join().unwrap()[0]
+            .starts_with("GET /v1/accounts/account/account-operations/operation/qr?generation=7 ")
+    );
+}
+
+#[test]
+fn sends_and_recovery_use_the_same_key_and_json_contract() {
+    let (backend, peer) = peer(vec![
+        ("202 Accepted", r#"{"id":"send","state":"accepted"}"#),
+        ("200 OK", r#"{"id":"send","state":"accepted"}"#),
+    ]);
+    backend
+        .send(
+            "account",
+            "thread",
+            &SendContent::Text {
+                text: "hello".into(),
+            },
+            "key + &",
+        )
+        .unwrap();
+    let _: Value = backend.send_by_key("account", "key + &").unwrap();
+    let requests = peer.join().unwrap();
+    assert!(requests[0].starts_with("POST /v1/accounts/account/sends "));
+    assert!(requests[0].contains("idempotency-key: key + &\r\n"));
+    assert!(requests[0].contains(r#""text":"hello""#));
+    assert!(
+        requests[1]
+            .starts_with("GET /v1/accounts/account/sends/by-idempotency-key?key=key+%2B+%26 ")
+    );
+}
+
+#[test]
+fn paths_and_pagination_do_not_interpolate_ids_or_cursors() {
+    let (backend, peer) = peer(vec![("200 OK", r#"{"items":[]}"#)]);
+    let _: Value = backend
+        .catalog(
+            "account",
+            "messages",
+            Some("thread/with?punctuation#"),
+            CatalogQuery {
+                limit: Some(50),
+                cursor: Some("opaque&cursor=1".into()),
+            },
+        )
+        .unwrap();
+    assert!(peer.join().unwrap()[0].starts_with("GET /v1/accounts/account/threads/thread%2Fwith%3Fpunctuation%23/messages?limit=50&cursor=opaque%26cursor%3D1 "));
+}
+
+#[test]
+fn redirects_are_not_followed() {
+    let (backend, peer) = peer(vec![(
+        "302 Found",
+        r#"{"error":{"code":"unexpected_redirect"}}"#,
+    )]);
+    assert!(has_code(
+        &backend.accounts::<Value>().unwrap_err(),
+        "unexpected_redirect"
+    ));
+    peer.join().unwrap();
+}
+
+#[test]
+fn embedded_hub_releases_its_directory_and_rejects_stale_handles() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("backend");
+    let mut engine = Engine::open(&path).unwrap();
+    let backend = engine.backend();
+    let namespace = backend.cache_namespace().to_owned();
+    let accounts: Value = backend.accounts().unwrap();
+    assert_eq!(accounts["items"], json!([]));
+    backend.create_account("fixture").unwrap();
+    assert!(Engine::open(&path).is_err());
+    assert!(
+        backend
+            .operation::<Value>("fixture", "missing")
+            .unwrap()
+            .is_none()
+    );
+    for key in [String::new(), "x".repeat(201), "bad\nkey".into()] {
+        assert!(matches!(
+            backend.send(
+                "missing",
+                "thread",
+                &SendContent::Text {
+                    text: "hello".into()
+                },
+                &key
+            ),
+            Err(Error::InvalidSendKey)
+        ));
+    }
+    engine.shutdown().unwrap();
+    assert!(matches!(
+        backend.accounts::<Value>(),
+        Err(Error::ShuttingDown)
+    ));
+    let engine = Engine::open(&path).unwrap();
+    assert_eq!(engine.backend().cache_namespace(), namespace);
+    let accounts: Value = engine.backend().accounts().unwrap();
+    assert_eq!(accounts["items"][0]["id"], "fixture");
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(2, 2)
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .unwrap();
+    let upload = engine
+        .backend()
+        .upload_image("fixture", bytes.into_inner(), "image/png")
+        .unwrap();
+    assert!(upload["id"].as_str().is_some_and(|id| !id.is_empty()));
+}
+
+#[test]
+fn avatar_cache_miss_refreshes_and_polls_before_reading_again() {
+    let (backend, peer) = peer(vec![
+        ("404 Not Found", r#"{"error":{"code":"media_not_cached"}}"#),
+        ("202 Accepted", r#"{"id":"refresh"}"#),
+        ("200 OK", r#"{"id":"refresh","state":"succeeded"}"#),
+        ("200 OK", "picture bytes"),
+    ]);
+    assert_eq!(
+        backend.avatar("account", "contact").unwrap(),
+        b"picture bytes"
+    );
+    let requests = peer.join().unwrap();
+    assert!(requests[0].starts_with("GET /v1/accounts/account/avatars/contact "));
+    assert!(requests[1].starts_with("POST /v1/accounts/account/avatars/contact/refresh "));
+    assert!(requests[2].starts_with("GET /v1/accounts/account/account-operations/refresh "));
+    assert!(requests[3].starts_with("GET /v1/accounts/account/avatars/contact "));
+}
+
+#[test]
+fn media_preview_and_file_download_use_the_content_resource() {
+    let (backend, peer) = peer(vec![
+        ("200 OK", "preview bytes"),
+        ("200 OK", "original bytes"),
+    ]);
+    assert_eq!(
+        backend.media_content("account", "asset", true).unwrap(),
+        b"preview bytes"
+    );
+    let file = tempfile::NamedTempFile::new().unwrap();
+    backend
+        .copy_media("account", "asset", file.reopen().unwrap())
+        .unwrap();
+    assert_eq!(std::fs::read(file.path()).unwrap(), b"original bytes");
+    let requests = peer.join().unwrap();
+    assert!(
+        requests[0]
+            .starts_with("GET /v1/accounts/account/media/asset/content?representation=preview ")
+    );
+    assert!(requests[1].starts_with("GET /v1/accounts/account/media/asset/content "));
+}
+
+#[test]
+fn missing_operations_are_optional_but_account_failures_are_reported() {
+    let (backend, peer) = peer(vec![
+        ("410 Gone", r#"{"error":{"code":"operation_expired"}}"#),
+        ("404 Not Found", r#"{"error":{"code":"not_found"}}"#),
+        ("404 Not Found", r#"{"error":{"code":"account_not_found"}}"#),
+    ]);
+    assert!(
+        backend
+            .operation::<Value>("account", "expired")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        backend
+            .operation::<Value>("account", "missing")
+            .unwrap()
+            .is_none()
+    );
+    assert!(has_code(
+        &backend
+            .operation::<Value>("missing", "operation")
+            .unwrap_err(),
+        "account_not_found"
+    ));
+    peer.join().unwrap();
+}
+
+#[test]
+fn non_json_failures_retain_the_http_status() {
+    let (backend, peer) = peer(vec![("502 Bad Gateway", "unavailable")]);
+    assert!(matches!(
+        backend.accounts::<Value>(),
+        Err(Error::InvalidErrorResponse { status: 502 })
+    ));
+    peer.join().unwrap();
+}
+
+#[test]
+fn sticker_downloads_use_stable_identities_and_fresh_job_keys() {
+    let (backend, peer) = peer(vec![("202 Accepted", r#"{"id":"job"}"#); 3]);
+    backend
+        .download_sticker(
+            "account",
+            &StickerSource::Saved {
+                sticker_id: "saved-id".into(),
+            },
+        )
+        .unwrap();
+    backend
+        .download_sticker(
+            "account",
+            &StickerSource::Pack {
+                pack_id: "pack-id".into(),
+                sticker_id: "item-id".into(),
+            },
+        )
+        .unwrap();
+    backend.download_preview("account", "preview-id").unwrap();
+    let requests = peer.join().unwrap();
+    let bodies: Vec<Value> = requests
+        .iter()
+        .map(|request| serde_json::from_str(request.lines().last().unwrap()).unwrap())
+        .collect();
+    assert_eq!(
+        bodies,
+        vec![
+            json!({"stickerId":"saved-id"}),
+            json!({"packId":"pack-id","stickerId":"item-id"}),
+            json!({"assetId":"preview-id"})
+        ]
+    );
+    let keys: std::collections::HashSet<_> = requests
+        .iter()
+        .map(|request| {
+            request
+                .lines()
+                .find(|line| line.starts_with("idempotency-key:"))
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(keys.len(), 3);
+}
+
+#[test]
+fn api_codes_survive_context_and_backend_wrapping() {
+    let source = anyhow::Error::new(Error::Api {
+        status: 410,
+        code: "event_cursor_expired".into(),
+    })
+    .context("Reading account events");
+    let error = crate::worker::Error::from(Error::Upstream(source));
+    assert!(has_code(&error, "event_cursor_expired"));
+}
+
+#[test]
+fn message_downloads_include_the_required_body_identity() {
+    let (backend, peer) = peer(vec![("202 Accepted", r#"{"id":"download"}"#)]);
+    backend
+        .download_message_media("account", "message-id", "original")
+        .unwrap();
+    let requests = peer.join().unwrap();
+    assert!(
+        requests[0].starts_with("POST /v1/accounts/account/messages/message-id/media-transfers ")
+    );
+    let body: Value = serde_json::from_str(requests[0].lines().last().unwrap()).unwrap();
+    assert_eq!(body, json!({"messageId":"message-id","quality":"original"}));
+}

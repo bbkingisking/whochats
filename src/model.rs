@@ -1,6 +1,15 @@
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
+/// Video quality accepted by the HTTP send contract.
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoSendQuality {
+    #[default]
+    Normal,
+    Original,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Account {

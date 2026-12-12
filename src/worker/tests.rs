@@ -30,7 +30,7 @@ fn scripted_backend(script: Vec<(Expected, u16, Value)>) -> (Backend, Script) {
             .lock()
             .unwrap()
             .pop_front()
-            .expect("Unexpected core call");
+            .expect("Unexpected backend call");
         assert_eq!(name, expected.name);
         if name == "create_account" {
             assert_eq!(args["id"], "test-account");
@@ -876,7 +876,7 @@ fn video_send_persists_uploaded_source_and_follows_job_without_clearing_draft() 
     let content = SendContent::Video {
         source_id: "owned-source".into(),
         filename: "holiday.mp4".into(),
-        quality: wechat_core::media_types::VideoSendQuality::Original,
+        quality: crate::model::VideoSendQuality::Original,
         local_path: None,
     };
     let (mut worker, directory) = submission_content(
