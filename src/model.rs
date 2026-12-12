@@ -103,6 +103,8 @@ impl LinkCard {
 #[serde(rename_all = "camelCase")]
 pub struct Quote {
     #[serde(default)]
+    pub server_id: Option<String>,
+    #[serde(default)]
     pub sender_id: Option<String>,
     #[serde(default)]
     pub sender_name: Option<String>,
@@ -116,6 +118,43 @@ pub struct Quote {
     pub kind: i64,
 }
 impl Quote {
+    pub fn navigation_id(&self) -> Option<u64> {
+        if matches!(self.state.as_deref(), Some("missing" | "recalled")) {
+            return None;
+        }
+        self.server_id
+            .as_deref()?
+            .parse::<u64>()
+            .ok()
+            .filter(|id| *id > 0)
+    }
+
+    /// Only resolve against authoritative messages from the same conversation.
+    /// Quoted text and sender display names are untrusted embedded previews.
+    pub fn matches_original(&self, message: &Message, thread: &str) -> bool {
+        self.navigation_id().is_some_and(|id| {
+            message
+                .server_id
+                .as_deref()
+                .and_then(|id| id.parse::<u64>().ok())
+                == Some(id)
+        }) && self.kind == message.kind
+            && self
+                .direction
+                .as_deref()
+                .is_none_or(|direction| direction == message.direction)
+            && self
+                .sender_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .is_none_or(|sender| {
+                    message.sender_id.as_deref().or_else(|| {
+                        (message.direction == "incoming" && !thread.ends_with("@chatroom"))
+                            .then_some(thread)
+                    }) == Some(sender)
+                })
+    }
+
     pub fn sender(&self) -> &str {
         if self.direction.as_deref() == Some("outgoing") {
             "You"
@@ -251,6 +290,38 @@ pub fn send_outcome(value: &Value) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quote_identity_uses_server_id_and_authoritative_metadata_never_preview_text() {
+        let quote: Quote = serde_json::from_value(serde_json::json!({
+            "serverId":"123", "type":1, "senderId":"peer", "direction":"incoming",
+            "embeddedText":"forged or stale preview", "state":"embedded"
+        }))
+        .unwrap();
+        let mut original: Message = serde_json::from_value(serde_json::json!({
+            "id":"local-id", "serverId":"123", "type":1, "senderId":"peer", "direction":"incoming", "body":"actual content"
+        })).unwrap();
+        assert!(quote.matches_original(&original, "peer"));
+        original.sender_id = Some("other".into());
+        assert!(!quote.matches_original(&original, "peer"));
+        original.sender_id = None;
+        assert!(quote.matches_original(&original, "peer"));
+        assert!(!quote.matches_original(&original, "group@chatroom"));
+        original.sender_id = Some("peer".into());
+        original.server_id = Some("124".into());
+        assert!(!quote.matches_original(&original, "peer"));
+        for id in ["0", "-1", "not-an-id", "18446744073709551616"] {
+            let mut invalid = quote.clone();
+            invalid.server_id = Some(id.into());
+            assert!(invalid.navigation_id().is_none());
+        }
+        for state in ["missing", "recalled"] {
+            let mut unavailable = quote.clone();
+            unavailable.state = Some(state.into());
+            assert!(unavailable.navigation_id().is_none());
+            assert!(!unavailable.excerpt().contains("forged"));
+        }
+    }
     fn message(id: &str, time: &str, body: &str) -> Message {
         Message {
             id: id.into(),

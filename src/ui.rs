@@ -5,6 +5,7 @@ mod login;
 mod logo;
 mod messages;
 mod photos;
+mod quote_navigation;
 mod stickers;
 mod window;
 use gpui_kit::{
@@ -47,7 +48,7 @@ use whochats::{
 };
 pub(crate) use window::{Error, open};
 
-actions!(whochats, [CloseContactSearch]);
+actions!(whochats, [CloseContactSearch, CancelQuoteNavigation]);
 
 const MESSAGE_MAX_WIDTH: f32 = 600.;
 
@@ -102,6 +103,9 @@ pub struct ChatWindow {
     input: Entity<TextareaState>,
     scroller: Entity<MessageScrollerState>,
     new_messages: activity::NewMessages,
+    quote_navigation: quote_navigation::Navigation,
+    quote_focus: FocusHandle,
+    quote_return_focus: Option<FocusHandle>,
     _scroll_events: Subscription,
     reading_positions: VecDeque<ReadingPosition>,
     chat_list: Entity<gpui_kit::component::list::ListState<chats::Chats>>,
@@ -232,6 +236,9 @@ impl ChatWindow {
             input,
             scroller,
             new_messages: activity::NewMessages::default(),
+            quote_navigation: quote_navigation::Navigation::default(),
+            quote_focus: cx.focus_handle(),
+            quote_return_focus: None,
             _scroll_events: scroll_events,
             reading_positions: VecDeque::new(),
             chat_list,
@@ -313,6 +320,7 @@ impl ChatWindow {
             }
         }
         self.poll_view_requests(window, cx);
+        self.advance_quote_navigation(window, cx);
         if changed {
             cx.notify();
         }
@@ -465,6 +473,7 @@ impl ChatWindow {
         }
         self.finish_photo(window, cx);
         self.sync_rows(changed_chat, cx);
+        self.advance_quote_navigation(window, cx);
     }
     fn save_reading_position(&mut self, cx: &App) {
         // Intermediate snapshots during rapid switching may never have rendered rows.
@@ -565,6 +574,7 @@ impl ChatWindow {
             return;
         }
         if self.command(Command::Select(id.clone())) {
+            self.quote_navigation.reset();
             self.new_messages.clear();
             self.save_reading_position(cx);
             let cached = self.view.select_cached(&id);
@@ -1126,9 +1136,9 @@ impl ChatWindow {
                                 && message.link.is_some()
                                 && message.recall.is_none()
                             {
-                                this.link_message(message)
+                                this.link_message(message, cx)
                             } else {
-                                this.message_row(message, this.colors)
+                                this.message_row(message, this.colors, cx)
                             };
                             this.message_menu(message, bubble, cx)
                         }
@@ -1182,6 +1192,7 @@ impl ChatWindow {
                     ),
             )
             .child(self.selection_toolbar(cx))
+            .child(self.quote_navigation_status(cx))
             .child(history)
             .child(self.sticker_panel(cx))
             .child(self.reply_preview(cx))
@@ -1312,6 +1323,22 @@ impl Render for ChatWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("chat-window")
+            .key_context(
+                if self.quote_navigation.is_seeking() && !self.show_contact_search {
+                    "QuoteNavigation"
+                } else {
+                    "ChatWindow"
+                },
+            )
+            .track_focus(&self.quote_focus)
+            .on_action(cx.listener(|this, _: &CancelQuoteNavigation, window, cx| {
+                if this.quote_navigation.cancel() {
+                    this.advance_quote_navigation(window, cx);
+                    cx.notify();
+                } else {
+                    cx.propagate();
+                }
+            }))
             .size_full()
             .flex()
             .on_drop(cx.listener(Self::drop_attachment))

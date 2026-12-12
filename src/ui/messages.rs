@@ -18,6 +18,11 @@ impl ChatWindow {
             .w_full()
             .min_w_0()
             .when(selected, |row| row.bg(rgb(self.colors.selected_message)))
+            .when(self.quote_navigation.is_highlighted(&id), |row| {
+                row.bg(rgb(self.colors.selected_message))
+                    .border_l_2()
+                    .border_color(rgb(self.colors.accent))
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 if !this.selected_messages.is_empty() {
                     this.toggle_message_selection(&clicked, cx);
@@ -335,14 +340,20 @@ impl ChatWindow {
             .child(row)
             .into_any_element()
     }
-    pub(super) fn message_row(&self, message: &Message, colors: Palette) -> AnyElement {
-        self.message_row_with_thumbnail(message, colors, None)
+    pub(super) fn message_row(
+        &self,
+        message: &Message,
+        colors: Palette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        self.message_row_with_thumbnail(message, colors, None, cx)
     }
     pub(super) fn message_row_with_thumbnail(
         &self,
         message: &Message,
         colors: Palette,
         thumbnail: Option<std::sync::Arc<RenderImage>>,
+        cx: &Context<Self>,
     ) -> AnyElement {
         let outgoing = message.direction == "outgoing";
         if let Some(link) = message
@@ -477,11 +488,7 @@ impl ChatWindow {
                         .flex_col()
                         .gap_2()
                         .when_some(message.quote.as_ref(), |bubble, quote| {
-                            bubble.child(quote_block(
-                                quote.sender(),
-                                quote.excerpt(),
-                                colors.accent,
-                            ))
+                            bubble.child(self.quoted_preview(message, quote, cx))
                         })
                         .child(
                             div()

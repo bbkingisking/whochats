@@ -329,6 +329,72 @@ fn incoming_arrivals_distinguish_live_refreshes_from_history_even_with_delayed_t
 }
 
 #[test]
+fn quote_pages_acknowledge_one_page_and_discard_cancelled_or_stale_work() {
+    let (mut worker, directory) = submission(Some(r#"{"state":"accepted"}"#));
+    worker.view.selected = Some("test-chat".into());
+    worker.view.messages = Arc::new(vec![
+        serde_json::from_value(json!({"id":"newest","type":1})).unwrap(),
+    ]);
+    worker.cursor = Some("older".into());
+    let (backend, peer) = scripted_backend(vec![(
+        call!("catalog", {"kind":"messages","subject":"test-chat","limit":50,"cursor":"older"}),
+        200,
+        json!({"items":[{"id":"original","type":1,"serverId":"123"}],"nextCursor":"even-older"}),
+    )]);
+    worker.backend = Some(backend);
+    let request = |name: &str, active: Arc<std::sync::atomic::AtomicBool>| Command::QuotePage {
+        account: "test-account".into(),
+        thread: "test-chat".into(),
+        before: "newest".into(),
+        request: name.into(),
+        active,
+    };
+    worker
+        .command(request(
+            "cancelled",
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        ))
+        .unwrap();
+    assert_eq!(worker.view.messages.len(), 1);
+    worker
+        .command(request(
+            "loaded",
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        ))
+        .unwrap();
+    assert_eq!(worker.view.quote_page, Some(("loaded".into(), None)));
+    assert_eq!(worker.view.messages.len(), 2);
+    assert_eq!(worker.cursor.as_deref(), Some("even-older"));
+    peer.join().unwrap();
+
+    // Cancel while the synchronous request is in flight. Its bytes may arrive,
+    // but neither the cursor nor displayed history may be replaced.
+    let active = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let cancelling = active.clone();
+    worker.backend = Some(Backend::stub(move |name, _| {
+        assert_eq!(name, "catalog");
+        cancelling.store(false, std::sync::atomic::Ordering::Release);
+        Ok(json!({"items":[{"id":"discard","type":1}],"nextCursor":null}))
+    }));
+    worker.command(request("in-flight", active)).unwrap();
+    assert_eq!(worker.view.messages.len(), 2);
+    assert_eq!(worker.cursor.as_deref(), Some("even-older"));
+
+    worker.backend = Some(Backend::stub(|_, _| {
+        panic!("Stale quote lookup must not perform I/O")
+    }));
+    worker.view.selected = Some("another-chat".into());
+    worker
+        .command(request(
+            "stale",
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        ))
+        .unwrap();
+    assert_eq!(worker.view.quote_page, Some(("stale".into(), None)));
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn expired_history_cursor_reloads_authoritative_history_and_keeps_drafts() {
     let (mut worker, directory) = submission(Some(r#"{"state":"accepted"}"#));
     worker.view.selected = Some("test-chat".into());

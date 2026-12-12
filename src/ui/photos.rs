@@ -6,20 +6,20 @@ type AttachmentPreview =
     std::rc::Rc<std::cell::RefCell<Option<Result<std::sync::Arc<RenderImage>, String>>>>;
 
 impl ChatWindow {
-    pub(super) fn link_message(&self, message: &Message) -> AnyElement {
+    pub(super) fn link_message(&self, message: &Message, cx: &Context<Self>) -> AnyElement {
         let thumbnail = self
             .image_key(ImageTarget::LinkThumbnail(message.id.clone()), false)
             .and_then(|key| {
                 self.request_sticker_image(&key);
                 self.stickers.rendered.get(&key).cloned()
             });
-        self.message_row_with_thumbnail(message, self.colors, thumbnail)
+        self.message_row_with_thumbnail(message, self.colors, thumbnail, cx)
     }
 
     pub(super) fn video_message(&self, message: &Message, cx: &mut Context<Self>) -> AnyElement {
         let Some(key) = self.image_key(ImageTarget::VideoThumbnail(message.id.clone()), false)
         else {
-            return self.message_row(message, self.colors);
+            return self.message_row(message, self.colors, cx);
         };
         self.request_sticker_image(&key);
         let opening = self.view.opening_videos.contains(&key);
@@ -86,7 +86,7 @@ impl ChatWindow {
             },
             false,
         ) else {
-            return self.message_row(message, self.colors);
+            return self.message_row(message, self.colors, cx);
         };
         self.request_sticker_image(&key);
         let failed = matches!(

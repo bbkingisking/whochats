@@ -108,7 +108,7 @@ impl ChatWindow {
                 version,
             });
         }
-        if near_top && self.view.older {
+        if near_top && self.view.older && !self.quote_navigation.is_seeking() {
             let before = self.view.messages[0].id.clone();
             if self.activity.history.allow(
                 (account.clone(), thread.clone(), before.clone()),

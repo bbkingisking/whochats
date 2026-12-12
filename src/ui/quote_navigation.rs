@@ -1,0 +1,409 @@
+use super::*;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::Instant;
+use whochats::model::Quote;
+
+const MAX_PAGES: usize = 12;
+const SEEK_TIMEOUT: Duration = Duration::from_secs(30);
+const FLASH_TIME: Duration = Duration::from_secs(2);
+
+struct Seek {
+    source: String,
+    quote: Quote,
+    pages: usize,
+    waiting: Option<String>,
+    started: Instant,
+    active: Arc<AtomicBool>,
+}
+
+impl Drop for Seek {
+    fn drop(&mut self) {
+        // A queued or in-flight page may finish, but must not change history.
+        self.active.store(false, Ordering::Release);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Navigation {
+    scope: Option<(String, String)>,
+    seek: Option<Seek>,
+    unavailable: HashMap<String, &'static str>,
+    flash: Option<(String, Instant)>,
+}
+
+impl Navigation {
+    pub(super) fn is_seeking(&self) -> bool {
+        self.seek.is_some()
+    }
+
+    pub(super) fn cancel(&mut self) -> bool {
+        self.seek.take().is_some()
+    }
+
+    pub(super) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(super) fn is_highlighted(&self, id: &str) -> bool {
+        self.flash.as_ref().is_some_and(|(target, _)| target == id)
+    }
+}
+
+enum Resolution<'a> {
+    Found(&'a Message),
+    Unavailable,
+    Unknown,
+}
+
+fn resolve<'a>(quote: &Quote, messages: &'a [Message], thread: &str) -> Resolution<'a> {
+    let Some(server_id) = quote.navigation_id() else {
+        return Resolution::Unavailable;
+    };
+    // Recall normalization may replace the original type/sender. Its identity
+    // still revokes a stale embedded excerpt, even when full matching fails.
+    if messages.iter().any(|message| {
+        message.recall.is_some()
+            && message
+                .server_id
+                .as_deref()
+                .and_then(|id| id.parse::<u64>().ok())
+                == Some(server_id)
+    }) {
+        return Resolution::Unavailable;
+    }
+    let mut matching = messages
+        .iter()
+        .filter(|message| quote.matches_original(message, thread));
+    let Some(message) = matching.next() else {
+        return Resolution::Unknown;
+    };
+    if matching.next().is_some() || message.recall.is_some() {
+        Resolution::Unavailable
+    } else {
+        Resolution::Found(message)
+    }
+}
+
+impl ChatWindow {
+    pub(super) fn quoted_preview(
+        &self,
+        message: &Message,
+        quote: &Quote,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let resolved = resolve(
+            quote,
+            &self.view.messages,
+            self.view.selected.as_deref().unwrap_or(""),
+        );
+        // A later manual history load can resolve a previously bounded lookup.
+        let unavailable = if matches!(resolved, Resolution::Found(_)) {
+            None
+        } else {
+            self.quote_navigation.unavailable.get(&message.id).copied()
+        };
+        let unavailable = unavailable.or_else(|| {
+            matches!(resolved, Resolution::Unavailable).then_some(
+                if quote.state.as_deref() == Some("recalled")
+                    || self.view.messages.iter().any(|message| {
+                        quote.matches_original(message, self.view.selected.as_deref().unwrap_or(""))
+                            && message.recall.is_some()
+                    })
+                {
+                    "Message recalled"
+                } else {
+                    "Original unavailable"
+                },
+            )
+        });
+        let source = message.id.clone();
+        let account = self.view.account.as_ref().map(|account| account.id.clone());
+        let thread = self.view.selected.clone();
+        let preview = quote_block(
+            quote.sender(),
+            unavailable.unwrap_or(quote.excerpt()),
+            self.colors.accent,
+        );
+        div()
+            .id(SharedString::from(format!("quote-jump-{}", message.id)))
+            .min_w_0()
+            .max_w_full()
+            .when(unavailable.is_none(), |preview| {
+                preview
+                    .role(Role::Button)
+                    .aria_label("Jump to original message")
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        if this.view.account.as_ref().map(|a| &a.id) == account.as_ref()
+                            && this.view.selected == thread
+                        {
+                            this.begin_quote_navigation(&source, window, cx);
+                        }
+                    }))
+            })
+            .child(preview)
+            .when(unavailable.is_none(), |preview| {
+                preview.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child("Jump to original ↗"),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn begin_quote_navigation(
+        &mut self,
+        source: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(account) = self.view.account.as_ref() else {
+            return;
+        };
+        let Some(thread) = self.view.selected.as_ref() else {
+            return;
+        };
+        let Some(quote) = self
+            .view
+            .messages
+            .iter()
+            .find(|message| message.id == source && message.recall.is_none())
+            .and_then(|message| message.quote.clone())
+        else {
+            return;
+        };
+        if !self.quote_navigation.is_seeking() {
+            self.quote_return_focus = window.focused(cx);
+        }
+        self.quote_focus.focus(window, cx);
+        self.quote_navigation.cancel();
+        self.quote_navigation.scope = Some((account.id.clone(), thread.clone()));
+        self.quote_navigation.unavailable.remove(source);
+        self.quote_navigation.seek = Some(Seek {
+            source: source.into(),
+            quote,
+            pages: 0,
+            waiting: None,
+            started: Instant::now(),
+            active: Arc::new(AtomicBool::new(true)),
+        });
+        self.advance_quote_navigation(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn advance_quote_navigation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.advance_quote_navigation_inner(cx);
+        if !self.quote_navigation.is_seeking() {
+            if window.focused(cx).as_ref() == Some(&self.quote_focus) {
+                if let Some(focus) = self.quote_return_focus.take() {
+                    focus.focus(window, cx);
+                } else {
+                    self.input.read(cx).focus_handle(cx).focus(window, cx);
+                }
+            } else {
+                self.quote_return_focus = None;
+            }
+        }
+    }
+
+    fn advance_quote_navigation_inner(&mut self, cx: &mut Context<Self>) {
+        let scope = self
+            .view
+            .account
+            .as_ref()
+            .zip(self.view.selected.as_ref())
+            .map(|(account, thread)| (account.id.clone(), thread.clone()));
+        if self.quote_navigation.scope.is_some() && self.quote_navigation.scope != scope {
+            self.quote_navigation.reset();
+            cx.notify();
+            return;
+        }
+        if self
+            .quote_navigation
+            .flash
+            .as_ref()
+            .is_some_and(|(_, since)| since.elapsed() >= FLASH_TIME)
+        {
+            self.quote_navigation.flash = None;
+            cx.notify();
+        }
+        let Some(mut seek) = self.quote_navigation.seek.take() else {
+            return;
+        };
+        let Some((account, thread)) = scope else {
+            return;
+        };
+        // Revalidate the source after updates/recalls; embedded content never
+        // becomes an authoritative original merely because it was clicked.
+        if !self.view.messages.iter().any(|message| {
+            message.id == seek.source
+                && message.recall.is_none()
+                && message.quote.as_ref() == Some(&seek.quote)
+        }) {
+            cx.notify();
+            return;
+        }
+        match resolve(&seek.quote, &self.view.messages, &thread) {
+            Resolution::Found(message) => {
+                let id = message.id.clone();
+                if let Some(index) = self
+                    .rows
+                    .iter()
+                    .position(|row| matches!(row, Row::Message(message) if message.id == id))
+                {
+                    self.scroller.update(cx, |scroller, cx| {
+                        scroller.scroll_to_item(index, cx);
+                    });
+                    self.quote_navigation.flash = Some((id, Instant::now()));
+                }
+                cx.notify();
+                return;
+            }
+            Resolution::Unavailable => {
+                self.quote_navigation
+                    .unavailable
+                    .insert(seek.source.clone(), "Original unavailable");
+                cx.notify();
+                return;
+            }
+            Resolution::Unknown => {}
+        }
+        if seek.started.elapsed() >= SEEK_TIMEOUT {
+            self.quote_navigation.unavailable.insert(
+                seek.source.clone(),
+                "Original not found within the search limit",
+            );
+            cx.notify();
+            return;
+        }
+        if let Some(request) = &seek.waiting {
+            match self.view.quote_page.as_ref() {
+                Some((completed, error)) if completed == request => {
+                    if error.is_some() {
+                        self.quote_navigation.unavailable.insert(
+                            seek.source.clone(),
+                            "Original unavailable; history could not be loaded",
+                        );
+                        cx.notify();
+                        return;
+                    }
+                    seek.waiting = None;
+                }
+                _ => {
+                    self.quote_navigation.seek = Some(seek);
+                    return;
+                }
+            }
+        }
+        if !self.view.older || seek.pages >= MAX_PAGES {
+            self.quote_navigation.unavailable.insert(
+                seek.source.clone(),
+                if self.view.older {
+                    "Original not found within the search limit"
+                } else {
+                    "Original unavailable"
+                },
+            );
+            cx.notify();
+            return;
+        }
+        let Some(before) = self.view.messages.first().map(|message| message.id.clone()) else {
+            return;
+        };
+        let request = Uuid::new_v4().to_string();
+        if self.command(Command::QuotePage {
+            account,
+            thread,
+            before,
+            request: request.clone(),
+            active: seek.active.clone(),
+        }) {
+            seek.pages += 1;
+            seek.waiting = Some(request);
+            self.quote_navigation.seek = Some(seek);
+        }
+    }
+
+    pub(super) fn quote_navigation_status(&self, cx: &Context<Self>) -> AnyElement {
+        let Some(seek) = &self.quote_navigation.seek else {
+            return div().into_any_element();
+        };
+        div()
+            .px_6()
+            .py_2()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(format!(
+                "Finding original message… ({}/{MAX_PAGES} pages)",
+                seek.pages
+            ))
+            .child(
+                Button::new("cancel-quote-navigation")
+                    .ghost()
+                    .label("Cancel · Escape")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.quote_navigation.cancel();
+                        cx.notify();
+                    })),
+            )
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn quote_resolution_rejects_recalled_and_ambiguous_originals() {
+        let quote: Quote = serde_json::from_value(
+            serde_json::json!({"serverId":"123","type":1,"state":"embedded"}),
+        )
+        .unwrap();
+        let mut original: Message =
+            serde_json::from_value(serde_json::json!({"id":"original","serverId":"123","type":1}))
+                .unwrap();
+        assert!(matches!(
+            resolve(&quote, &[original.clone()], "chat"),
+            Resolution::Found(_)
+        ));
+        assert!(matches!(resolve(&quote, &[], "chat"), Resolution::Unknown));
+        let mut duplicate = original.clone();
+        duplicate.id = "another".into();
+        assert!(matches!(
+            resolve(&quote, &[original.clone(), duplicate], "chat"),
+            Resolution::Unavailable
+        ));
+        original.recall = Some(serde_json::json!({"state":"recalled"}));
+        original.kind = 10000;
+        assert!(matches!(
+            resolve(&quote, &[original], "chat"),
+            Resolution::Unavailable
+        ));
+    }
+
+    #[::core::prelude::v1::test]
+    fn cancelling_invalidates_in_flight_page_tokens() {
+        let active = Arc::new(AtomicBool::new(true));
+        let mut navigation = Navigation::default();
+        let quote = serde_json::from_value(serde_json::json!({"serverId":"123","type":1})).unwrap();
+        navigation.seek = Some(Seek {
+            source: "source".into(),
+            quote,
+            pages: 1,
+            waiting: Some("request".into()),
+            started: Instant::now(),
+            active: active.clone(),
+        });
+        assert!(navigation.cancel());
+        assert!(!active.load(Ordering::Acquire));
+        assert!(!navigation.cancel());
+    }
+}

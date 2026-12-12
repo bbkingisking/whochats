@@ -97,6 +97,13 @@ pub enum Command {
         thread: String,
         before: String,
     },
+    QuotePage {
+        account: String,
+        thread: String,
+        before: String,
+        request: String,
+        active: Arc<std::sync::atomic::AtomicBool>,
+    },
     Refresh,
     Lookup(String),
 }
@@ -111,6 +118,7 @@ pub struct Snapshot {
     /// Incoming identities first learned by a live refresh of this selection.
     /// Older-page loads and initial history never advance this counter.
     pub incoming_arrivals: u64,
+    pub quote_page: Option<(String, Option<String>)>,
     cached_history: Arc<Vec<CachedHistory>>,
     pub older: bool,
     pub local: ClientState,
@@ -773,42 +781,74 @@ impl Worker {
                 account,
                 thread,
                 before,
+            } => self.older(account, thread, before, true, None),
+            Command::QuotePage {
+                account,
+                thread,
+                before,
+                request,
+                active,
             } => {
-                if self.view.account.as_ref().is_none_or(|a| a.id != account)
-                    || self.view.selected.as_ref() != Some(&thread)
-                    || self.view.messages.first().is_none_or(|m| m.id != before)
-                {
-                    return Ok(());
-                }
-                let thread = thread.as_str();
-                let Some(cursor) = self.cursor.as_ref() else {
-                    return Ok(());
+                let error = if active.load(std::sync::atomic::Ordering::Acquire) {
+                    self.older(account, thread, before, false, Some(&active))
+                        .err()
+                        .map(|error| error.to_string())
+                } else {
+                    None
                 };
-                let page: Page<Message> = match self.catalog(
-                    "messages",
-                    Some(thread),
-                    CatalogQuery {
-                        limit: Some(50),
-                        cursor: Some(cursor.clone()),
-                    },
-                ) {
-                    Ok(page) => page,
-                    Err(error)
-                        if crate::backend::has_code(&error, "pagination_cursor_expired")
-                            || crate::backend::has_code(&error, "cursor_expired") =>
-                    {
-                        return self.latest(true);
-                    }
-                    Err(error) => return Err(error),
-                };
-                self.view.messages = Arc::new(merge_messages(&self.view.messages, page.items));
-                self.cursor = page.next_cursor;
-                self.view.older = self.cursor.is_some();
+                self.view.quote_page = Some((request, error));
                 Ok(())
             }
             Command::Send { thread, text, key } => self.send(thread, text, key),
             Command::Lookup(key) => self.lookup(&key),
         }
+    }
+    fn older(
+        &mut self,
+        account: String,
+        thread: String,
+        before: String,
+        reset_expired: bool,
+        active: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
+        if self.view.account.as_ref().is_none_or(|a| a.id != account)
+            || self.view.selected.as_ref() != Some(&thread)
+            || self.view.messages.first().is_none_or(|m| m.id != before)
+        {
+            return Ok(());
+        }
+        let thread = thread.as_str();
+        let Some(cursor) = self.cursor.as_ref() else {
+            return Ok(());
+        };
+        let page: Page<Message> = match self.catalog(
+            "messages",
+            Some(thread),
+            CatalogQuery {
+                limit: Some(50),
+                cursor: Some(cursor.clone()),
+            },
+        ) {
+            Ok(page) => page,
+            Err(error)
+                if crate::backend::has_code(&error, "pagination_cursor_expired")
+                    || crate::backend::has_code(&error, "cursor_expired") =>
+            {
+                return if reset_expired {
+                    self.latest(true)
+                } else {
+                    Err(error)
+                };
+            }
+            Err(error) => return Err(error),
+        };
+        if active.is_some_and(|active| !active.load(std::sync::atomic::Ordering::Acquire)) {
+            return Ok(());
+        }
+        self.view.messages = Arc::new(merge_messages(&self.view.messages, page.items));
+        self.cursor = page.next_cursor;
+        self.view.older = self.cursor.is_some();
+        Ok(())
     }
     fn send(&mut self, thread: String, text: String, key: String) -> Result<()> {
         self.send_content(thread, SendContent::Text { text }, key)
