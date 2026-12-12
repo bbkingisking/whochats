@@ -407,7 +407,11 @@ impl ChatWindow {
                         .whitespace_normal()
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM)
-                        .child(link.title.clone().unwrap_or_else(|| "Shared link".into())),
+                        .child(self.find_text(
+                            message,
+                            0,
+                            link.title.clone().unwrap_or_else(|| "Shared link".into()),
+                        )),
                 );
             if let Some(image) = thumbnail {
                 tile = tile.child(
@@ -424,7 +428,7 @@ impl ChatWindow {
                         .max_w_full()
                         .whitespace_normal()
                         .text_sm()
-                        .child(description.clone()),
+                        .child(self.find_text(message, 1, description.clone())),
                 );
             }
             let brand = (message.app_message_type == Some(5))
@@ -506,9 +510,10 @@ impl ChatWindow {
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .when_some(message.quote.as_ref(), |bubble, quote| {
-                            bubble.child(self.quoted_preview(message, quote, cx))
-                        })
+                        .when_some(
+                            message.quote.as_ref().filter(|_| message.recall.is_none()),
+                            |bubble, quote| bubble.child(self.quoted_preview(message, quote, cx)),
+                        )
                         .child(
                             div()
                                 .min_w_0()
@@ -517,7 +522,15 @@ impl ChatWindow {
                                 .text_sm()
                                 .font_weight(FontWeight::MEDIUM)
                                 .line_height(px(22.))
-                                .child(message.display_body()),
+                                .child(self.find_text(
+                                    message,
+                                    0,
+                                    if message.recall.is_some() {
+                                        "Message recalled".into()
+                                    } else {
+                                        message.display_body()
+                                    },
+                                )),
                         ),
                 ),
         )

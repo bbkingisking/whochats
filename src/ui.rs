@@ -1,6 +1,7 @@
 use crate::appearance::{BG, BORDER, MUTED, PANEL, Palette, TEXT};
 mod activity;
 mod chats;
+mod find;
 pub(crate) mod lifecycle;
 mod login;
 mod logo;
@@ -52,7 +53,15 @@ pub(crate) use window::{Error, open};
 
 actions!(
     whochats,
-    [CloseContactSearch, CancelQuoteNavigation, PasteImage]
+    [
+        CloseContactSearch,
+        CancelQuoteNavigation,
+        PasteImage,
+        OpenFind,
+        CloseFind,
+        NextFind,
+        PreviousFind
+    ]
 );
 
 const MESSAGE_MAX_WIDTH: f32 = 600.;
@@ -118,6 +127,9 @@ pub struct ChatWindow {
     chat_list: Entity<gpui_kit::component::list::ListState<chats::Chats>>,
     show_contact_search: bool,
     contact_search: Entity<InputState>,
+    find: find::Find,
+    find_input: Entity<InputState>,
+    _find_events: Subscription,
     _search_events: Subscription,
     _chat_events: Subscription,
     _preferences: Vec<Subscription>,
@@ -197,6 +209,14 @@ impl ChatWindow {
         });
         let contact_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search contacts…"));
+        let find_input = cx.new(|cx| InputState::new(window, cx).placeholder("Find text…"));
+        let find_events =
+            cx.subscribe_in(&find_input, window, |this, _, event: &InputEvent, _, cx| {
+                if let InputEvent::Change = event {
+                    this.refresh_find(cx);
+                    this.reveal_find(cx);
+                }
+            });
         let search_events = cx.subscribe_in(
             &contact_search,
             window,
@@ -280,6 +300,9 @@ impl ChatWindow {
             chat_list,
             show_contact_search: false,
             contact_search,
+            find: find::Find::default(),
+            find_input,
+            _find_events: find_events,
             _search_events: search_events,
             _chat_events: chat_events,
             _preferences: preferences,
@@ -512,7 +535,13 @@ impl ChatWindow {
                 .iter()
                 .any(|known| known.key == send.key)
         });
+        if changed_chat || changed_account {
+            self.find = find::Find::default();
+            self.find_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
         self.view = snapshot;
+        self.refresh_find(cx);
         self.sync_chat_list(window, cx);
         if initialize_list {
             self.chat_list.update(cx, |list, cx| list.focus(window, cx));
@@ -646,6 +675,9 @@ impl ChatWindow {
             return;
         }
         if self.command(Command::Select(id.clone())) {
+            self.find = find::Find::default();
+            self.find_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
             self.quote_navigation.reset();
             self.new_messages.clear();
             self.save_reading_position(cx);
@@ -1273,9 +1305,21 @@ impl ChatWindow {
                         div()
                             .text_lg()
                             .font_weight(FontWeight::SEMIBOLD)
+                            .min_w_0()
+                            .truncate()
                             .child(title),
+                    )
+                    .child(
+                        Button::new("open-find")
+                            .ghost()
+                            .label("Find")
+                            .tooltip("Find in loaded messages · Ctrl/Cmd+F")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_find(&OpenFind, window, cx)
+                            })),
                     ),
             )
+            .child(self.find_bar(cx))
             .child(self.selection_toolbar(cx))
             .child(self.quote_navigation_status(cx))
             .child(history)
@@ -1313,6 +1357,7 @@ impl ChatWindow {
                     })
                     .key_context("Composer")
                     .on_action(cx.listener(Self::paste_image))
+                    .on_action(cx.listener(Self::open_find))
                     .border_t_1()
                     .border_color(rgb(BORDER))
                     .px_4()
@@ -1414,10 +1459,13 @@ impl Render for ChatWindow {
             .key_context(
                 if self.quote_navigation.is_seeking() && !self.show_contact_search {
                     "QuoteNavigation"
+                } else if self.find.open {
+                    "ConversationFindActive"
                 } else {
                     "ChatWindow"
                 },
             )
+            .on_action(cx.listener(Self::close_find))
             .track_focus(&self.quote_focus)
             .on_action(cx.listener(|this, _: &CancelQuoteNavigation, window, cx| {
                 if this.quote_navigation.cancel() {

@@ -45,6 +45,30 @@ pub(crate) fn open(connection: Connection, cx: &mut gpui_kit::App) -> Task<Resul
         super::PasteImage,
         Some("Composer > Input"),
     )]);
+    cx.bind_keys([
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-f"
+            } else {
+                "ctrl-f"
+            },
+            super::OpenFind,
+            Some("Composer > Input"),
+        ),
+        KeyBinding::new("escape", super::CloseFind, Some("ConversationFind > Input")),
+        KeyBinding::new("escape", super::CloseFind, Some("ConversationFind")),
+        KeyBinding::new(
+            "escape",
+            super::CloseFind,
+            Some("ConversationFindActive > Composer > Input"),
+        ),
+        KeyBinding::new("enter", super::NextFind, Some("ConversationFind > Input")),
+        KeyBinding::new(
+            "shift-enter",
+            super::PreviousFind,
+            Some("ConversationFind > Input"),
+        ),
+    ]);
     cx.set_app_identity(crate::app::ID, crate::app::NAME);
     crate::appearance::init(cx);
     crate::settings::init(cx);
