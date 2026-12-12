@@ -6,6 +6,12 @@ use std::{
 };
 use whochats::stickers::{Collection, ImageKey, ImageLoad, ImageTarget, Library, StickerDraft};
 
+const GRID_COLUMNS: usize = 4;
+const CELL_WIDTH: f32 = 80.;
+const GRID_GAP: f32 = 8.;
+const PANEL_WIDTH: f32 =
+    GRID_COLUMNS as f32 * CELL_WIDTH + (GRID_COLUMNS - 1) as f32 * GRID_GAP + 16. + 2.;
+
 #[derive(Default)]
 enum Panel {
     #[default]
@@ -53,6 +59,7 @@ impl RenderOnce for AnimatedSticker {
         img(self.animation.frames[frame].clone())
             .id(self.id)
             .w(px(self.edge))
+            .max_w_full()
             .h(px(self.edge))
             .object_fit(ObjectFit::Contain)
     }
@@ -132,6 +139,7 @@ impl ChatWindow {
             img(image.clone())
                 .id(SharedString::from(format!("sticker-image-{key:?}")))
                 .w(px(edge))
+                .max_w_full()
                 .h(px(edge))
                 .object_fit(ObjectFit::Contain)
                 .into_any_element()
@@ -143,6 +151,7 @@ impl ChatWindow {
         {
             img(image.clone())
                 .w(px(edge))
+                .max_w_full()
                 .h(px(edge))
                 .object_fit(ObjectFit::Contain)
                 .into_any_element()
@@ -153,6 +162,7 @@ impl ChatWindow {
             };
             div()
                 .size(px(edge))
+                .max_w_full()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -262,6 +272,8 @@ impl ChatWindow {
             .unwrap_or(0);
         let collection_ids: Vec<_> = collections.iter().map(|tab| tab.id.clone()).collect();
         let tabs = TabBar::new("sticker-collections")
+            .w_full()
+            .min_w_0()
             .pill()
             .selected_index(selected_index)
             .children(
@@ -283,12 +295,13 @@ impl ChatWindow {
             });
             empty_state("Stickers", description)
                 .flex_1()
+                .min_w_0()
                 .min_h_0()
                 .p_4()
                 .into_any_element()
         } else {
             let current = current.clone();
-            let count = items.len().div_ceil(4);
+            let count = items.len().div_ceil(GRID_COLUMNS);
             uniform_list(
                 SharedString::from(format!("sticker-grid-{collection}")),
                 count,
@@ -296,7 +309,8 @@ impl ChatWindow {
                     range
                         .map(|row| {
                             this.sticker_grid_row(
-                                &items[row * 4..(row * 4 + 4).min(items.len())],
+                                &items[row * GRID_COLUMNS
+                                    ..(row * GRID_COLUMNS + GRID_COLUMNS).min(items.len())],
                                 &current,
                                 row,
                                 cx,
@@ -307,6 +321,7 @@ impl ChatWindow {
             )
             .track_scroll(&self.stickers.scroll)
             .flex_1()
+            .min_w_0()
             .min_h_0()
             .p_2()
             .into_any_element()
@@ -314,6 +329,10 @@ impl ChatWindow {
         div()
             .mx_6()
             .mb_2()
+            // Stretch only up to the four-cell grid; auto width accounts for
+            // these margins when the conversation is narrower than the panel.
+            .min_w_0()
+            .max_w(px(PANEL_WIDTH))
             .h(px(330.))
             .max_h(relative(0.5))
             .rounded_lg()
@@ -342,7 +361,7 @@ impl ChatWindow {
                             })),
                     ),
             )
-            .child(div().px_3().child(tabs))
+            .child(div().min_w_0().px_3().child(tabs))
             .child(grid)
             .into_any_element()
     }
@@ -355,9 +374,10 @@ impl ChatWindow {
     ) -> Div {
         div()
             .w_full()
+            .min_w_0()
             .h(px(104.))
             .flex()
-            .gap_2()
+            .gap(px(GRID_GAP))
             .justify_center()
             .children(items.iter().enumerate().map(|(col, item)| {
                 let draft = item.draft(current);
@@ -373,9 +393,10 @@ impl ChatWindow {
                     )))
                     .role(Role::Button)
                     .aria_label(SharedString::from(label.clone()))
-                    .w(px(80.))
+                    .flex_1()
+                    .min_w_0()
+                    .max_w(px(CELL_WIDTH))
                     .h(px(100.))
-                    .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .items_center()
@@ -387,7 +408,9 @@ impl ChatWindow {
                     .child(visual)
                     .child(
                         div()
+                            .w_full()
                             .max_w(px(74.))
+                            .min_w_0()
                             .truncate()
                             .text_xs()
                             .text_color(rgb(MUTED))
