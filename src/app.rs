@@ -14,6 +14,9 @@ pub(crate) const NAME: &str = "Whochats";
 pub(crate) enum Error {
     #[error("Whochats does not accept command-line arguments")]
     Arguments,
+    #[cfg(target_os = "linux")]
+    #[error("Could not coordinate with the running Whochats instance")]
+    Instance(#[from] std::io::Error),
     #[cfg(not(feature = "simulator"))]
     #[error("Could not resolve the default storage paths")]
     Storage(#[source] anyhow::Error),
@@ -43,7 +46,15 @@ pub(crate) fn run() -> Result<()> {
     if std::env::args_os().len() != 1 {
         return Err(Error::Arguments);
     }
-    let (app, connection) = App::open()?;
+    #[cfg(target_os = "linux")]
+    let instance = match crate::instance::start()? {
+        crate::instance::Start::Primary(instance) => instance,
+        crate::instance::Start::Activated => return Ok(()),
+    };
+    let (app, connection) = App::open(
+        #[cfg(target_os = "linux")]
+        instance,
+    )?;
     app.run(connection)
 }
 
@@ -52,10 +63,15 @@ pub(crate) struct App {
     tray: Option<crate::tray::Service>,
     // The worker retains the engine and stops it after draining local edits.
     _session: Session,
+    // Field order keeps ownership until the worker/engine have fully stopped.
+    #[cfg(target_os = "linux")]
+    instance: Option<crate::instance::Instance>,
 }
 
 impl App {
-    pub(crate) fn open() -> Result<(Self, Connection)> {
+    pub(crate) fn open(
+        #[cfg(target_os = "linux")] instance: Option<crate::instance::Instance>,
+    ) -> Result<(Self, Connection)> {
         let (connection, session) = worker::start_with(|| {
             let (engine, state_file) = open_engine()?;
             let settings = Settings {
@@ -69,6 +85,8 @@ impl App {
                 #[cfg(target_os = "linux")]
                 tray: crate::tray::Service::start_optional(),
                 _session: session,
+                #[cfg(target_os = "linux")]
+                instance,
             },
             connection,
         ))
@@ -79,12 +97,22 @@ impl App {
         let startup_error = error.clone();
         #[cfg(target_os = "linux")]
         let unread = self.tray.as_ref().map(crate::tray::Service::unread);
+        #[cfg(target_os = "linux")]
+        let listener = self
+            .instance
+            .as_ref()
+            .map(crate::instance::Instance::listener)
+            .transpose()?;
         gpui_kit::application()
             .with_assets(crate::assets::Assets)
             .run(move |cx| {
                 #[cfg(target_os = "linux")]
                 crate::tray::install(unread, cx);
                 let opening = crate::ui::open(connection, cx);
+                #[cfg(target_os = "linux")]
+                if let Some(listener) = listener {
+                    crate::instance::install(listener, cx);
+                }
                 cx.spawn(async move |cx| {
                     if let Err(error) = opening.await {
                         *startup_error.borrow_mut() = Some(Error::Ui(error));
@@ -93,6 +121,10 @@ impl App {
                 })
                 .detach();
             });
+        #[cfg(target_os = "linux")]
+        if let Some(instance) = &self.instance {
+            instance.stop_activation();
+        }
         match error.take() {
             Some(error) => Err(error),
             None => Ok(()),
@@ -114,15 +146,20 @@ fn open_engine() -> Result<(Engine, PathBuf)> {
     #[cfg(not(feature = "simulator"))]
     {
         let data_dir = whochats::backend::default_data_dir().map_err(Error::DataDirectory)?;
-        let state_file = std::env::var_os("WHOCHATS_STATE_FILE")
-            .map(PathBuf::from)
-            .map(Ok)
-            .unwrap_or_else(whochats::state::default_path)
-            .map_err(Error::Storage)?;
+        let state_file = state_file()?;
         let engine = Engine::open(&data_dir).map_err(|source| Error::Backend {
             path: data_dir,
             source,
         })?;
         Ok((engine, state_file))
     }
+}
+
+#[cfg(not(feature = "simulator"))]
+pub(crate) fn state_file() -> Result<PathBuf> {
+    std::env::var_os("WHOCHATS_STATE_FILE")
+        .map(PathBuf::from)
+        .map(Ok)
+        .unwrap_or_else(whochats::state::default_path)
+        .map_err(Error::Storage)
 }
