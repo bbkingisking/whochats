@@ -301,7 +301,7 @@ fn main() {
                 }
             })
             .detach();
-            cx.open_window(
+            let opening = cx.open_window(
                 WindowOptions {
                     app_id: Some("org.whochats.LoadingAnimation".into()),
                     titlebar: Some(TitlebarOptions {
@@ -357,8 +357,11 @@ fn main() {
                     });
                     cx.new(|cx| Root::new(view, window, cx))
                 },
-            )
-            .expect("open QR animation preview");
-            cx.activate(true);
+            );
+            cx.spawn(async move |cx| {
+                opening.await.expect("open QR animation preview");
+                cx.update(|cx| cx.activate(true));
+            })
+            .detach();
         });
 }

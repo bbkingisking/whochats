@@ -10,7 +10,8 @@ pub(super) enum Source {
 }
 
 pub(super) struct LoginWindow {
-    connection: Option<Connection>,
+    pub(super) connection: Option<Connection>,
+    opening: Option<Task<()>>,
     tx: SyncSender<Command>,
     view: Snapshot,
     fallback_image: Option<std::sync::Arc<RenderImage>>,
@@ -44,6 +45,7 @@ impl LoginWindow {
         });
         let mut view = Self {
             connection,
+            opening: None,
             tx,
             view: Snapshot::default(),
             fallback_image: None,
@@ -120,14 +122,22 @@ impl LoginWindow {
             .as_ref()
             .is_some_and(|account| account.authenticated)
         {
-            if let Err(error) = super::window::open_conversations(
-                &mut self.connection,
-                self.view.clone(),
-                window.window_handle(),
-                cx,
-            ) {
-                self.view.error = Some(error.to_string());
-                cx.notify();
+            if self.opening.is_none() {
+                let opening = super::window::open_conversations(
+                    cx.entity(),
+                    self.view.clone(),
+                    window.window_handle(),
+                    cx,
+                );
+                self.opening = Some(cx.spawn(async move |this, cx| {
+                    if let Err(error) = opening.await {
+                        let _ = this.update(cx, |this, cx| {
+                            this.opening = None;
+                            this.view.error = Some(error.to_string());
+                            cx.notify();
+                        });
+                    }
+                }));
             }
         }
     }

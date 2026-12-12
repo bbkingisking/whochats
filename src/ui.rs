@@ -110,6 +110,7 @@ pub struct ChatWindow {
     notice: Option<String>,
     stickers: stickers::StickerUi,
     pending_photo: Option<whochats::stickers::ImageKey>,
+    opening_login: Option<Task<()>>,
     login_window: Option<(
         WindowHandle<gpui_kit::component::Root>,
         Entity<login::LoginWindow>,
@@ -224,6 +225,7 @@ impl ChatWindow {
             notice: None,
             stickers: stickers::StickerUi::default(),
             pending_photo: None,
+            opening_login: None,
             login_window: None,
             _events: events,
             _pump: pump,
@@ -305,17 +307,35 @@ impl ChatWindow {
         if needs_login {
             if let Some((_, login)) = &self.login_window {
                 login.update(cx, |login, cx| login.set_snapshot(snapshot.clone(), cx));
-            } else {
-                match self::window::open_sign_in(
+            } else if self.opening_login.is_none() {
+                let opening = self::window::open_sign_in(
                     login::Source::Reauthenticate {
                         commands: self.tx.clone(),
                         snapshot: snapshot.clone(),
                     },
                     cx,
-                ) {
-                    Ok(prompt) => self.login_window = Some(prompt),
-                    Err(error) => self.notice = Some(error.to_string()),
-                }
+                );
+                self.opening_login = Some(cx.spawn(async move |this, cx| {
+                    let result = opening.await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.opening_login = None;
+                        match result {
+                            Ok((handle, login)) => {
+                                if this.view.account.as_ref().is_some_and(|a| !a.authenticated) {
+                                    login.update(cx, |login, cx| {
+                                        login.set_snapshot(this.view.clone(), cx)
+                                    });
+                                    this.login_window = Some((handle, login));
+                                } else {
+                                    let _ =
+                                        handle.update(cx, |_, window, _| window.remove_window());
+                                }
+                            }
+                            Err(error) => this.notice = Some(error.to_string()),
+                        }
+                        cx.notify();
+                    });
+                }));
             }
         } else if let Some((handle, _)) = self.login_window.take() {
             let _ = handle.update(cx, |_, window, _| window.remove_window());

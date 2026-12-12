@@ -20,7 +20,7 @@ anyhow = "1"
 thiserror = "2"
 tempfile = "3"
 env_logger = "0.11"
-gpui-kit = { version = "=0.11.0", default-features = false, features = ["component", "assets"] }
+gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 jiff = "1"
 serde = { version = "1", features = ["derive"] }
@@ -33,7 +33,6 @@ ksni = { version = "0.3.6", features = ["blocking"] }
 resvg = { version = "0.46", default-features = false }
 
 [patch.crates-io]
-# Exact 0.3.14 snapshots: Quill's Wayland safeguards, upstream color fix #67539,
-# and role-aware non-Latin fallback loading from pending upstream PR #67137.
-gpui-pre-linux = { git = "https://github.com/bbkingisking/gpui-pre", rev = "c2f679a7de83e18a182bd5b18560a1ec932bf1a7" }
-gpui-pre-wgpu = { git = "https://github.com/bbkingisking/gpui-pre", rev = "c2f679a7de83e18a182bd5b18560a1ec932bf1a7" }
+# Match rockchat's 0.3.16 patches, including Wayland and font fallback fixes.
+gpui-pre-linux = { git = "https://github.com/bbkingisking/gpui-pre", rev = "c1188638d07d15d9742cd671fe9a71477a2c94b3" }
+gpui-pre-wgpu = { git = "https://github.com/bbkingisking/gpui-pre", rev = "c1188638d07d15d9742cd671fe9a71477a2c94b3" }

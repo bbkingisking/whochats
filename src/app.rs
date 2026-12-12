@@ -84,10 +84,14 @@ impl App {
             .run(move |cx| {
                 #[cfg(target_os = "linux")]
                 crate::tray::install(unread, cx);
-                if let Err(error) = crate::ui::open(connection, cx) {
-                    *startup_error.borrow_mut() = Some(Error::Ui(error));
-                    cx.quit();
-                }
+                let opening = crate::ui::open(connection, cx);
+                cx.spawn(async move |cx| {
+                    if let Err(error) = opening.await {
+                        *startup_error.borrow_mut() = Some(Error::Ui(error));
+                        cx.update(|cx| cx.quit());
+                    }
+                })
+                .detach();
             });
         match error.take() {
             Some(error) => Err(error),

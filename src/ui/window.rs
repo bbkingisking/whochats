@@ -3,6 +3,7 @@ use super::{
     login::{LoginWindow, Source},
 };
 use gpui_kit::{component::Root, *};
+use std::{cell::RefCell, rc::Rc};
 use whochats::worker::Connection;
 
 #[derive(Debug, thiserror::Error)]
@@ -13,8 +14,10 @@ pub(crate) enum Error {
     Window(#[source] anyhow::Error),
 }
 
-pub(crate) fn open(connection: Connection, cx: &mut gpui_kit::App) -> Result<(), Error> {
-    crate::fonts::init(cx).map_err(Error::Fonts)?;
+pub(crate) fn open(connection: Connection, cx: &mut gpui_kit::App) -> Task<Result<(), Error>> {
+    if let Err(error) = crate::fonts::init(cx) {
+        return Task::ready(Err(Error::Fonts(error)));
+    }
     gpui_kit::init(cx);
     cx.set_app_identity(crate::app::ID, crate::app::NAME);
     crate::appearance::init(cx);
@@ -24,16 +27,20 @@ pub(crate) fn open(connection: Connection, cx: &mut gpui_kit::App) -> Result<(),
         }
     })
     .detach();
-    open_sign_in(Source::Startup(connection), cx)?;
-    cx.activate(true);
-    Ok(())
+    let opening = open_sign_in(Source::Startup(connection), cx);
+    cx.spawn(async move |cx| {
+        opening.await?;
+        cx.update(|cx| cx.activate(true));
+        Ok(())
+    })
 }
 
 pub(super) fn open_sign_in(
     source: Source,
     cx: &mut App,
-) -> Result<(WindowHandle<Root>, Entity<LoginWindow>), Error> {
-    let mut view = None;
+) -> Task<Result<(WindowHandle<Root>, Entity<LoginWindow>), Error>> {
+    let view = Rc::new(RefCell::new(None));
+    let created_view = view.clone();
     let mut sign_in_options = options(
         "Whochats · Sign in",
         size(px(420.), px(500.)),
@@ -42,30 +49,32 @@ pub(super) fn open_sign_in(
     );
     sign_in_options.kind = WindowKind::Dialog;
     sign_in_options.is_minimizable = false;
-    let handle = cx
-        .open_window(sign_in_options, |window, cx| {
-            window.on_window_should_close(cx, |_, cx| {
-                cx.quit();
-                true
-            });
-            let login = cx.new(|cx| LoginWindow::new(source, window, cx));
-            view = Some(login.clone());
-            cx.new(|cx| Root::new(login, window, cx))
-        })
-        .map_err(Error::Window)?;
-    Ok((
-        handle,
-        view.expect("window builder creates the sign-in view"),
-    ))
+    let handle = cx.open_window(sign_in_options, move |window, cx| {
+        window.on_window_should_close(cx, |_, cx| {
+            cx.quit();
+            true
+        });
+        let login = cx.new(|cx| LoginWindow::new(source, window, cx));
+        *created_view.borrow_mut() = Some(login.clone());
+        cx.new(|cx| Root::new(login, window, cx))
+    });
+    cx.spawn(async move |_| {
+        let handle = handle.await.map_err(Error::Window)?;
+        let login = view
+            .borrow_mut()
+            .take()
+            .expect("window builder creates the sign-in view");
+        Ok((handle, login))
+    })
 }
 
 pub(super) fn open_conversations(
-    connection: &mut Option<Connection>,
+    login: Entity<LoginWindow>,
     snapshot: whochats::worker::Snapshot,
     sign_in: AnyWindowHandle,
     cx: &mut App,
-) -> Result<(), Error> {
-    cx.open_window(
+) -> Task<Result<(), Error>> {
+    let opening = cx.open_window(
         options(
             crate::app::NAME,
             size(px(1080.), px(760.)),
@@ -80,7 +89,12 @@ pub(super) fn open_conversations(
             let view = cx.new(|cx| {
                 // GPUI calls this builder only after the native window opens.
                 // Leave the connection with sign-in if opening the window fails.
-                let connection = connection.take().expect("startup owns its connection");
+                let connection = login.update(cx, |login, _| {
+                    login
+                        .connection
+                        .take()
+                        .expect("startup owns its connection")
+                });
                 let mut view = ChatWindow::new(connection, crate::appearance::PALETTE, window, cx);
                 view.apply(snapshot, window, cx);
                 view
@@ -92,10 +106,12 @@ pub(super) fn open_conversations(
             });
             cx.new(|cx| Root::new(view, window, cx))
         },
-    )
-    .map_err(Error::Window)?;
-    cx.activate(true);
-    Ok(())
+    );
+    cx.spawn(async move |cx| {
+        opening.await.map_err(Error::Window)?;
+        cx.update(|cx| cx.activate(true));
+        Ok(())
+    })
 }
 
 fn options(
@@ -146,8 +162,9 @@ mod tests {
         gpui_kit::application()
             .with_assets(crate::assets::Assets)
             .run(move |cx| {
-                open(connection, cx).unwrap();
+                let opening = open(connection, cx);
                 cx.spawn(async move |cx| {
+                    opening.await.unwrap();
                     cx.background_executor()
                         .timer(Duration::from_millis(300))
                         .await;
