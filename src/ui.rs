@@ -49,7 +49,10 @@ use whochats::{
 };
 pub(crate) use window::{Error, open};
 
-actions!(whochats, [CloseContactSearch, CancelQuoteNavigation]);
+actions!(
+    whochats,
+    [CloseContactSearch, CancelQuoteNavigation, PasteImage]
+);
 
 const MESSAGE_MAX_WIDTH: f32 = 600.;
 
@@ -1297,6 +1300,8 @@ impl ChatWindow {
                         .absolute()
                         .size_full()
                     })
+                    .key_context("Composer")
+                    .on_action(cx.listener(Self::paste_image))
                     .border_t_1()
                     .border_color(rgb(BORDER))
                     .px_4()

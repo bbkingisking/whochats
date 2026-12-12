@@ -33,6 +33,8 @@ pub struct PendingSend {
     pub stage: SendStage,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_image: Option<PathBuf>,
     #[serde(default)]
     pub message_id: Option<String>,
     #[serde(default)]
@@ -52,6 +54,7 @@ impl PendingSend {
             content,
             stage: SendStage::Submitting,
             created_at: None,
+            staged_image: None,
             message_id: None,
             server_id: None,
             awaiting_history: true,
@@ -157,6 +160,28 @@ impl SendStage {
 }
 impl ClientState {
     /// Dismissal is presentation state. Keep the original key and outcome.
+    /// Called only after saving the decisions that release these owned files.
+    pub fn cleanup_staged_images(&mut self) {
+        let paths: Vec<_> = self
+            .outbox
+            .iter()
+            .filter_map(|send| send.staged_image.clone())
+            .collect();
+        for path in paths {
+            let needed = self.outbox.iter().any(|send| {
+                matches!(&send.content, SendContent::Image { local_path: Some(local), .. } if local == &path)
+                    && send.stage != SendStage::Accepted
+                    && !(send.dismissed && matches!(send.stage, SendStage::Failed(_)))
+            });
+            if !needed && (fs::remove_file(&path).is_ok() || !path.exists()) {
+                for send in &mut self.outbox {
+                    if send.staged_image.as_ref() == Some(&path) {
+                        send.staged_image = None;
+                    }
+                }
+            }
+        }
+    }
     pub fn dismiss_unsent(&mut self, key: &str) -> Result<()> {
         let send = self
             .outbox
@@ -199,7 +224,14 @@ impl ClientState {
         };
         for send in &mut state.outbox {
             if send.stage == SendStage::Submitting {
-                send.stage = SendStage::Uncertain("Client stopped during submission".into());
+                send.stage = if matches!(&send.content, SendContent::Image { source_id, .. } if source_id.is_empty())
+                {
+                    SendStage::Failed(
+                        "Client stopped before photo upload finished; retry to send".into(),
+                    )
+                } else {
+                    SendStage::Uncertain("Client stopped during submission".into())
+                };
             }
         }
         Ok(state)
@@ -311,7 +343,7 @@ impl ClientState {
             let Some(index) = self
                 .outbox
                 .iter()
-                .position(|s| s.stage == SendStage::Accepted)
+                .position(|s| s.stage == SendStage::Accepted && s.staged_image.is_none())
             else {
                 break;
             };

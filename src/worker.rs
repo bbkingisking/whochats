@@ -45,6 +45,12 @@ pub enum Command {
         key: String,
         created_at: Option<String>,
     },
+    SendClipboardImage {
+        thread: String,
+        image: crate::attachments::StagedImage,
+        key: String,
+        created_at: Option<String>,
+    },
     DismissSend(String),
     StageReply {
         thread: String,
@@ -407,6 +413,9 @@ impl Worker {
             .as_ref()
             .err()
             .map(|error| format!("Could not save your drafts: {error}"));
+        if result.is_ok() {
+            self.view.local.cleanup_staged_images();
+        }
         result.map_err(Error::State)
     }
     fn poll(&mut self) -> Result<()> {
@@ -736,6 +745,15 @@ impl Worker {
                 key,
                 created_at,
             } => self.send_video(thread, path, quality, key, created_at),
+            Command::SendClipboardImage {
+                thread,
+                image,
+                key,
+                created_at,
+            } => {
+                let path = image.path().to_owned();
+                self.send_image_owned(thread, path, key, created_at, Some(image))
+            }
             Command::SendImage {
                 thread,
                 path,
@@ -976,6 +994,10 @@ impl Worker {
             key.clone(),
             created_at,
         )?;
+        self.submit_content(thread, content, key)
+    }
+    fn submit_content(&mut self, thread: String, content: SendContent, key: String) -> Result<()> {
+        let account = self.view.account.clone().ok_or(Error::NoAccount)?;
         if !account.authenticated || account.connection != "online" {
             self.view.local.resolve(
                 &key,

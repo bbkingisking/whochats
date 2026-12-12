@@ -1542,3 +1542,150 @@ fn qr_conversion_is_cached_per_generation_with_png_fallback_and_stale_code_clean
     script.join().unwrap();
     fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn clipboard_photo_is_journaled_before_upload_and_retained_through_restart_and_retry() {
+    let (mut worker, directory) = submission(None);
+    worker.view.local.outbox.clear();
+    let staged = crate::attachments::StagedImage::from_bytes_in(
+        &crate::attachments::tests::clipboard_png(),
+        &directory,
+    )
+    .unwrap();
+    let path = staged.path().to_owned();
+    let inspected = worker.settings.state_file.clone();
+    let owned_path = path.clone();
+    worker.backend = Some(Backend::stub(move |name, _| {
+        assert_eq!(name, "upload_image");
+        let journal = ClientState::load(&inspected).unwrap();
+        assert_eq!(journal.outbox[0].staged_image.as_ref(), Some(&owned_path));
+        assert!(matches!(journal.outbox[0].stage, SendStage::Failed(_)));
+        bail!("upload interrupted")
+    }));
+    let timestamp = Some("2026-12-01T23:59:59Z".to_owned());
+    worker
+        .command(Command::SendClipboardImage {
+            thread: "test-chat".into(),
+            image: staged,
+            key: "photo-key".into(),
+            created_at: timestamp.clone(),
+        })
+        .unwrap();
+    assert!(path.exists());
+    worker.view.local = ClientState::load(&worker.settings.state_file).unwrap();
+    assert_eq!(worker.view.local.outbox[0].created_at, timestamp);
+    let inspected = worker.settings.state_file.clone();
+    let owned_path = path.clone();
+    worker.backend = Some(Backend::stub(move |name, args| {
+        assert!(owned_path.exists());
+        let journal = ClientState::load(&inspected).unwrap();
+        assert!(journal.outbox[0].dismissed);
+        match name {
+            "upload_image" => Ok(json!({"id":"uploaded-photo"})),
+            "send" => {
+                assert_eq!(args["key"], "retry-photo");
+                assert!(
+                    matches!(&journal.outbox[1].content, SendContent::Image { source_id, .. } if source_id == "uploaded-photo")
+                );
+                Ok(json!({"state":"accepted","localMessageId":"photo-message"}))
+            }
+            // Post-send history refresh is optional and cannot change acceptance.
+            _ => bail!("no history fixture"),
+        }
+    }));
+    worker
+        .retry_send("photo-key", "retry-photo".into(), timestamp.clone())
+        .unwrap();
+    assert_eq!(worker.view.local.outbox[1].created_at, timestamp);
+    assert_eq!(worker.view.local.outbox[1].stage, SendStage::Accepted);
+    assert!(!path.exists());
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn staged_cleanup_preserves_uncertain_consumers_and_external_files() {
+    let (mut worker, directory) = submission(None);
+    worker.view.local.outbox.clear();
+    let external = directory.join("picked.png");
+    fs::write(&external, b"external").unwrap();
+    let staged = crate::attachments::StagedImage::from_bytes_in(
+        &crate::attachments::tests::clipboard_png(),
+        &directory,
+    )
+    .unwrap();
+    let path = staged.path().to_owned();
+    staged.retain_for_recovery();
+    worker
+        .view
+        .local
+        .begin_content_at(
+            "test-account",
+            "test-chat",
+            SendContent::Image {
+                source_id: "uploaded".into(),
+                filename: "screenshot.png".into(),
+                local_path: Some(path.clone()),
+            },
+            "owned".into(),
+            None,
+        )
+        .unwrap();
+    worker.view.local.outbox[0].staged_image = Some(path.clone());
+    worker
+        .view
+        .local
+        .resolve("owned", SendStage::Uncertain("unknown".into()));
+    worker.view.local.dismiss_unsent("owned").unwrap();
+    worker.save().unwrap();
+    assert!(path.exists());
+    worker.view.local.resolve("owned", SendStage::Accepted);
+    worker.save().unwrap();
+    assert!(!path.exists());
+    assert!(external.exists());
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn clipboard_save_failure_prevents_upload_and_keeps_bytes_until_dismissed() {
+    let (mut worker, directory) = submission(None);
+    worker.view.local.outbox.clear();
+    let image = crate::attachments::StagedImage::from_bytes_in(
+        &crate::attachments::tests::clipboard_png(),
+        &directory,
+    )
+    .unwrap();
+    let path = image.path().to_owned();
+    let state_file = worker.settings.state_file.clone();
+    let blocked = directory.join("blocked");
+    fs::write(&blocked, b"not a directory").unwrap();
+    worker.settings.state_file = blocked.join("client.json");
+    worker.backend = Some(Backend::stub(|_, _| {
+        panic!("must not upload before journaling")
+    }));
+    assert!(
+        worker
+            .command(Command::SendClipboardImage {
+                thread: "test-chat".into(),
+                image,
+                key: "photo".into(),
+                created_at: None,
+            })
+            .is_err()
+    );
+    assert!(path.exists());
+    assert!(worker.view.persistence_error.is_some());
+    worker.settings.state_file = state_file;
+    worker.save().unwrap();
+    assert_eq!(
+        ClientState::load(&worker.settings.state_file)
+            .unwrap()
+            .outbox[0]
+            .staged_image
+            .as_ref(),
+        Some(&path)
+    );
+    worker.view.local.dismiss_unsent("photo").unwrap();
+    worker.save().unwrap();
+    assert!(!path.exists());
+    fs::remove_dir_all(directory).unwrap();
+}

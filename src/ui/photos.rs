@@ -6,6 +6,77 @@ type AttachmentPreview =
     std::rc::Rc<std::cell::RefCell<Option<Result<std::sync::Arc<RenderImage>, String>>>>;
 
 impl ChatWindow {
+    fn attachment_blocked(&self, thread: &str) -> Option<&'static str> {
+        if self.replies.contains_key(thread) {
+            Some("Photos and videos cannot quote a message; cancel the reply before attaching")
+        } else if self.view.selected.as_deref() != Some(thread) {
+            Some("Wait for the conversation to finish loading before attaching")
+        } else if !matches!(self.submission, Submission::Idle) {
+            Some("Wait for the current message to finish sending before attaching")
+        } else {
+            None
+        }
+    }
+    pub(super) fn paste_image(
+        &mut self,
+        _: &PasteImage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let image = cx.read_from_clipboard().and_then(clipboard_image_bytes);
+        let Some(bytes) = image else {
+            cx.propagate();
+            return;
+        };
+        let bytes = match bytes {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.notice = Some(error.into());
+                cx.notify();
+                return;
+            }
+        };
+        let Selection::Chat(thread) = &self.selection else {
+            cx.propagate();
+            return;
+        };
+        if let Some(reason) = self.attachment_blocked(thread) {
+            self.notice = Some(reason.into());
+            cx.notify();
+            return;
+        }
+        let Some(account) = self.view.account.as_ref() else {
+            return;
+        };
+        let account = account.id.clone();
+        let thread = thread.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { whochats::attachments::StagedImage::from_bytes(&bytes) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.view.account.as_ref().is_none_or(|a| a.id != account) {
+                    return;
+                }
+                match result {
+                    Ok(image) => this.confirm_photo(
+                        account,
+                        thread,
+                        image.path().to_owned(),
+                        Some(image),
+                        window,
+                        cx,
+                    ),
+                    Err(error) => {
+                        this.notice = Some(format!("Could not paste photo: {error}"));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
     pub(super) fn link_message(&self, message: &Message, cx: &Context<Self>) -> AnyElement {
         let thumbnail = self
             .image_key(ImageTarget::LinkThumbnail(message.id.clone()), false)
@@ -203,6 +274,11 @@ impl ChatWindow {
         let Selection::Chat(thread) = &self.selection else {
             return;
         };
+        if let Some(reason) = self.attachment_blocked(thread) {
+            self.notice = Some(reason.into());
+            cx.notify();
+            return;
+        }
         let Some(account) = self.view.account.as_ref() else {
             return;
         };
@@ -268,6 +344,11 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(reason) = self.attachment_blocked(&thread) {
+            self.notice = Some(reason.into());
+            cx.notify();
+            return;
+        }
         let input = path.clone();
         let task = cx
             .background_executor()
@@ -280,7 +361,7 @@ impl ChatWindow {
                 }
                 match kind {
                     Ok(whochats::attachments::Kind::Image) => {
-                        this.confirm_photo(account, thread, path, window, cx)
+                        this.confirm_photo(account, thread, path, None, window, cx)
                     }
                     Ok(whochats::attachments::Kind::Video) => {
                         this.confirm_video(account, thread, path, window, cx)
@@ -419,6 +500,7 @@ impl ChatWindow {
         account: String,
         thread: String,
         path: std::path::PathBuf,
+        staged: Option<whochats::attachments::StagedImage>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -437,6 +519,7 @@ impl ChatWindow {
         let owner = cx.entity().downgrade();
         let preview = self.attachment_preview(&path, false, window, cx);
         window.open_dialog(cx, move |dialog, _, _| {
+            let staged = staged.clone();
             let owner = owner.clone();
             let account = account.clone();
             let thread = thread.clone();
@@ -453,40 +536,64 @@ impl ChatWindow {
                         .label("Send photo")
                         .disabled(!ready)
                         .on_click(move |_, window, cx| {
-                            let _ = owner.update(cx, |this, cx| {
-                                if this.view.account.as_ref().is_none_or(|a| {
-                                    a.id != account || !a.authenticated || a.connection != "online"
-                                }) {
-                                    this.notice =
-                                        Some("WeChat is disconnected; photo was not sent".into());
-                                    cx.notify();
-                                    return;
+                            let sent = owner
+                                .update(cx, |this, cx| {
+                                    if this.view.account.as_ref().is_none_or(|a| {
+                                        a.id != account
+                                            || !a.authenticated
+                                            || a.connection != "online"
+                                    }) {
+                                        this.notice = Some(
+                                            "WeChat is disconnected; photo was not sent".into(),
+                                        );
+                                        cx.notify();
+                                        return false;
+                                    }
+                                    if this.replies.contains_key(&thread) {
+                                    this.notice = Some("Photos cannot quote a message; cancel the reply before sending".into());
+                                    cx.notify(); return false;
                                 }
                                 let key = Uuid::new_v4().to_string();
-                                let created_at = Some(jiff::Timestamp::now().to_string());
-                                if this.command(Command::SendImage {
-                                    thread: thread.clone(),
-                                    path: path.clone(),
-                                    key: key.clone(),
-                                    created_at: created_at.clone(),
-                                }) {
-                                    this.show_submission(
-                                        PendingSend::new(
-                                            &account,
-                                            &thread,
-                                            SendContent::Image {
-                                                source_id: String::new(),
-                                                filename: filename.clone(),
-                                                local_path: Some(path.clone()),
-                                            },
-                                            key,
-                                        )
-                                        .with_created_at(created_at),
-                                        cx,
-                                    );
-                                }
-                            });
-                            window.close_dialog(cx);
+                                    let created_at = Some(jiff::Timestamp::now().to_string());
+                                    let command = if let Some(image) = &staged {
+                                        Command::SendClipboardImage {
+                                            thread: thread.clone(),
+                                            image: image.clone(),
+                                            key: key.clone(),
+                                            created_at: created_at.clone(),
+                                        }
+                                    } else {
+                                        Command::SendImage {
+                                            thread: thread.clone(),
+                                            path: path.clone(),
+                                            key: key.clone(),
+                                            created_at: created_at.clone(),
+                                        }
+                                    };
+                                    if this.command(command) {
+                                        this.show_submission(
+                                            PendingSend::new(
+                                                &account,
+                                                &thread,
+                                                SendContent::Image {
+                                                    source_id: String::new(),
+                                                    filename: filename.clone(),
+                                                    local_path: Some(path.clone()),
+                                                },
+                                                key,
+                                            )
+                                            .with_created_at(created_at),
+                                            cx,
+                                        );
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                })
+                                .unwrap_or(false);
+                            if sent {
+                                window.close_dialog(cx);
+                            }
                         }),
                 )
         });
@@ -513,5 +620,35 @@ fn attachment_thumbnail(preview: &AttachmentPreview) -> AnyElement {
             .text_color(rgb(MUTED))
             .child("Preparing preview…")
             .into_any_element(),
+    }
+}
+
+fn clipboard_image_bytes(item: ClipboardItem) -> Option<Result<Vec<u8>, &'static str>> {
+    item.into_entries().find_map(|entry| match entry {
+        ClipboardEntry::Image(image) => Some(
+            if image.bytes.len() > whochats::attachments::MAX_CLIPBOARD_BYTES {
+                Err("Clipboard image exceeds 32 MiB")
+            } else {
+                Ok(image.bytes)
+            },
+        ),
+        _ => None,
+    })
+}
+
+#[cfg(test)]
+mod clipboard_tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn clipboard_image_detection_leaves_text_to_the_input() {
+        let text = ClipboardItem::new_string("ordinary text".into());
+        assert_eq!(clipboard_image_bytes(text.clone()), None);
+        assert_eq!(text.text().as_deref(), Some("ordinary text"));
+        let image = Image::from_bytes(ImageFormat::Png, vec![1, 2, 3]);
+        assert_eq!(
+            clipboard_image_bytes(ClipboardItem::new_image(&image)),
+            Some(Ok(vec![1, 2, 3]))
+        );
     }
 }

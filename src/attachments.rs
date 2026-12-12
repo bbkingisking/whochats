@@ -1,6 +1,8 @@
 use anyhow::{Context, Result, bail, ensure};
 use std::{io::Read, path::Path, process::Command};
 
+pub const MAX_CLIPBOARD_BYTES: usize = 32 * 1024 * 1024;
+
 #[derive(Debug, PartialEq)]
 pub enum Kind {
     Image,
@@ -123,9 +125,110 @@ pub fn video_thumbnail(path: &Path) -> Result<image::Frame> {
     Ok(image::Frame::new(pixels))
 }
 
+/// Shared ownership spans preview closures and the bounded worker queue. Once the
+/// journal owns the path, dropping UI copies must no longer remove recovery data.
+#[derive(Clone, Debug)]
+pub struct StagedImage(std::sync::Arc<StagedFile>);
+#[derive(Debug)]
+struct StagedFile {
+    path: std::path::PathBuf,
+    journaled: std::sync::atomic::AtomicBool,
+}
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if !self.journaled.load(std::sync::atomic::Ordering::Acquire) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+impl StagedImage {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let directory = crate::state::default_path()?
+            .parent()
+            .context("State path needs a parent")?
+            .join("pasted-images");
+        Self::from_bytes_in(bytes, &directory)
+    }
+    pub(crate) fn from_bytes_in(bytes: &[u8], directory: &Path) -> Result<Self> {
+        ensure!(
+            bytes.len() <= MAX_CLIPBOARD_BYTES,
+            "Clipboard image exceeds 32 MiB"
+        );
+        let mut reader =
+            image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(16384);
+        limits.max_image_height = Some(16384);
+        limits.max_alloc = Some(128 * 1024 * 1024);
+        reader.limits(limits);
+        let pixels = reader.decode().context("Cannot decode clipboard image")?;
+        let mut output = std::io::Cursor::new(Vec::new());
+        pixels.write_to(&mut output, image::ImageFormat::Png)?;
+        ensure!(
+            output.get_ref().len() <= 8 * 1024 * 1024,
+            "Clipboard photo exceeds 8 MiB"
+        );
+        std::fs::create_dir_all(&directory)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let mut file = tempfile::Builder::new()
+            .prefix("Screenshot-")
+            .suffix(".png")
+            .tempfile_in(directory)?;
+        use std::io::Write;
+        file.write_all(output.get_ref())?;
+        file.as_file().sync_all()?;
+        let (_, path) = file.keep()?;
+        let staged = Self(std::sync::Arc::new(StagedFile {
+            path,
+            journaled: std::sync::atomic::AtomicBool::new(false),
+        }));
+        std::fs::File::open(directory)?.sync_all()?;
+        Ok(staged)
+    }
+    pub fn path(&self) -> &Path {
+        &self.0.path
+    }
+    pub fn retain_for_recovery(&self) {
+        self.0
+            .journaled
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn clipboard_png() -> Vec<u8> {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(4, 3)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        bytes.into_inner()
+    }
+
+    #[test]
+    fn clipboard_staging_survives_queue_rejection_and_cleans_only_after_last_owner() {
+        let directory = tempfile::tempdir().unwrap();
+        let image = StagedImage::from_bytes_in(&clipboard_png(), directory.path()).unwrap();
+        let path = image.path().to_owned();
+        assert_eq!(kind(&path).unwrap(), Kind::Image);
+        assert_eq!(image::image_dimensions(&path).unwrap(), (4, 3));
+        let (sender, receiver) = std::sync::mpsc::sync_channel(0);
+        assert!(sender.try_send(image.clone()).is_err());
+        assert!(path.exists());
+        let dialog = image.clone();
+        drop(image);
+        assert!(path.exists());
+        drop(dialog);
+        assert!(!path.exists());
+        drop(receiver);
+        assert!(StagedImage::from_bytes_in(b"invalid", directory.path()).is_err());
+    }
 
     #[test]
     fn image_preview_preserves_aspect_ratio_and_converts_to_gpui_channels() {

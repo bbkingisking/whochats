@@ -218,6 +218,16 @@ impl Worker {
         key: String,
         created_at: Option<String>,
     ) -> Result<()> {
+        self.send_image_owned(thread, path, key, created_at, None)
+    }
+    pub(super) fn send_image_owned(
+        &mut self,
+        thread: String,
+        path: PathBuf,
+        key: String,
+        created_at: Option<String>,
+        staged: Option<crate::attachments::StagedImage>,
+    ) -> Result<()> {
         use std::io::Read;
         let account = self.view.account.clone().ok_or(Error::NoAccount)?;
         let filename = path
@@ -225,12 +235,31 @@ impl Worker {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
+        self.view.local.begin_content_at(
+            &account.id,
+            &thread,
+            SendContent::Image {
+                source_id: String::new(),
+                filename: filename.clone(),
+                local_path: Some(path.clone()),
+            },
+            key.clone(),
+            created_at,
+        )?;
+        if let Some(image) = &staged {
+            self.view.local.outbox.last_mut().unwrap().staged_image = Some(path.clone());
+            // Even a persistence error keeps the in-memory recovery record usable.
+            image.retain_for_recovery();
+        }
+        if let Err(error) = self.save() {
+            self.view
+                .local
+                .resolve(&key, SendStage::Failed("Could not save photo send".into()));
+            return Err(error);
+        }
         let result = (|| -> Result<String> {
             if !account.authenticated || account.connection != "online" {
                 return Err(Error::PhotoDisconnected);
-            }
-            if self.view.local.outbox.iter().any(|s| s.key == key) {
-                return Err(Error::SendKeyExists);
             }
             let file = std::fs::File::open(&path).map_err(Error::OpenPhoto)?;
             if !file.metadata()?.is_file() {
@@ -259,28 +288,22 @@ impl Worker {
                 .to_owned())
         })();
         match result {
-            Ok(source_id) => self.send_content(
-                thread,
-                SendContent::Image {
+            Ok(source_id) => {
+                let content = SendContent::Image {
                     source_id,
                     filename,
-                    local_path: Some(path.clone()),
-                },
-                key,
-                created_at,
-            ),
+                    local_path: Some(path),
+                };
+                self.view
+                    .local
+                    .outbox
+                    .iter_mut()
+                    .find(|send| send.key == key)
+                    .unwrap()
+                    .content = content.clone();
+                self.submit_content(thread, content, key)
+            }
             Err(error) => {
-                self.view.local.begin_content_at(
-                    &account.id,
-                    &thread,
-                    SendContent::Image {
-                        source_id: String::new(),
-                        filename,
-                        local_path: Some(path.clone()),
-                    },
-                    key.clone(),
-                    created_at,
-                )?;
                 self.view
                     .local
                     .resolve(&key, SendStage::Failed(error.to_string()));

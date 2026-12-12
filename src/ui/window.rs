@@ -36,6 +36,15 @@ pub(crate) fn open(connection: Connection, cx: &mut gpui_kit::App) -> Task<Resul
             Some("QuoteNavigation > Input"),
         ),
     ]);
+    cx.bind_keys([KeyBinding::new(
+        if cfg!(target_os = "macos") {
+            "cmd-v"
+        } else {
+            "ctrl-v"
+        },
+        super::PasteImage,
+        Some("Composer > Input"),
+    )]);
     cx.set_app_identity(crate::app::ID, crate::app::NAME);
     crate::appearance::init(cx);
     crate::settings::init(cx);
