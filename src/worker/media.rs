@@ -2,50 +2,37 @@ use super::*;
 use crate::stickers::ImageTarget;
 impl Worker {
     pub(super) fn sticker_collection(&mut self, collection: String) -> Result<()> {
+        let account = self
+            .view
+            .account
+            .as_ref()
+            .ok_or(Error::NoAccount)?
+            .id
+            .clone();
+        let backend = self.backend()?.clone();
         Arc::make_mut(&mut self.view.sticker_images)
             .retain(|_, image| !matches!(image, ImageLoad::Failed(_)));
-        #[derive(serde::Deserialize)]
-        struct Collections {
-            items: Vec<stickers::Collection>,
-        }
-        #[derive(serde::Deserialize)]
-        struct Items {
-            items: Vec<stickers::Item>,
-        }
-        let result = (|| -> Result<Library> {
-            let collections: Collections = self
-                .backend()?
-                .collections(&self.view.account.as_ref().ok_or(Error::NoAccount)?.id)?;
-            let selected = collections
-                .items
-                .iter()
-                .find(|c| c.id == collection)
-                .ok_or(Error::CollectionUnavailable)?;
-            let items: Items = if let Some(pack) = &selected.pack_id {
-                self.backend()?.sticker_items(
-                    &self.view.account.as_ref().ok_or(Error::NoAccount)?.id,
-                    Some(pack),
-                )?
-            } else {
-                self.backend()?.sticker_items(
-                    &self.view.account.as_ref().ok_or(Error::NoAccount)?.id,
-                    None,
-                )?
-            };
-            Ok(Library::Ready {
-                collections: Arc::new(collections.items),
-                collection: collection.clone(),
-                items: Arc::new(items.items),
-            })
-        })();
-        self.view.stickers = match result {
-            Ok(library) => library,
-            Err(error) => Library::Failed {
-                collection,
-                error: error.to_string(),
-            },
+        let collections = self.view.stickers.collections();
+        self.view.stickers = Library::Loading {
+            collections: collections.clone(),
+            collection: collection.clone(),
         };
+        self.collection_loader.request(CollectionJob {
+            backend,
+            account,
+            collection,
+            collections,
+        });
         Ok(())
+    }
+    pub(super) fn finish_collection(&mut self) {
+        if let Some((account, library)) = self.collection_loader.poll()
+            && self.view.account.as_ref().is_some_and(|a| a.id == account)
+            && matches!(&self.view.stickers, Library::Loading { collection, .. }
+                if Some(collection.as_str()) == library.collection())
+        {
+            self.view.stickers = library;
+        }
     }
     pub(super) fn open_video(&mut self, key: ImageKey) -> Result<()> {
         if !matches!(&key.target, ImageTarget::VideoThumbnail(_)) {
@@ -400,5 +387,99 @@ impl Worker {
             Err(error) => Phase::Failed(error.to_string()),
         };
         Ok(())
+    }
+}
+
+struct CollectionJob {
+    backend: Backend,
+    account: String,
+    collection: String,
+    collections: Arc<Vec<stickers::Collection>>,
+}
+#[derive(Default)]
+pub(super) struct CollectionLoader {
+    running: Option<(
+        Receiver<(String, Library)>,
+        Arc<std::sync::atomic::AtomicBool>,
+    )>,
+    pending: Option<CollectionJob>,
+}
+impl CollectionLoader {
+    pub(super) fn busy(&self) -> bool {
+        self.running.is_some()
+    }
+    fn request(&mut self, job: CollectionJob) {
+        if let Some((_, cancelled)) = &self.running {
+            cancelled.store(true, std::sync::atomic::Ordering::Release);
+        }
+        self.pending = Some(job);
+        self.poll();
+    }
+    fn poll(&mut self) -> Option<(String, Library)> {
+        let mut result = None;
+        if let Some((rx, cancelled)) = &self.running {
+            match rx.try_recv() {
+                Ok(value) => {
+                    if !cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                        result = Some(value);
+                    }
+                    self.running = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.running = None,
+                Err(mpsc::TryRecvError::Empty) => return None,
+            }
+        }
+        if let Some(mut job) = self.pending.take() {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop = cancelled.clone();
+            self.running = Some((rx, cancelled));
+            thread::spawn(move || {
+                #[derive(serde::Deserialize)]
+                struct Collections {
+                    items: Vec<stickers::Collection>,
+                }
+                #[derive(serde::Deserialize)]
+                struct Items {
+                    items: Vec<stickers::Item>,
+                }
+                let result = (|| -> Result<Library> {
+                    if job.collections.is_empty() {
+                        let tabs: Collections = job.backend.collections(&job.account)?;
+                        job.collections = Arc::new(tabs.items);
+                    }
+                    if stop.load(std::sync::atomic::Ordering::Acquire) {
+                        return Ok(Library::Empty);
+                    }
+                    let selected = job
+                        .collections
+                        .iter()
+                        .find(|c| c.id == job.collection)
+                        .ok_or(Error::CollectionUnavailable)?;
+                    let items: Items = job
+                        .backend
+                        .sticker_items(&job.account, selected.pack_id.as_deref())?;
+                    Ok(Library::Ready {
+                        collections: job.collections.clone(),
+                        collection: job.collection.clone(),
+                        items: Arc::new(items.items),
+                    })
+                })();
+                let library = result.unwrap_or_else(|error| Library::Failed {
+                    collections: job.collections,
+                    collection: job.collection,
+                    error: error.to_string(),
+                });
+                let _ = tx.send((job.account, library));
+            });
+        }
+        result
+    }
+}
+impl Drop for CollectionLoader {
+    fn drop(&mut self) {
+        if let Some((_, cancelled)) = &self.running {
+            cancelled.store(true, std::sync::atomic::Ordering::Release);
+        }
     }
 }

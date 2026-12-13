@@ -300,17 +300,19 @@ impl ChatWindow {
         let Panel::Open { collection } = &self.stickers.panel else {
             return div().into_any_element();
         };
-        let (collections, items, error) = match &self.view.stickers {
+        let collections = self.view.stickers.collections();
+        let (items, error) = match &self.view.stickers {
             Library::Ready {
-                collections,
                 collection: loaded,
                 items,
-            } if loaded == collection => (collections.as_ref().clone(), items.clone(), None),
+                ..
+            } if loaded == collection => (items.clone(), None),
             Library::Failed {
                 collection: loaded,
                 error,
-            } if loaded == collection => (vec![], Arc::new(Vec::new()), Some(error.clone())),
-            _ => (vec![], Arc::new(Vec::new()), None),
+                ..
+            } if loaded == collection => (Arc::new(Vec::new()), Some(error.clone())),
+            _ => (Arc::new(Vec::new()), None),
         };
         let fallback = Collection {
             id: "saved".into(),

@@ -285,6 +285,7 @@ pub fn start_with<G: Send + 'static>(
                 refresh_selected: false,
                 notification_events: notifications::Events::default(),
                 prefetch: prefetch::Prefetch::default(),
+                collection_loader: media::CollectionLoader::default(),
             };
             let mut next_poll = Instant::now();
             let mut save_due: Option<Instant> = None;
@@ -296,7 +297,7 @@ pub fn start_with<G: Send + 'static>(
                 }
                 let deadline = save_due.map_or(next_poll, |due| due.min(next_poll));
                 let wait = deadline.saturating_duration_since(Instant::now());
-                let wait = if worker.prefetch.busy() {
+                let wait = if worker.prefetch.busy() || worker.collection_loader.busy() {
                     wait.min(Duration::from_millis(100))
                 } else {
                     wait
@@ -357,6 +358,7 @@ pub fn start_with<G: Send + 'static>(
                         }
                     }
                 }
+                worker.finish_collection();
                 worker.snapshot_history();
                 worker.view.revision = worker.view.revision.saturating_add(1);
                 if matches!(
@@ -401,6 +403,7 @@ struct Worker {
     refresh_selected: bool,
     notification_events: notifications::Events,
     prefetch: prefetch::Prefetch,
+    collection_loader: media::CollectionLoader,
 }
 const HISTORY_CONVERSATIONS: usize = 50;
 const HISTORY_MESSAGES: usize = 10_000;

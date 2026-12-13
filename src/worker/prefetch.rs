@@ -303,6 +303,7 @@ mod tests {
             refresh_selected: false,
             notification_events: notifications::Events::default(),
             prefetch: Prefetch::default(),
+            collection_loader: media::CollectionLoader::default(),
         }
     }
     fn completed(worker: &mut Worker, cancelled: Arc<AtomicBool>) {

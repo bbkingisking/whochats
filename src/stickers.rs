@@ -122,16 +122,29 @@ pub enum Library {
         collection: String,
         items: Arc<Vec<Item>>,
     },
+    Loading {
+        collections: Arc<Vec<Collection>>,
+        collection: String,
+    },
     Failed {
+        collections: Arc<Vec<Collection>>,
         collection: String,
         error: String,
     },
 }
 impl Library {
+    pub fn collections(&self) -> Arc<Vec<Collection>> {
+        match self {
+            Self::Ready { collections, .. }
+            | Self::Loading { collections, .. }
+            | Self::Failed { collections, .. } => collections.clone(),
+            Self::Empty => Arc::new(Vec::new()),
+        }
+    }
     pub fn collection(&self) -> Option<&str> {
         match self {
             Self::Ready { collection, .. } | Self::Failed { collection, .. } => Some(collection),
-            Self::Empty => None,
+            Self::Empty | Self::Loading { .. } => None,
         }
     }
 }

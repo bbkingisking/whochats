@@ -109,6 +109,7 @@ fn submission_content(response: Option<&'static str>, content: SendContent) -> (
         refresh_selected: false,
         notification_events: notifications::Events::default(),
         prefetch: prefetch::Prefetch::default(),
+        collection_loader: media::CollectionLoader::default(),
     };
     worker
         .view
@@ -1740,5 +1741,70 @@ fn confirmed_media_export_survives_conversation_switch_and_finishes_in_snapshot(
     );
     assert_eq!(fs::read(output).unwrap(), b"original media");
     worker.media.take();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn sticker_tabs_survive_loading_and_only_latest_selection_is_loaded() {
+    let (mut worker, directory) = submission(None);
+    let tabs = Arc::new(vec![
+        stickers::Collection {
+            id: "saved".into(),
+            title: "Saved".into(),
+            pack_id: None,
+        },
+        stickers::Collection {
+            id: "other".into(),
+            title: "Other".into(),
+            pack_id: Some("pack".into()),
+        },
+    ]);
+    worker.view.stickers = Library::Ready {
+        collections: tabs.clone(),
+        collection: "saved".into(),
+        items: Arc::new(vec![]),
+    };
+    let (started, starts) = mpsc::sync_channel(1);
+    let (release, released) = mpsc::sync_channel(1);
+    let released = std::sync::Mutex::new(released);
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed = calls.clone();
+    worker.backend = Some(Backend::stub(move |name, args| {
+        assert_eq!(name, "sticker_items");
+        let mut calls = observed.lock().unwrap();
+        calls.push(args["pack"].clone());
+        if calls.len() == 1 {
+            started.send(()).unwrap();
+            released
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            bail!("obsolete request failed");
+        }
+        Ok(json!({"items": []}))
+    }));
+    worker.sticker_collection("other".into()).unwrap();
+    starts.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(worker.view.stickers.collections().len(), 2);
+    worker.sticker_collection("other".into()).unwrap();
+    worker.sticker_collection("saved".into()).unwrap();
+    assert_eq!(worker.view.stickers.collections().len(), 2);
+    release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while worker.view.stickers.collection() != Some("saved") {
+        assert!(
+            Instant::now() < deadline,
+            "latest collection never completed"
+        );
+        worker.finish_collection();
+        thread::yield_now();
+    }
+    assert!(matches!(worker.view.stickers, Library::Ready { .. }));
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        2,
+        "intermediate selection must be skipped"
+    );
     fs::remove_dir_all(directory).unwrap();
 }
