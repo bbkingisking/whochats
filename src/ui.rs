@@ -981,7 +981,6 @@ impl ChatWindow {
                 .with_variant(BubbleVariant::Tinted)
                 .content(
                     BubbleContent::new()
-                        .map(|bubble| bubble_tail_surface(bubble, true, color, Some(border)))
                         .text_color(rgb(TEXT))
                         .bg(rgb(color))
                         .border_1()
@@ -1686,81 +1685,6 @@ fn empty_state(title: &str, description: &str) -> EmptyState {
         EmptyHeader::new()
             .title(EmptyTitle::new().child(title.to_owned()))
             .description(EmptyDescription::new().child(description.to_owned())),
-    )
-}
-
-// Keep the tip on the avatar's bottom baseline. It fits within the existing
-// row gap; the one-pixel overlap joins filled and bordered surfaces cleanly.
-fn bubble_tail_surface<E: Styled + ParentElement>(
-    surface: E,
-    outgoing: bool,
-    color: u32,
-    border: Option<u32>,
-) -> E {
-    let mut surface = surface.relative();
-    surface.style().overflow.x = Some(Overflow::Visible);
-    surface.style().overflow.y = Some(Overflow::Visible);
-    let surface = if outgoing {
-        surface.rounded_br(px(0.))
-    } else {
-        surface.rounded_bl(px(0.))
-    };
-    surface.child(
-        canvas(
-            |_, _, _| {},
-            move |bounds, _, window, _| {
-                let (left, right) = (bounds.left(), bounds.right());
-                let (top, bottom) = (bounds.top(), bounds.bottom());
-                let (start, tip, bend) = if outgoing {
-                    (
-                        point(left, top),
-                        point(right, bottom),
-                        point(
-                            left + bounds.size.width * 0.05,
-                            top + bounds.size.height * 0.9,
-                        ),
-                    )
-                } else {
-                    (
-                        point(right, top),
-                        point(left, bottom),
-                        point(
-                            left + bounds.size.width * 0.95,
-                            top + bounds.size.height * 0.9,
-                        ),
-                    )
-                };
-                let join = point(start.x, bottom);
-                let mut fill = PathBuilder::fill();
-                fill.move_to(start);
-                fill.curve_to(tip, bend);
-                fill.line_to(join);
-                fill.close();
-                if let Ok(path) = fill.build() {
-                    window.paint_path(path, rgb(color));
-                }
-                if let Some(border) = border {
-                    let mut edge = PathBuilder::stroke(px(1.));
-                    edge.move_to(start);
-                    edge.curve_to(tip, bend);
-                    edge.line_to(join);
-                    if let Ok(path) = edge.build() {
-                        window.paint_path(path, rgb(border));
-                    }
-                }
-            },
-        )
-        .absolute()
-        .bottom_0()
-        .w(px(7.))
-        .h(px(10.))
-        .map(|tail| {
-            if outgoing {
-                tail.right(px(-6.))
-            } else {
-                tail.left(px(-6.))
-            }
-        }),
     )
 }
 
