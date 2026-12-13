@@ -422,3 +422,118 @@ fn text_send_limit_counts_utf8_bytes_and_rejects_before_backend_io() {
     }
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
+
+#[test]
+fn worker_with_stale_login_and_retained_sends_stays_idle_on_connected_stream() {
+    let directory = tempfile::tempdir().unwrap();
+    let state_file = directory.path().join("client.json");
+    let mut state = crate::state::ClientState {
+        account: Some("account".into()),
+        login: Some(crate::login::Attempt {
+            account: "account".into(),
+            key: "lost-login".into(),
+            qr: false,
+            operation: None,
+        }),
+        ..Default::default()
+    };
+    for index in 0..100 {
+        let mut send = crate::state::PendingSend::new(
+            "account",
+            "inactive",
+            SendContent::Text {
+                text: "sent".into(),
+            },
+            format!("key-{index}"),
+        );
+        send.stage = crate::state::SendStage::Accepted;
+        send.message_id = Some(format!("message-{index}"));
+        state.outbox.push(send);
+    }
+    state.save(&state_file).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let backend = Backend::connect(
+        listener.local_addr().unwrap(),
+        "secret".into(),
+        "server".into(),
+    )
+    .unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let (requests, received) = std::sync::mpsc::channel();
+    let (stop, stopped) = std::sync::mpsc::channel();
+    let peer = std::thread::spawn(move || {
+        let mut streams = Vec::new();
+        loop {
+            match listener.accept() {
+                Ok((socket, _)) => {
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut reader = BufReader::new(socket);
+                    let mut request = String::new();
+                    reader.read_line(&mut request).unwrap();
+                    loop {
+                        let mut line = String::new();
+                        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let route = request.split_whitespace().nth(1).unwrap().to_owned();
+                    if route.starts_with("/v1/accounts/account/events/stream?") {
+                        write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n: connected\n\n").unwrap();
+                        reader.get_mut().flush().unwrap();
+                        streams.push(reader.into_inner());
+                    } else {
+                        let body = if route == "/v1/accounts" {
+                            r#"{"items":[{"id":"account","authenticated":true,"connection":"online"}]}"#
+                        } else if route.starts_with("/v1/accounts/account/threads?") {
+                            r#"{"items":[]}"#
+                        } else if route.starts_with("/v1/accounts/account/events?") {
+                            r#"{"items":[],"nextCursor":"42"}"#
+                        } else {
+                            panic!("Unexpected request: {route}")
+                        };
+                        write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                    }
+                    if requests.send(route).is_err() {
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    match stopped.recv_timeout(Duration::from_millis(10)) {
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        _ => break,
+                    }
+                }
+                Err(error) => panic!("Accept failed: {error}"),
+            }
+        }
+    });
+    let (_connection, session) = crate::worker::start(crate::worker::Settings {
+        backend,
+        state_file: state_file.clone(),
+    })
+    .unwrap();
+    let mut event_reads = 0;
+    while event_reads < 2 {
+        let route = received.recv_timeout(Duration::from_secs(5)).unwrap();
+        if route.starts_with("/v1/accounts/account/events?") {
+            event_reads += 1
+        }
+    }
+    // Observe the actual worker across two former one-second polling intervals.
+    assert!(matches!(
+        received.recv_timeout(Duration::from_millis(2200)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ));
+    assert!(
+        crate::state::ClientState::load(&state_file)
+            .unwrap()
+            .login
+            .is_none()
+    );
+    drop(session);
+    stop.send(()).unwrap();
+    peer.join().unwrap();
+}

@@ -122,13 +122,21 @@ impl Worker {
         let Some(attempt) = self.view.local.login.as_ref() else {
             return Ok(());
         };
-        let Some(id) = attempt.operation.clone() else {
-            return Ok(());
-        };
         let account = self.view.account.as_ref().ok_or(Error::NoAccount)?;
         if attempt.account != account.id {
             return Err(Error::LoginAccountMismatch);
         }
+        let Some(id) = attempt.operation.clone() else {
+            if account.authenticated {
+                // An admission with a lost response no longer needs replay once
+                // this account is authenticated. Do not retain it as pending.
+                log::debug!("Clearing unadmitted sign-in journal for authenticated account");
+                self.view.local.login = None;
+                self.view.login = crate::login::Login::default();
+                self.save()?;
+            }
+            return Ok(());
+        };
         let Some(operation): Option<Operation> = self.backend()?.operation(&account.id, &id)?
         else {
             self.view.local.login = None;

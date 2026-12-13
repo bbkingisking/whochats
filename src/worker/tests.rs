@@ -2016,11 +2016,128 @@ fn accepted_sends_outside_loaded_history_do_not_schedule_polling() {
     assert_eq!(worker.retry_delay(), None);
 
     worker.view.local.outbox[0].stage = SendStage::Pending("receipt".into());
-    assert_eq!(worker.retry_delay(), Some(Duration::from_secs(1)));
-    worker.view.local.outbox[0].dismissed = true;
+    assert_eq!(worker.operation_delay(), Some(Duration::from_secs(1)));
     assert_eq!(worker.retry_delay(), None);
+    worker.view.local.outbox[0].dismissed = true;
+    assert_eq!(worker.operation_delay(), None);
     worker.view.local.outbox[0].dismissed = false;
     worker.view.local.outbox[0].account = "another-account".into();
+    assert_eq!(worker.operation_delay(), None);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn authenticated_account_clears_unadmitted_login_without_scheduling_refreshes() {
+    let (mut worker, directory) =
+        submission(Some(r#"{"state":"accepted","localMessageId":"old"}"#));
+    worker.view.error = None;
+    worker.initialized = true;
+    worker.events = Some("42".into());
+    worker.view.local.outbox = vec![worker.view.local.outbox[0].clone(); 100];
+    worker.view.local.login = Some(crate::login::Attempt {
+        account: "test-account".into(),
+        key: "lost-login-admission".into(),
+        qr: false,
+        operation: None,
+    });
+    // Even before cleanup, an unadmitted login cannot schedule status polling.
     assert_eq!(worker.retry_delay(), None);
+    assert_eq!(worker.operation_delay(), None);
+    let (backend, peer) = scripted_backend(vec![
+        (
+            call!("accounts", {}),
+            200,
+            json!({"items":[{"id":"test-account","authenticated":true,"connection":"online"}]}),
+        ),
+        (
+            call!("events", {"after":"42"}),
+            200,
+            json!({"items":[],"nextCursor":"42"}),
+        ),
+    ]);
+    worker.backend = Some(backend);
+    worker.poll_mode(false).unwrap();
+    assert!(worker.view.local.login.is_none());
+    assert!(
+        ClientState::load(&worker.settings.state_file)
+            .unwrap()
+            .login
+            .is_none()
+    );
+    assert_eq!(worker.retry_delay(), None);
+    assert_eq!(worker.operation_delay(), None);
+    peer.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn pending_send_timer_only_reads_its_receipt_and_stops_when_accepted() {
+    let (mut worker, directory) = submission(Some(r#"{"id":"receipt","state":"queued"}"#));
+    worker.view.error = None;
+    worker.initialized = true;
+    worker.events = Some("42".into());
+    let (backend, peer) = scripted_backend(vec![
+        (
+            call!("send_by_key", {"key":"retained-key"}),
+            200,
+            json!({"id":"receipt","state":"queued"}),
+        ),
+        (
+            call!("send_by_key", {"key":"retained-key"}),
+            200,
+            json!({"id":"receipt","state":"accepted","localMessageId":"new"}),
+        ),
+    ]);
+    worker.backend = Some(backend);
+    assert_eq!(worker.retry_delay(), None);
+    assert_eq!(worker.operation_delay(), Some(Duration::from_secs(1)));
+    assert!(!worker.poll_operations().unwrap());
+    assert_eq!(worker.retry_delay(), None);
+    assert_eq!(worker.operation_delay(), Some(Duration::from_secs(1)));
+    assert!(!worker.poll_operations().unwrap());
+    assert_eq!(worker.view.local.outbox[0].stage, SendStage::Accepted);
+    assert!(worker.view.local.outbox[0].awaiting_history);
+    assert_eq!(worker.retry_delay(), None);
+    assert_eq!(worker.operation_delay(), None);
+    peer.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn admitted_login_timer_only_reads_operation_until_account_refresh_is_needed() {
+    let (mut worker, directory) = submission(Some(r#"{"state":"accepted"}"#));
+    worker.view.error = None;
+    worker.initialized = true;
+    worker.events = Some("42".into());
+    worker.view.local.outbox.clear();
+    worker.view.account.as_mut().unwrap().authenticated = false;
+    worker.view.local.login = Some(crate::login::Attempt {
+        account: "test-account".into(),
+        key: "login-key".into(),
+        qr: false,
+        operation: Some("login-one".into()),
+    });
+    let (backend, peer) = scripted_backend(vec![
+        (
+            call!("operation", {"id":"login-one"}),
+            200,
+            json!({"id":"login-one","accountId":"test-account","kind":"login","state":"awaiting_approval","result":{}}),
+        ),
+        (
+            call!("operation", {"id":"login-one"}),
+            200,
+            json!({"id":"login-one","accountId":"test-account","kind":"login","state":"succeeded","result":{}}),
+        ),
+    ]);
+    worker.backend = Some(backend);
+    assert_eq!(worker.retry_delay(), None);
+    assert_eq!(worker.operation_delay(), Some(Duration::from_secs(1)));
+    assert!(!worker.poll_operations().unwrap());
+    assert!(worker.poll_operations().unwrap());
+    assert!(worker.view.local.login.is_none());
+    worker.view.account.as_mut().unwrap().authenticated = true;
+    assert_eq!(worker.retry_delay(), None);
+    assert_eq!(worker.operation_delay(), None);
+    peer.join().unwrap();
     fs::remove_dir_all(directory).unwrap();
 }

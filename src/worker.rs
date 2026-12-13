@@ -342,6 +342,7 @@ pub fn start_with<G: Send + 'static>(
                 worker.view.local.outbox.len()
             );
             let mut next_poll = Some(Instant::now());
+            let mut next_operation = None;
             let mut full_refresh = true;
             let mut stream: Option<crate::backend::EventStream> = None;
             let mut save_due: Option<Instant> = None;
@@ -351,7 +352,7 @@ pub fn start_with<G: Send + 'static>(
                     Ok(false) => {}
                     Err(error) => worker.view.persistence_error = Some(error.to_string()),
                 }
-                let deadline = [save_due, next_poll].into_iter().flatten().min()
+                let deadline = [save_due, next_poll, next_operation].into_iter().flatten().min()
                     .unwrap_or_else(|| Instant::now() + Duration::from_secs(86400));
                 let wait = deadline.saturating_duration_since(Instant::now());
                 let wait = if worker.prefetch.busy() || worker.collection_loader.busy() {
@@ -392,6 +393,7 @@ pub fn start_with<G: Send + 'static>(
                                         account.connection = "unavailable".into();
                                     }
                                 } else {
+                                    log::debug!("Refreshing after stream activity (reconcile={reconcile})");
                                     if let Some(stream) = &stream {
                                         stream.acknowledge();
                                     }
@@ -435,6 +437,23 @@ pub fn start_with<G: Send + 'static>(
                         account.connection = "unavailable".into();
                     }
                     next_poll = worker.retry_delay().map(|delay| Instant::now() + delay);
+                    next_operation = worker.operation_delay().map(|delay| Instant::now() + delay);
+                } else if next_operation.is_some_and(|due| Instant::now() >= due) {
+                    match worker.poll_operations() {
+                        Ok(refresh_account) => {
+                            worker.view.error = None;
+                            if refresh_account {
+                                next_poll = Some(Instant::now());
+                                full_refresh = true;
+                            }
+                            next_operation = worker.operation_delay().map(|delay| Instant::now() + delay);
+                        }
+                        Err(error) => {
+                            log::warn!("Operation status check failed ({})", error.kind());
+                            worker.view.error = Some(error.to_string());
+                            next_operation = Some(Instant::now() + Duration::from_secs(5));
+                        }
+                    }
                 }
                 if let Some(account) = worker.view.account.as_ref() {
                     if stream.as_ref().is_none_or(|stream| stream.account != account.id) {
@@ -457,6 +476,9 @@ pub fn start_with<G: Send + 'static>(
                 if next_poll.is_none() {
                     next_poll = worker.retry_delay().map(|delay| Instant::now() + delay);
                 }
+                next_operation = worker.operation_delay().map(|delay| {
+                    next_operation.unwrap_or_else(|| Instant::now() + delay)
+                });
                 worker.finish_collection();
                 worker.snapshot_history();
                 worker.view.revision = worker.view.revision.saturating_add(1);
@@ -562,30 +584,63 @@ impl Worker {
         if self.view.account.as_ref().is_some_and(|a| a.authenticated) && self.events.is_none() {
             return Some(Duration::ZERO);
         }
-        if (self
-            .view
+        None
+    }
+    fn pending_send(&self, send: &crate::state::PendingSend) -> bool {
+        !send.dismissed
+            && self
+                .view
+                .account
+                .as_ref()
+                .is_some_and(|a| a.id == send.account)
+            && matches!(send.stage, SendStage::Pending(_))
+    }
+    fn login_needs_account(&self) -> bool {
+        self.view
             .login
             .operation
             .as_ref()
             .is_some_and(|op| op.state == "succeeded")
-            && self.view.account.as_ref().is_some_and(|a| !a.authenticated))
-            || self.view.local.login.is_some()
-            || self.view.local.outbox.iter().any(|send| {
-                // Accepted sends may remain outside loaded history indefinitely.
-                // Only an unfinished backend operation needs a status retry;
-                // history is reconciled on stream events and conversation opens.
-                !send.dismissed
-                    && self
-                        .view
-                        .account
-                        .as_ref()
-                        .is_some_and(|a| a.id == send.account)
-                    && matches!(send.stage, SendStage::Pending(_))
-            })
-        {
-            return Some(Duration::from_secs(1));
+            && self.view.account.as_ref().is_some_and(|a| !a.authenticated)
+    }
+    fn operation_delay(&self) -> Option<Duration> {
+        let admitted_login = self.view.local.login.as_ref().is_some_and(|attempt| {
+            attempt.operation.is_some()
+                && self
+                    .view
+                    .account
+                    .as_ref()
+                    .is_some_and(|a| a.id == attempt.account)
+        });
+        (admitted_login
+            || self.login_needs_account()
+            || self
+                .view
+                .local
+                .outbox
+                .iter()
+                .any(|send| self.pending_send(send)))
+        .then_some(Duration::from_secs(1))
+    }
+    /// A pending receipt must never schedule a general account/event refresh.
+    fn poll_operations(&mut self) -> Result<bool> {
+        log::debug!("Checking pending operation status");
+        self.poll_login()?;
+        if self.login_needs_account() {
+            return Ok(true);
         }
-        None
+        let keys: Vec<_> = self
+            .view
+            .local
+            .outbox
+            .iter()
+            .filter(|send| self.pending_send(send))
+            .map(|send| send.key.clone())
+            .collect();
+        for key in keys {
+            self.lookup(&key)?;
+        }
+        Ok(false)
     }
     fn poll(&mut self) -> Result<()> {
         self.poll_mode(true)
