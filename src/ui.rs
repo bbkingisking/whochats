@@ -170,7 +170,10 @@ impl ChatWindow {
         self.show_contact_search = false;
         self.contact_search
             .update(cx, |input, cx| input.set_value("", window, cx));
-        self.chat_list.update(cx, |list, cx| list.focus(window, cx));
+        self.chat_list.update(cx, |list, cx| {
+            list.set_query("", window, cx);
+            list.focus(window, cx);
+        });
         cx.notify();
     }
 
