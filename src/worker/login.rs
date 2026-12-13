@@ -5,6 +5,14 @@ impl Worker {
         if self.automatic_login_started {
             return Ok(());
         }
+        if self
+            .view
+            .account
+            .as_ref()
+            .is_some_and(|account| account.connection == "reconnecting")
+        {
+            return Ok(());
+        }
         log::debug!("Starting automatic sign-in");
         self.automatic_login_started = true;
         // Resume admitted operations by polling. An uncertain admission retains its
@@ -19,7 +27,16 @@ impl Worker {
         {
             return Ok(());
         }
-        self.begin_login(false)
+        match self.begin_login(false) {
+            Err(error) if crate::backend::has_code(&error, "operation_in_progress") => {
+                // Admission was rejected, so retry the same journaled request after
+                // the backend's account operation finishes. No login was admitted.
+                log::debug!("Automatic sign-in waiting for backend account operation");
+                self.automatic_login_started = false;
+                Ok(())
+            }
+            result => result,
+        }
     }
 
     pub(super) fn cancel_login(&mut self) -> Result<()> {

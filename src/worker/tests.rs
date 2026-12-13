@@ -1345,6 +1345,93 @@ fn queued_snapshots_use_updated_inactive_history_and_respect_account_changes() {
 }
 
 #[test]
+fn automatic_login_waits_for_reconnection_then_starts_if_disconnected() {
+    let (mut worker, directory) = submission(None);
+    worker.automatic_login_started = false;
+    let operation = json!({"id":"automatic-login","accountId":"test-account","kind":"login","state":"resuming","result":{}});
+    let (backend, script) = scripted_backend(vec![
+        (
+            call!("accounts", {}),
+            200,
+            json!({"items":[{"id":"test-account","authenticated":false,"connection":"reconnecting"}]}),
+        ),
+        (
+            call!("accounts", {}),
+            200,
+            json!({"items":[{"id":"test-account","authenticated":false,"connection":"reconnecting"}]}),
+        ),
+        (
+            call!("accounts", {}),
+            200,
+            json!({"items":[{"id":"test-account","authenticated":false,"connection":"disconnected"}]}),
+        ),
+        (call!("login", {"qr":false}), 200, operation.clone()),
+        (call!("operation", {"id":"automatic-login"}), 200, operation),
+    ]);
+    worker.backend = Some(backend);
+    for _ in 0..2 {
+        worker.poll().unwrap();
+        assert!(!worker.automatic_login_started);
+        assert!(worker.view.local.login.is_none());
+        assert_eq!(
+            worker.view.account.as_ref().unwrap().connection,
+            "reconnecting"
+        );
+    }
+    worker.poll().unwrap();
+    assert!(worker.automatic_login_started);
+    assert!(
+        worker
+            .view
+            .local
+            .login
+            .as_ref()
+            .unwrap()
+            .operation
+            .is_some()
+    );
+    script.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn automatic_login_contention_retries_the_original_request_without_a_poll_error() {
+    let (mut worker, directory) = submission(None);
+    worker.automatic_login_started = false;
+    let account =
+        json!({"items":[{"id":"test-account","authenticated":false,"connection":"disconnected"}]});
+    let operation = json!({"id":"automatic-login","accountId":"test-account","kind":"login","state":"resuming","result":{}});
+    let (backend, script) = scripted_backend(vec![
+        (call!("accounts", {}), 200, account.clone()),
+        (
+            call!("login", {"qr":false}),
+            409,
+            json!({"error":{"code":"operation_in_progress"}}),
+        ),
+    ]);
+    worker.backend = Some(backend);
+    worker.poll().unwrap();
+    assert!(!worker.automatic_login_started);
+    let attempt = worker.view.local.login.clone().unwrap();
+    assert!(attempt.operation.is_none());
+    script.join().unwrap();
+    let (backend, script) = scripted_backend(vec![
+        (call!("accounts", {}), 200, account),
+        (
+            call!("login", {"qr":false,"key":attempt.key}),
+            200,
+            operation.clone(),
+        ),
+        (call!("operation", {"id":"automatic-login"}), 200, operation),
+    ]);
+    worker.backend = Some(backend);
+    worker.poll().unwrap();
+    assert!(worker.automatic_login_started);
+    script.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn automatic_login_is_admitted_once_and_network_failure_does_not_force_qr() {
     let (mut worker, directory) = submission(Some(r#"{"state":"accepted"}"#));
     worker.view.account.as_mut().unwrap().authenticated = false;

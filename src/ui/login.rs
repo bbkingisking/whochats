@@ -179,6 +179,7 @@ impl Render for LoginWindow {
 impl LoginWindow {
     fn login_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let operation = self.view.login.operation.as_ref();
+        let reconnecting = reconnecting(&self.view);
         let busy = operation.is_some_and(|op| !op.terminal());
         let uncertain = self
             .view
@@ -215,12 +216,12 @@ impl LoginWindow {
                     .child(element(frame, window, cx)),
             );
         }
-        if let Some(operation) =
-            operation.filter(|op| op.terminal() || op.state == "awaiting_approval")
+        if let Some(operation) = operation
+            .filter(|op| (!reconnecting && op.terminal()) || op.state == "awaiting_approval")
         {
             panel = panel.child(div().text_sm().text_center().child(operation.label()));
         }
-        if uncertain && !busy {
+        if uncertain && retry_available(&self.view) {
             panel = panel.child(
                 div()
                     .text_sm()
@@ -228,7 +229,7 @@ impl LoginWindow {
                     .child("Sign-in needs another attempt."),
             );
         }
-        if !busy && self.view.account.as_ref().is_some_and(|a| !a.authenticated) {
+        if retry_available(&self.view) {
             let qr = operation.is_some_and(|op| {
                 matches!(
                     op.state.as_str(),
@@ -274,7 +275,27 @@ impl LoginWindow {
     }
 }
 
+fn reconnecting(snapshot: &Snapshot) -> bool {
+    snapshot
+        .account
+        .as_ref()
+        .is_some_and(|account| !account.authenticated && account.connection == "reconnecting")
+}
+
+fn retry_available(snapshot: &Snapshot) -> bool {
+    !reconnecting(snapshot)
+        && snapshot.account.as_ref().is_some_and(|a| !a.authenticated)
+        && snapshot
+            .login
+            .operation
+            .as_ref()
+            .is_none_or(|op| op.terminal())
+}
+
 fn waiting_for_sign_in(snapshot: &Snapshot) -> bool {
+    if reconnecting(snapshot) {
+        return true;
+    }
     snapshot.login.qr.is_none()
         && snapshot.error.is_none()
         && !(snapshot.login.operation.is_none()
@@ -296,8 +317,32 @@ fn waiting_for_sign_in(snapshot: &Snapshot) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::waiting_for_sign_in;
+    use super::{retry_available, waiting_for_sign_in};
     use whochats::{login::Operation, model::Account, worker::Snapshot};
+
+    #[test]
+    fn reconnecting_hides_retry_for_an_unadmitted_login() {
+        let mut snapshot = Snapshot::default();
+        snapshot.account = Some(Account {
+            id: "dummy".into(),
+            authenticated: false,
+            connection: "reconnecting".into(),
+        });
+        snapshot.local.login = Some(whochats::login::Attempt {
+            account: "dummy".into(),
+            key: "retained".into(),
+            qr: false,
+            operation: None,
+        });
+        assert!(waiting_for_sign_in(&snapshot));
+        assert!(!retry_available(&snapshot));
+        snapshot.account.as_mut().unwrap().connection = "disconnected".into();
+        assert!(!waiting_for_sign_in(&snapshot));
+        assert!(retry_available(&snapshot));
+        snapshot.account.as_mut().unwrap().authenticated = true;
+        assert!(!waiting_for_sign_in(&snapshot));
+        assert!(!retry_available(&snapshot));
+    }
 
     #[test]
     fn startup_and_saved_session_sign_in_use_the_idle_loader() {
