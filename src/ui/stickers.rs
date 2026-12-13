@@ -1,5 +1,5 @@
 use super::*;
-use gpui_kit::component::{ActiveTheme, WindowExt, popover::Popover};
+use gpui_kit::component::{ActiveTheme, popover::Popover};
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
@@ -272,57 +272,6 @@ impl ChatWindow {
         };
         self.command(Command::StickerCollection(id));
         cx.notify();
-    }
-    fn choose_sticker(&mut self, draft: StickerDraft, window: &mut Window, cx: &mut Context<Self>) {
-        let Selection::Chat(thread) = &self.selection else {
-            return;
-        };
-        let Some(reply) = self.replies.get(thread).cloned() else {
-            self.send_sticker(draft, cx);
-            return;
-        };
-        let Some(account) = self.view.account.as_ref() else {
-            return;
-        };
-        let account = account.id.clone();
-        let thread = thread.clone();
-        let owner = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, _, _| {
-            let owner = owner.clone();
-            let account = account.clone();
-            let thread = thread.clone();
-            let reply = reply.clone();
-            let draft = draft.clone();
-            dialog
-                .title("Send sticker without reply?")
-                .child("Stickers cannot include a quote here. Your reply and message draft will stay in the composer.")
-                .footer(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(Button::new("cancel-sticker").label("Cancel").ghost().on_click(
-                            |_, window, cx| window.close_dialog(cx),
-                        ))
-                        .child(
-                            Button::new("confirm-unquoted-sticker")
-                                .label("Send sticker without reply")
-                                .on_click(move |_, window, cx| {
-                                    let _ = owner.update(cx, |this, cx| {
-                                        if this.view.account.as_ref().map(|a| &a.id) != Some(&account)
-                                            || !matches!(&this.selection, Selection::Chat(id) if id == &thread)
-                                            || this.replies.get(&thread) != Some(&reply)
-                                        {
-                                            this.notice = Some("The conversation or reply changed; sticker was not sent.".into());
-                                            cx.notify();
-                                            return;
-                                        }
-                                        this.send_sticker(draft.clone(), cx);
-                                    });
-                                    window.close_dialog(cx);
-                                }),
-                        ),
-                )
-        });
     }
     fn send_sticker(&mut self, draft: StickerDraft, cx: &mut Context<Self>) {
         let Selection::Chat(thread) = &self.selection else {
@@ -642,9 +591,9 @@ impl ChatWindow {
                                 label
                             }),
                     )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.choose_sticker(draft.clone(), window, cx)
-                    }))
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.send_sticker(draft.clone(), cx)),
+                    )
             }))
     }
     pub(super) fn pending_sticker(&self, draft: &StickerDraft) -> AnyElement {
