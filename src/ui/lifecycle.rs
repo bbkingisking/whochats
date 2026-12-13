@@ -37,7 +37,6 @@ pub(super) struct Retained {
     positions: VecDeque<ReadingPosition>,
     sidebar_collapsed: bool,
     sidebar_width: Pixels,
-    composer_height: Pixels,
     notice: Option<String>,
     pending_save: Option<Command>,
     confirmed_save: Option<String>,
@@ -151,7 +150,6 @@ impl Retained {
         view.reading_positions = self.positions;
         view.sidebar_collapsed = self.sidebar_collapsed;
         view.sidebar_width = self.sidebar_width;
-        view.composer_height = self.composer_height;
         view.notice = self.notice;
         view.pending_save = self.pending_save;
         view.confirmed_save = self.confirmed_save;
@@ -204,7 +202,6 @@ impl ChatWindow {
             positions: std::mem::take(&mut self.reading_positions),
             sidebar_collapsed: self.sidebar_collapsed,
             sidebar_width: self.sidebar_width,
-            composer_height: self.composer_height,
             notice: self.notice.take(),
             pending_save: self.pending_save.take(),
             confirmed_save: self.confirmed_save.take(),
@@ -579,7 +576,6 @@ mod tests {
                 positions: VecDeque::new(),
                 sidebar_collapsed: false,
                 sidebar_width: px(288.),
-                composer_height: px(79.),
                 notice: None,
                 pending_save: None,
                 confirmed_save: None,

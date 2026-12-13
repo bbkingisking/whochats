@@ -756,6 +756,7 @@ mod tests {
             |window: &mut VisualTestContext| window.update(|window, cx| window.draw(cx).clear(cx));
         redraw(window);
         let trigger = window.debug_bounds("sticker-trigger").unwrap();
+        let footer = window.debug_bounds("sidebar-footer").unwrap();
         assert!(window.debug_bounds("sticker-picker").is_none());
         window.simulate_click(trigger.center(), Modifiers::default());
         redraw(window);
@@ -783,6 +784,7 @@ mod tests {
             "picker must stay inside the chat pane"
         );
         assert_eq!(window.debug_bounds("chat-composer").unwrap(), composer);
+        let initial_composer_height = composer.size.height;
         assert!(
             picker.bottom() < composer.top(),
             "picker body must stay above the composer"
@@ -846,6 +848,20 @@ mod tests {
         assert!(
             picker.bottom() < composer.top(),
             "picker must stay above a taller composer"
+        );
+        assert!(
+            composer.size.height > initial_composer_height,
+            "newlines must grow the composer in this test"
+        );
+        let grown_footer = window.debug_bounds("sidebar-footer").unwrap();
+        assert_eq!(
+            grown_footer.top(),
+            footer.top(),
+            "composer growth must not move sidebar controls"
+        );
+        assert_eq!(
+            grown_footer.size.height, footer.size.height,
+            "sidebar footer height must stay fixed"
         );
         window.simulate_click(outside, Modifiers::default());
         redraw(window);

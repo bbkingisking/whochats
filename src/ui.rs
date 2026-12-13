@@ -72,6 +72,7 @@ actions!(
 );
 
 const MESSAGE_MAX_WIDTH: f32 = 600.;
+const SIDEBAR_FOOTER_HEIGHT: f32 = 79.;
 
 enum Selection {
     Initial,
@@ -112,7 +113,6 @@ impl Render for SidebarResize {
 pub struct ChatWindow {
     sidebar_collapsed: bool,
     sidebar_width: Pixels,
-    composer_height: Pixels,
     colors: Palette,
     draft_mailbox: whochats::drafts::Mailbox,
     tx: SyncSender<Command>,
@@ -306,7 +306,6 @@ impl ChatWindow {
         Self {
             sidebar_collapsed: false,
             sidebar_width: px(288.),
-            composer_height: px(79.),
             colors,
             draft_mailbox: connection.drafts,
             tx: connection.commands,
@@ -1119,7 +1118,8 @@ impl ChatWindow {
                 cx.notify();
             }));
         let footer = div()
-            .h(self.composer_height)
+            .debug_selector(|| "sidebar-footer".into())
+            .h(px(SIDEBAR_FOOTER_HEIGHT))
             .border_t_1()
             .border_color(rgb(BORDER))
             .px_5()
@@ -1443,10 +1443,7 @@ impl ChatWindow {
                                 let owner = owner.clone();
                                 cx.defer(move |cx| {
                                     let _ = owner.update(cx, |this, cx| {
-                                        if this.composer_height != bounds.size.height
-                                            || this.stickers.composer_bounds != Some(bounds)
-                                        {
-                                            this.composer_height = bounds.size.height;
+                                        if this.stickers.composer_bounds != Some(bounds) {
                                             this.stickers.composer_bounds = Some(bounds);
                                             cx.notify();
                                         }
