@@ -36,6 +36,10 @@ ksni = { version = "0.3.6", features = ["blocking"] }
 resvg = { version = "0.46", default-features = false }
 
 [patch.crates-io]
+# GPUI Kit v0.13.0: base enforces the composer's UTF-8 byte limit. Component
+# exposes full row visibility for quote jumps. Remove assets with component
+# once upstream supports those jumps. See the fork's root Cargo.toml on
+# fix/input-byte-limit for removal checks (added after this source pin).
 gpui-kit-assets = { git = "https://github.com/bbkingisking/gpui-kit", rev = "c130e9c673b3a4ffa859679d9d9f9976b2985ae1" }
 gpui-component = { git = "https://github.com/bbkingisking/gpui-kit", rev = "c130e9c673b3a4ffa859679d9d9f9976b2985ae1" }
 gpui-base = { git = "https://github.com/bbkingisking/gpui-kit", rev = "c130e9c673b3a4ffa859679d9d9f9976b2985ae1" }
