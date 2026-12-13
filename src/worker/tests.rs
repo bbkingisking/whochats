@@ -1895,3 +1895,101 @@ fn sticker_tabs_survive_loading_and_only_latest_selection_is_loaded() {
     );
     fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn idle_worker_has_no_refresh_deadline() {
+    let (mut worker, directory) = submission(Some(r#"{"state":"accepted"}"#));
+    worker.view.error = None;
+    worker.initialized = true;
+    worker.events = Some("42".into());
+    worker.view.local.outbox.clear();
+    assert_eq!(worker.retry_delay(), None);
+    worker.view.error = Some("offline".into());
+    assert_eq!(worker.retry_delay(), Some(Duration::from_secs(5)));
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn stream_hint_drains_bursts_without_reloading_unaffected_history_or_summaries() {
+    let (mut worker, directory) = submission(Some(r#"{"state":"accepted"}"#));
+    worker.view.error = None;
+    worker.initialized = true;
+    worker.events = Some("42".into());
+    worker.view.local.outbox.clear();
+    worker.view.selected = Some("test-chat".into());
+    let (backend, peer) = scripted_backend(vec![
+        (
+            call!("accounts", {}),
+            200,
+            json!({"items":[{"id":"test-account","authenticated":true,"connection":"online"}]}),
+        ),
+        (
+            call!("events", {"after":"42"}),
+            200,
+            json!({"items":vec![json!({"kind":"diagnostic","data":{}});100],"nextCursor":"142"}),
+        ),
+        (
+            call!("events", {"after":"142"}),
+            200,
+            json!({"items":[{"kind":"diagnostic","data":{}}],"nextCursor":"143"}),
+        ),
+    ]);
+    worker.backend = Some(backend);
+    worker.poll_mode(false).unwrap();
+    assert_eq!(worker.events.as_deref(), Some("143"));
+    assert_eq!(worker.retry_delay(), None);
+    peer.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn streamed_recalls_remove_deleted_rows_and_retry_failed_canonical_reads() {
+    for removed in [false, true] {
+        let (mut worker, directory) = submission(Some(r#"{"state":"accepted"}"#));
+        worker.initialized = true;
+        worker.events = Some("42".into());
+        worker.view.local.outbox.clear();
+        worker.history.push_back(CachedHistory {
+            thread: "inactive".into(),
+            messages: Arc::new(vec![cached_message("recalled")]),
+            cursor: None,
+        });
+        let mut script = vec![
+            (
+                call!("accounts", {}),
+                200,
+                json!({"items":[{"id":"test-account","authenticated":true,"connection":"online"}]}),
+            ),
+            (
+                call!("events", {"after":"42"}),
+                200,
+                json!({"items":[{"kind":"message.recalled","data":{"threadId":"inactive","messageId":"recalled","removed":removed}}],"nextCursor":"43"}),
+            ),
+            (
+                call!("catalog", {"kind":"threads"}),
+                200,
+                json!({"items":[]}),
+            ),
+        ];
+        if !removed {
+            script.push((
+                call!("message", {"id":"recalled"}),
+                503,
+                json!({"error":{"code":"unavailable"}}),
+            ));
+        }
+        let (backend, peer) = scripted_backend(script);
+        worker.backend = Some(backend);
+        let result = worker.poll_mode(false);
+        if removed {
+            result.unwrap();
+            assert!(worker.history[0].messages.is_empty());
+            assert_eq!(worker.events.as_deref(), Some("43"));
+        } else {
+            assert!(result.is_err());
+            assert_eq!(worker.events.as_deref(), Some("42"));
+        }
+        peer.join().unwrap();
+        fs::remove_dir_all(directory).unwrap();
+    }
+}

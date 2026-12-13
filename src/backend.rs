@@ -1,7 +1,9 @@
-//! Synchronous HTTP adapter shared by the UI worker and media pool.
+//! HTTP adapters for worker requests, streamed events, and the media pool.
 use crate::{state::SendContent, stickers::StickerSource};
 mod error;
+mod events;
 pub use error::{Error, Result};
+pub(crate) use events::EventStream;
 use reqwest::{
     Method,
     blocking::{Client, RequestBuilder, Response, multipart},

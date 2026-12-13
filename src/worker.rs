@@ -28,6 +28,11 @@ use std::{
 };
 
 pub enum Command {
+    BackendStream {
+        account: String,
+        error: Option<String>,
+        reconcile: bool,
+    },
     RetrySend {
         key: String,
         new_key: String,
@@ -141,6 +146,7 @@ impl Command {
     /// A payload-free name suitable for diagnostics; drafts, credentials and media stay private.
     pub fn name(&self) -> &'static str {
         match self {
+            Self::BackendStream { .. } => "BackendStream",
             Self::RetrySend { .. } => "RetrySend",
             Self::SendVideo { .. } => "SendVideo",
             Self::SendImage { .. } => "SendImage",
@@ -272,6 +278,7 @@ pub fn start_with<G: Send + 'static>(
     let (tx, updates) = mpsc::sync_channel(8);
     let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop = stopped.clone();
+    let event_commands = commands.clone();
     let media_commands = commands.clone();
     let media_stop = stopped.clone();
     let drafts = crate::drafts::Mailbox::default();
@@ -334,7 +341,9 @@ pub fn start_with<G: Send + 'static>(
                 "Backend worker ready (outbox={})",
                 worker.view.local.outbox.len()
             );
-            let mut next_poll = Instant::now();
+            let mut next_poll = Some(Instant::now());
+            let mut full_refresh = true;
+            let mut stream: Option<crate::backend::EventStream> = None;
             let mut save_due: Option<Instant> = None;
             while !stop.load(std::sync::atomic::Ordering::Acquire) {
                 match inbox.drain_into(&mut worker.view.local) {
@@ -342,7 +351,8 @@ pub fn start_with<G: Send + 'static>(
                     Ok(false) => {}
                     Err(error) => worker.view.persistence_error = Some(error.to_string()),
                 }
-                let deadline = save_due.map_or(next_poll, |due| due.min(next_poll));
+                let deadline = [save_due, next_poll].into_iter().flatten().min()
+                    .unwrap_or_else(|| Instant::now() + Duration::from_secs(86400));
                 let wait = deadline.saturating_duration_since(Instant::now());
                 let wait = if worker.prefetch.busy() || worker.collection_loader.busy() {
                     wait.min(Duration::from_millis(100))
@@ -370,9 +380,31 @@ pub fn start_with<G: Send + 'static>(
                         ) {
                             save_due = Some(Instant::now() + Duration::from_millis(300));
                         }
-                        let result = worker.command(command);
+                        let result = match command {
+                            Command::BackendStream { account, error, reconcile }
+                                if worker.view.account.as_ref().is_some_and(|a| a.id == account) => {
+                                if let Some(error) = error {
+                                    if error.contains("event_cursor_expired") {
+                                        next_poll = Some(Instant::now());
+                                    }
+                                    worker.view.error = Some(error);
+                                    if let Some(account) = &mut worker.view.account {
+                                        account.connection = "unavailable".into();
+                                    }
+                                } else {
+                                    if let Some(stream) = &stream {
+                                        stream.acknowledge();
+                                    }
+                                    next_poll = Some(Instant::now());
+                                    full_refresh |= reconcile;
+                                }
+                                Ok(())
+                            }
+                            command => worker.command(command),
+                        };
                         if worker.refresh_selected {
-                            next_poll = Instant::now();
+                            next_poll = Some(Instant::now());
+                            full_refresh = true;
                             worker.refresh_selected = false;
                         }
                         if let Err(error) = result {
@@ -388,25 +420,42 @@ pub fn start_with<G: Send + 'static>(
                             save_due = None;
                         }
                         worker.prefetch_idle();
-                        if Instant::now() >= next_poll {
-                            let result = worker.poll();
-                            if let Err(error) = &result {
-                                log::warn!("Backend poll failed ({})", error.kind());
+                    }
+                }
+                if next_poll.is_some_and(|due| Instant::now() >= due) {
+                    let result = worker.poll_mode(full_refresh);
+                    full_refresh = false;
+                    if let Err(error) = &result {
+                        log::warn!("Backend refresh failed ({})", error.kind());
+                    }
+                    worker.view.error = result.err().map(|e| e.to_string());
+                    if worker.view.error.is_some()
+                        && let Some(account) = &mut worker.view.account
+                    {
+                        account.connection = "unavailable".into();
+                    }
+                    next_poll = worker.retry_delay().map(|delay| Instant::now() + delay);
+                }
+                if let Some(account) = worker.view.account.as_ref() {
+                    if stream.as_ref().is_none_or(|stream| stream.account != account.id) {
+                        stream = None;
+                        match worker.settings.backend.watch(account.id.clone(), worker.events.clone(), event_commands.clone()) {
+                            Ok(watch) => stream = Some(watch),
+                            Err(error) => {
+                                worker.view.error = Some(error.to_string());
+                                next_poll = Some(Instant::now() + Duration::from_secs(5));
                             }
-                            worker.view.error = result.err().map(|e| e.to_string());
-                            if worker.view.error.is_some()
-                                && let Some(account) = &mut worker.view.account
-                            {
-                                account.connection = "unavailable".into();
-                            }
-                            next_poll = Instant::now()
-                                + if worker.view.error.is_some() {
-                                    Duration::from_secs(5)
-                                } else {
-                                    Duration::from_secs(2)
-                                };
                         }
                     }
+                    if let Some(stream) = &stream {
+                        stream.checkpoint(worker.events.clone());
+                    }
+                } else {
+                    stream = None;
+                }
+                // Commands can admit an operation after the last refresh.
+                if next_poll.is_none() {
+                    next_poll = worker.retry_delay().map(|delay| Instant::now() + delay);
                 }
                 worker.finish_collection();
                 worker.snapshot_history();
@@ -503,7 +552,37 @@ impl Worker {
         }
         result.map_err(Error::State)
     }
+    fn retry_delay(&self) -> Option<Duration> {
+        if self.view.error.is_some()
+            || self.view.account.is_none()
+            || (!self.initialized && !self.automatic_login_started)
+        {
+            return Some(Duration::from_secs(5));
+        }
+        if self.view.account.as_ref().is_some_and(|a| a.authenticated) && self.events.is_none() {
+            return Some(Duration::ZERO);
+        }
+        if (self
+            .view
+            .login
+            .operation
+            .as_ref()
+            .is_some_and(|op| op.state == "succeeded")
+            && self.view.account.as_ref().is_some_and(|a| !a.authenticated))
+            || self.view.local.login.is_some()
+            || self.view.local.outbox.iter().any(|send| {
+                matches!(send.stage, SendStage::Pending(_))
+                    || (send.stage == SendStage::Accepted && send.awaiting_history)
+            })
+        {
+            return Some(Duration::from_secs(1));
+        }
+        None
+    }
     fn poll(&mut self) -> Result<()> {
+        self.poll_mode(true)
+    }
+    fn poll_mode(&mut self, full: bool) -> Result<()> {
         log::trace!(
             "Polling backend (chats={}, messages={}, outbox={})",
             self.view.chats.len(),
@@ -536,6 +615,12 @@ impl Worker {
             return Err(Error::JournalAccountMismatch);
         }
         let initial = !self.initialized;
+        let full = full
+            || self
+                .view
+                .account
+                .as_ref()
+                .is_none_or(|old| old.authenticated != account.authenticated);
         if self
             .view
             .account
@@ -553,8 +638,10 @@ impl Worker {
             self.sign_in_automatically()?;
             return Ok(());
         }
-        // Refresh authoritative summaries periodically, including after application restart.
-        self.chats()?;
+        // Full reconciliation is needed at startup and after an explicit refresh.
+        if full || initial {
+            self.chats()?;
+        }
         if initial {
             let selected = self
                 .view
@@ -576,7 +663,7 @@ impl Worker {
             .ok_or(Error::NoAccount)?
             .id
             .clone();
-        let events: Page<Value> =
+        let mut events: Page<Value> =
             match self
                 .backend()?
                 .events(&account_id, self.events.as_deref(), 100)
@@ -586,6 +673,9 @@ impl Worker {
                     self.prefetch.reset();
                     self.events = None;
                     self.history.clear();
+                    if !full && !initial {
+                        self.chats()?;
+                    }
                     if self.view.selected.is_some() {
                         self.latest(true)?;
                     }
@@ -593,6 +683,38 @@ impl Worker {
                 }
                 Err(error) => return Err(error.into()),
             };
+        // Drain all available pages. A stream hint can cover a burst larger than
+        // one page, and there may be no subsequent event to wake us again.
+        if self.events.is_some() {
+            let mut count = events.items.len();
+            while count == 100 {
+                let page: Page<Value> =
+                    self.backend()?
+                        .events(&account_id, events.next_cursor.as_deref(), 100)?;
+                count = page.items.len();
+                events.items.extend(page.items);
+                events.next_cursor = page.next_cursor;
+            }
+        }
+        let summaries_changed = events.items.iter().any(|event| {
+            matches!(
+                event["kind"].as_str(),
+                Some(
+                    "message.committed"
+                        | "message.updated"
+                        | "message.recalled"
+                        | "thread.updated"
+                        | "thread.read-state"
+                        | "group.updated"
+                        | "contact.updated"
+                        | "contacts.labels.updated"
+                        | "metadata.changed"
+                )
+            )
+        });
+        if !full && !initial && summaries_changed {
+            self.chats()?;
+        }
         self.notification_events
             .observe(&account_id, self.events.is_some(), &events.items);
         let published = self.view.notices.last().map_or(0, |notice| notice.serial);
@@ -608,6 +730,16 @@ impl Worker {
         self.view.notices = Arc::new(self.notification_events.notices());
         self.observe_prefetch(&events.items);
         for event in &events.items {
+            if event["kind"] == "message.recalled"
+                && event["data"]["removed"] == true
+                && let Some(id) = event["data"]["messageId"].as_str()
+            {
+                Arc::make_mut(&mut self.view.messages).retain(|message| message.id != id);
+                for history in &mut self.history {
+                    Arc::make_mut(&mut history.messages).retain(|message| message.id != id);
+                }
+                continue;
+            }
             // Recalls and edits can affect loaded history in inactive conversations.
             if let Some(id) = event.pointer("/data/messageId").and_then(Value::as_str)
                 && (self.view.messages.iter().any(|m| m.id == id)
@@ -615,8 +747,10 @@ impl Worker {
                         .history
                         .iter()
                         .any(|h| h.messages.iter().any(|m| m.id == id)))
-                && let Ok(message) = self.backend()?.message::<Message>(&account_id, id)
             {
+                // Keep the cursor behind a failed edit/recall read so recovery
+                // retries it even if no further events arrive.
+                let message: Message = self.backend()?.message(&account_id, id)?;
                 if self.view.messages.iter().any(|m| m.id == id) {
                     self.view.messages =
                         Arc::new(merge_messages(&self.view.messages, vec![message.clone()]));
@@ -629,10 +763,24 @@ impl Worker {
                 }
             }
         }
-        self.events = events.next_cursor;
-        if self.view.selected.is_some() {
+        let selected_changed = events.items.iter().any(|event| {
+            event["kind"]
+                .as_str()
+                .is_some_and(|kind| kind.starts_with("message."))
+                && event
+                    .pointer("/data/threadId")
+                    .and_then(Value::as_str)
+                    .is_none_or(|thread| self.view.selected.as_deref() == Some(thread))
+        });
+        let awaiting_selected_send = self.view.local.outbox.iter().any(|send| {
+            send.stage == SendStage::Accepted
+                && send.awaiting_history
+                && self.view.selected.as_deref() == Some(send.thread.as_str())
+        });
+        if self.view.selected.is_some() && (full || selected_changed || awaiting_selected_send) {
             self.latest(false)?;
         }
+        self.events = events.next_cursor;
         Ok(())
     }
     fn chats(&mut self) -> Result<()> {
@@ -1008,6 +1156,7 @@ impl Worker {
                 Ok(())
             }
             Command::Select(thread) => self.select(thread),
+            Command::BackendStream { .. } => Ok(()),
             Command::Refresh => {
                 self.prefetch.reset();
                 self.history.clear();

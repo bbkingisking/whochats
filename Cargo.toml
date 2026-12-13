@@ -13,7 +13,7 @@ x11 = ["gpui-kit/x11"]
 rusqlite = { version = "0.32", features = ["bundled-sqlcipher-vendored-openssl"] }
 wechat-hub = { git = "https://github.com/thisnick/agent-wechat", tag = "v4.6.1" }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "multipart"] }
-tokio = { version = "1", features = ["rt", "sync", "time", "net"] }
+tokio = { version = "1", features = ["rt", "sync", "time", "net", "macros"] }
 qrcodegen = "1.8"
 rqrr = "0.11"
 anyhow = "1"
