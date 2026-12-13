@@ -3,11 +3,10 @@ use crate::worker::Command;
 use std::sync::{Mutex, mpsc::SyncSender};
 
 /// A cancellable SSE connection. Reconnect from the worker's applied cursor,
-/// never from a cursor whose invalidation is still waiting in the command queue.
+/// never from a cursor whose application is still waiting in the command queue.
 pub(crate) struct EventStream {
     pub account: String,
     cursor: Arc<Mutex<Option<String>>>,
-    pending: Arc<AtomicBool>,
     cancel: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -22,9 +21,6 @@ impl Drop for EventStream {
 }
 
 impl EventStream {
-    pub fn acknowledge(&self) {
-        self.pending.store(false, Ordering::Release);
-    }
     pub fn checkpoint(&self, cursor: Option<String>) {
         *self.cursor.lock().unwrap() = cursor;
     }
@@ -39,28 +35,27 @@ impl Backend {
     ) -> Result<EventStream> {
         let cursor = Arc::new(Mutex::new(cursor));
         let applied = cursor.clone();
-        let pending = Arc::new(AtomicBool::new(false));
-        let queued = pending.clone();
         let connection = self.connection.clone();
         let watched = account.clone();
         let (cancel, cancelled) = tokio::sync::oneshot::channel();
         let runtime = Engine::runtime()?;
+        let client = runtime.block_on(async {
+            reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(5))
+                .read_timeout(Duration::from_secs(45))
+                .build()
+        })?;
         let thread = std::thread::Builder::new()
             .name("whochats-events".into())
             .spawn(move || {
                 runtime.block_on(async move {
                     let run = async {
-                        let client = reqwest::Client::builder()
-                            .no_proxy()
-                            .redirect(reqwest::redirect::Policy::none())
-                            .connect_timeout(Duration::from_secs(5))
-                            .read_timeout(Duration::from_secs(45))
-                            .build()?;
                         loop {
                             let after = applied.lock().unwrap().clone();
                             let result =
-                                read(&client, &connection, &watched, after, &commands, &queued)
-                                    .await;
+                                read(&client, &connection, &watched, after, &commands).await;
                             let error = result.err().map(|error| {
                                 log::warn!(
                                     "Event stream disconnected ({}); reconnecting in 1500 ms",
@@ -68,7 +63,7 @@ impl Backend {
                                 );
                                 error.to_string()
                             });
-                            if !signal(&commands, &watched, error, false, &queued).await {
+                            if !signal(&commands, &watched, error, false).await {
                                 return Ok::<(), Error>(());
                             }
                             tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -87,7 +82,6 @@ impl Backend {
         Ok(EventStream {
             account,
             cursor,
-            pending,
             cancel: Some(cancel),
             thread: Some(thread),
         })
@@ -99,11 +93,7 @@ async fn signal(
     account: &str,
     error: Option<String>,
     reconcile: bool,
-    pending: &AtomicBool,
 ) -> bool {
-    if error.is_none() && !reconcile && pending.swap(true, Ordering::AcqRel) {
-        return true;
-    }
     let mut command = Command::BackendStream {
         account: account.into(),
         error,
@@ -125,7 +115,6 @@ async fn read(
     account: &str,
     after: Option<String>,
     commands: &SyncSender<Command>,
-    pending: &AtomicBool,
 ) -> Result<()> {
     let mut url = connection.endpoint.clone();
     url.path_segments_mut()
@@ -163,7 +152,7 @@ async fn read(
     }
     log::debug!("Event stream connected");
     // Reconcile after connecting too: this covers changes during a disconnect.
-    if !signal(commands, account, None, true, pending).await {
+    if !signal(commands, account, None, true).await {
         return Ok(());
     }
     let mut frames = Frames::default();
@@ -172,8 +161,27 @@ async fn read(
         .await
         .map_err(reqwest::Error::without_url)?
     {
-        if frames.push(&chunk)? && !signal(commands, account, None, false, pending).await {
-            return Ok(());
+        for batch in frames.push(&chunk)?.chunks(100) {
+            let (applied, completed) = tokio::sync::oneshot::channel();
+            let mut command = Command::BackendEvents {
+                account: account.into(),
+                events: batch.to_vec(),
+                applied,
+            };
+            loop {
+                match commands.try_send(command) {
+                    Ok(()) => break,
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return Ok(()),
+                    Err(std::sync::mpsc::TrySendError::Full(pending)) => command = pending,
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            if completed.await != Ok(true) {
+                return Err(std::io::Error::other(
+                    "Event application failed; replay from checkpoint",
+                )
+                .into());
+            }
         }
     }
     Err(std::io::Error::other("Event stream closed").into())
@@ -185,10 +193,11 @@ struct Frames {
     line: Vec<u8>,
     data: Vec<u8>,
     error: bool,
+    cursor: String,
 }
 impl Frames {
-    fn push(&mut self, bytes: &[u8]) -> Result<bool> {
-        let mut changed = false;
+    fn push(&mut self, bytes: &[u8]) -> Result<Vec<Value>> {
+        let mut events = Vec::new();
         for &byte in bytes {
             if byte != b'\n' {
                 self.line.push(byte);
@@ -198,7 +207,7 @@ impl Frames {
                 }
                 if self.line.is_empty() {
                     if !self.data.is_empty() {
-                        let payload: Value = serde_json::from_slice(&self.data)?;
+                        let mut payload: Value = serde_json::from_slice(&self.data)?;
                         if self.error {
                             return Err(Error::Api {
                                 status: 410,
@@ -213,16 +222,28 @@ impl Frames {
                                 std::io::Error::other("Invalid event stream payload").into()
                             );
                         }
-                        changed = true;
+                        let cursor = payload["cursor"].as_str().unwrap_or(&self.cursor);
+                        if cursor.is_empty()
+                            || !cursor.bytes().all(|byte| byte.is_ascii_digit())
+                            || cursor.parse::<u64>().is_err()
+                        {
+                            return Err(std::io::Error::other("Invalid event cursor").into());
+                        }
+                        payload["cursor"] = Value::String(cursor.into());
+                        events.push(payload);
                     }
                     self.data.clear();
                     self.error = false;
+                    self.cursor.clear();
                 } else if let Some(data) = self.line.strip_prefix(b"data:") {
                     if !self.data.is_empty() {
                         self.data.push(b'\n');
                     }
                     self.data
                         .extend_from_slice(data.strip_prefix(b" ").unwrap_or(data));
+                } else if let Some(id) = self.line.strip_prefix(b"id:") {
+                    self.cursor = String::from_utf8(id.trim_ascii().to_vec())
+                        .map_err(std::io::Error::other)?;
                 } else if let Some(kind) = self.line.strip_prefix(b"event:") {
                     self.error = kind.trim_ascii() == b"error";
                 }
@@ -232,7 +253,7 @@ impl Frames {
                 return Err(std::io::Error::other("Event stream frame exceeds limit").into());
             }
         }
-        Ok(changed)
+        Ok(events)
     }
 }
 
@@ -244,14 +265,14 @@ mod tests {
     #[test]
     fn frames_handle_split_unicode_multiline_crlf_and_keepalives() {
         let mut frames = Frames::default();
-        assert!(!frames.push(b": connected\r\n\r\n").unwrap());
+        assert!(frames.push(b": connected\r\n\r\n").unwrap().is_empty());
         let event = "id: 42\r\ndata: {\"kind\":\"message.committed\",\r\ndata: \"data\":{\"text\":\"한글\"}}\r\n\r\n";
         let mut count = 0;
         for byte in event.as_bytes() {
-            count += usize::from(frames.push(&[*byte]).unwrap());
+            count += frames.push(&[*byte]).unwrap().len();
         }
         assert_eq!(count, 1);
-        assert!(!frames.push(b": keepalive\n\n").unwrap());
+        assert!(frames.push(b": keepalive\n\n").unwrap().is_empty());
     }
 
     #[test]
@@ -308,7 +329,6 @@ mod tests {
             rx.recv_timeout(Duration::from_secs(5)).unwrap(),
             Command::BackendStream { error: None, .. }
         ));
-        stream.acknowledge();
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
         let started = Instant::now();
         drop(stream);

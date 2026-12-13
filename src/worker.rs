@@ -14,6 +14,7 @@ mod login;
 mod media;
 mod notifications;
 mod prefetch;
+pub mod updates;
 pub use notifications::Notice;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -28,6 +29,11 @@ use std::{
 };
 
 pub enum Command {
+    BackendEvents {
+        account: String,
+        events: Vec<Value>,
+        applied: tokio::sync::oneshot::Sender<bool>,
+    },
     BackendStream {
         account: String,
         error: Option<String>,
@@ -147,6 +153,7 @@ impl Command {
     pub fn name(&self) -> &'static str {
         match self {
             Self::BackendStream { .. } => "BackendStream",
+            Self::BackendEvents { .. } => "BackendEvents",
             Self::RetrySend { .. } => "RetrySend",
             Self::SendVideo { .. } => "SendVideo",
             Self::SendImage { .. } => "SendImage",
@@ -244,7 +251,7 @@ impl Snapshot {
 pub struct Connection {
     pub drafts: crate::drafts::Mailbox,
     pub commands: SyncSender<Command>,
-    pub updates: Receiver<Snapshot>,
+    pub updates: updates::Receiver,
 }
 #[derive(Clone)]
 pub struct Settings {
@@ -275,7 +282,7 @@ pub fn start_with<G: Send + 'static>(
     initialize: impl FnOnce() -> anyhow::Result<(Settings, G)> + Send + 'static,
 ) -> Result<(Connection, Session)> {
     let (commands, rx) = mpsc::sync_channel(128);
-    let (tx, updates) = mpsc::sync_channel(8);
+    let (tx, updates) = updates::channel(8);
     let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop = stopped.clone();
     let event_commands = commands.clone();
@@ -382,6 +389,13 @@ pub fn start_with<G: Send + 'static>(
                             save_due = Some(Instant::now() + Duration::from_millis(300));
                         }
                         let result = match command {
+                            Command::BackendEvents { account, events, applied } => {
+                                let result = if worker.view.account.as_ref().is_some_and(|a| a.id == account) {
+                                    worker.consume_stream(events)
+                                } else { Ok(()) };
+                                let _ = applied.send(result.is_ok());
+                                result
+                            }
                             Command::BackendStream { account, error, reconcile }
                                 if worker.view.account.as_ref().is_some_and(|a| a.id == account) => {
                                 if let Some(error) = error {
@@ -394,11 +408,14 @@ pub fn start_with<G: Send + 'static>(
                                     }
                                 } else {
                                     log::debug!("Refreshing after stream activity (reconcile={reconcile})");
-                                    if let Some(stream) = &stream {
-                                        stream.acknowledge();
+                                    if reconcile && worker.initialized && worker.events.is_some() {
+                                        let result = worker.poll_mode_with_events(true, false);
+                                        worker.view.error = result.err().map(|error| error.to_string());
+                                        next_poll = worker.retry_delay().map(|delay| Instant::now() + delay);
+                                    } else {
+                                        next_poll = Some(Instant::now());
+                                        full_refresh |= reconcile;
                                     }
-                                    next_poll = Some(Instant::now());
-                                    full_refresh |= reconcile;
                                 }
                                 Ok(())
                             }
@@ -482,10 +499,7 @@ pub fn start_with<G: Send + 'static>(
                 worker.finish_collection();
                 worker.snapshot_history();
                 worker.view.revision = worker.view.revision.saturating_add(1);
-                if matches!(
-                    tx.try_send(worker.view.clone()),
-                    Err(mpsc::TrySendError::Disconnected(_))
-                ) {
+                if tx.send(worker.view.clone()).is_err() {
                     break;
                 }
             }
@@ -646,6 +660,9 @@ impl Worker {
         self.poll_mode(true)
     }
     fn poll_mode(&mut self, full: bool) -> Result<()> {
+        self.poll_mode_with_events(full, true)
+    }
+    fn poll_mode_with_events(&mut self, full: bool, read_events: bool) -> Result<()> {
         log::trace!(
             "Polling backend (chats={}, messages={}, outbox={})",
             self.view.chats.len(),
@@ -726,6 +743,12 @@ impl Worker {
             .ok_or(Error::NoAccount)?
             .id
             .clone();
+        if !read_events {
+            if full && self.view.selected.is_some() {
+                self.latest(false)?;
+            }
+            return Ok(());
+        }
         let mut events: Page<Value> =
             match self
                 .backend()?
@@ -759,7 +782,68 @@ impl Worker {
                 events.next_cursor = page.next_cursor;
             }
         }
-        let summaries_changed = events.items.iter().any(|event| {
+        self.apply_events(
+            &account_id,
+            &events.items,
+            events.next_cursor,
+            full || initial,
+        )
+    }
+    fn consume_stream(&mut self, events: Vec<Value>) -> Result<()> {
+        if !self.initialized {
+            self.poll_mode(true)?;
+        }
+        let boundary = self
+            .events
+            .as_deref()
+            .and_then(|cursor| cursor.parse::<u64>().ok());
+        let events: Vec<_> = events
+            .into_iter()
+            .filter(|event| {
+                event["cursor"]
+                    .as_str()
+                    .and_then(|cursor| cursor.parse::<u64>().ok())
+                    .is_some_and(|cursor| boundary.is_none_or(|boundary| cursor > boundary))
+            })
+            .collect();
+        if events.is_empty() {
+            return Ok(());
+        }
+        let next_cursor = events
+            .last()
+            .and_then(|event| event["cursor"].as_str())
+            .map(str::to_owned);
+        let account = self
+            .view
+            .account
+            .as_ref()
+            .ok_or(Error::NoAccount)?
+            .id
+            .clone();
+        let account_changed = events.iter().any(|event| {
+            event["kind"]
+                .as_str()
+                .is_some_and(|kind| kind.starts_with("account."))
+        });
+        if account_changed {
+            self.poll_mode_with_events(false, false)?;
+        }
+        if events
+            .iter()
+            .any(|event| matches!(event["kind"].as_str(), Some("send.updated" | "job.updated")))
+        {
+            self.follow_pending();
+        }
+        self.apply_events(&account, &events, next_cursor, false)
+    }
+    fn apply_events(
+        &mut self,
+        account_id: &str,
+        events: &[Value],
+        next_cursor: Option<String>,
+        full: bool,
+    ) -> Result<()> {
+        let summaries_changed = events.iter().any(|event| {
             matches!(
                 event["kind"].as_str(),
                 Some(
@@ -775,11 +859,11 @@ impl Worker {
                 )
             )
         });
-        if !full && !initial && summaries_changed {
+        if !full && summaries_changed {
             self.chats()?;
         }
         self.notification_events
-            .observe(&account_id, self.events.is_some(), &events.items);
+            .observe(account_id, self.events.is_some(), events);
         let published = self.view.notices.last().map_or(0, |notice| notice.serial);
         if self
             .notification_events
@@ -791,8 +875,8 @@ impl Worker {
             self.chats()?;
         }
         self.view.notices = Arc::new(self.notification_events.notices());
-        self.observe_prefetch(&events.items);
-        for event in &events.items {
+        self.observe_prefetch(events);
+        for event in events {
             if event["kind"] == "message.recalled"
                 && event["data"]["removed"] == true
                 && let Some(id) = event["data"]["messageId"].as_str()
@@ -813,7 +897,7 @@ impl Worker {
             {
                 // Keep the cursor behind a failed edit/recall read so recovery
                 // retries it even if no further events arrive.
-                let message: Message = self.backend()?.message(&account_id, id)?;
+                let message: Message = self.backend()?.message(account_id, id)?;
                 if self.view.messages.iter().any(|m| m.id == id) {
                     self.view.messages =
                         Arc::new(merge_messages(&self.view.messages, vec![message.clone()]));
@@ -826,7 +910,7 @@ impl Worker {
                 }
             }
         }
-        let selected_changed = events.items.iter().any(|event| {
+        let selected_changed = events.iter().any(|event| {
             event["kind"]
                 .as_str()
                 .is_some_and(|kind| kind.starts_with("message."))
@@ -840,10 +924,15 @@ impl Worker {
                 && send.awaiting_history
                 && self.view.selected.as_deref() == Some(send.thread.as_str())
         });
-        if self.view.selected.is_some() && (full || selected_changed || awaiting_selected_send) {
+        let receipt_changed = events
+            .iter()
+            .any(|event| matches!(event["kind"].as_str(), Some("send.updated" | "job.updated")));
+        if self.view.selected.is_some()
+            && (full || selected_changed || (receipt_changed && awaiting_selected_send))
+        {
             self.latest(false)?;
         }
-        self.events = events.next_cursor;
+        self.events = next_cursor;
         Ok(())
     }
     fn chats(&mut self) -> Result<()> {
@@ -1219,7 +1308,7 @@ impl Worker {
                 Ok(())
             }
             Command::Select(thread) => self.select(thread),
-            Command::BackendStream { .. } => Ok(()),
+            Command::BackendStream { .. } | Command::BackendEvents { .. } => Ok(()),
             Command::Refresh => {
                 self.prefetch.reset();
                 self.history.clear();

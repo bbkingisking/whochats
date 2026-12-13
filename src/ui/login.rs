@@ -32,16 +32,19 @@ impl LoginWindow {
                 commands, snapshot, ..
             } => (None, commands, snapshot),
         };
-        let pump = connection.as_ref().map(|_| {
+        let pump = connection.as_ref().map(|connection| {
+            let mut updates = connection.updates.listener();
             cx.spawn_in(window, async move |this, cx| {
                 loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(50))
-                        .await;
+                    updates.borrow_and_update();
                     if this
                         .update_in(cx, |this, window, cx| this.drain(window, cx))
                         .is_err()
                     {
+                        break;
+                    }
+                    if updates.changed().await.is_err() {
+                        let _ = this.update_in(cx, |this, window, cx| this.drain(window, cx));
                         break;
                     }
                 }

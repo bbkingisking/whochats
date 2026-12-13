@@ -225,7 +225,7 @@ fn tray_available(cx: &App) -> bool {
     }
 }
 
-pub(super) fn init(cx: &mut App) {
+pub(super) fn init(mut updates: tokio::sync::watch::Receiver<()>, cx: &mut App) {
     // GPUI otherwise quits automatically after the last native window closes,
     // even when our own close observer retains the hidden session.
     cx.set_quit_mode(QuitMode::Explicit);
@@ -270,13 +270,21 @@ pub(super) fn init(cx: &mut App) {
     .detach();
     cx.spawn(async move |cx| {
         loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(100))
-                .await;
+            updates.borrow_and_update();
             cx.update(tick);
+            if updates.changed().await.is_err() {
+                cx.update(tick);
+                break;
+            }
         }
     })
     .detach();
+}
+
+pub(crate) fn wake(cx: &mut App) {
+    if cx.try_global::<Windows>().is_some() {
+        tick(cx);
+    }
 }
 
 fn tick(cx: &mut App) {
@@ -373,7 +381,7 @@ fn select_target(
     }
 }
 
-fn retry_target(cx: &mut App) {
+pub(super) fn retry_target(cx: &mut App) {
     let Some(pending) = cx.global::<Windows>().pending.clone() else {
         return;
     };
@@ -552,10 +560,10 @@ mod tests {
 
     fn hidden() -> (
         Retained,
-        std::sync::mpsc::SyncSender<Snapshot>,
+        whochats::worker::updates::Sender,
         std::sync::mpsc::Receiver<Command>,
     ) {
-        let (updates, receiver) = std::sync::mpsc::sync_channel(8);
+        let (updates, receiver) = whochats::worker::updates::channel(8);
         let (commands, requests) = std::sync::mpsc::sync_channel(8);
         let mut snapshot = Snapshot::default();
         snapshot.selected = Some("chat".into());
@@ -721,7 +729,7 @@ mod tests {
         let timeout = timed_out.clone();
         let directory = tempfile::tempdir().unwrap();
         let settings_path = directory.path().join("settings.yaml");
-        let (updates, receiver) = std::sync::mpsc::sync_channel(8);
+        let (updates, receiver) = whochats::worker::updates::channel(8);
         let (commands, requests) = std::sync::mpsc::sync_channel(8);
         let mailbox = whochats::drafts::Mailbox::default();
         let connection = Connection {

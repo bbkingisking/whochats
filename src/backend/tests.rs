@@ -461,8 +461,9 @@ fn worker_with_stale_login_and_retained_sends_stays_idle_on_connected_stream() {
     listener.set_nonblocking(true).unwrap();
     let (requests, received) = std::sync::mpsc::channel();
     let (stop, stopped) = std::sync::mpsc::channel();
+    let streams = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let peer_streams = streams.clone();
     let peer = std::thread::spawn(move || {
-        let mut streams = Vec::new();
         loop {
             match listener.accept() {
                 Ok((socket, _)) => {
@@ -483,7 +484,7 @@ fn worker_with_stale_login_and_retained_sends_stays_idle_on_connected_stream() {
                     if route.starts_with("/v1/accounts/account/events/stream?") {
                         write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n: connected\n\n").unwrap();
                         reader.get_mut().flush().unwrap();
-                        streams.push(reader.into_inner());
+                        peer_streams.lock().unwrap().push(reader.into_inner());
                     } else {
                         let body = if route == "/v1/accounts" {
                             r#"{"items":[{"id":"account","authenticated":true,"connection":"online"}]}"#
@@ -516,12 +517,20 @@ fn worker_with_stale_login_and_retained_sends_stays_idle_on_connected_stream() {
     })
     .unwrap();
     let mut event_reads = 0;
-    while event_reads < 2 {
+    let mut summary_reads = 0;
+    while summary_reads < 2 {
         let route = received.recv_timeout(Duration::from_secs(5)).unwrap();
         if route.starts_with("/v1/accounts/account/events?") {
-            event_reads += 1
+            event_reads += 1;
+        }
+        if route.starts_with("/v1/accounts/account/threads?") {
+            summary_reads += 1;
         }
     }
+    assert_eq!(
+        event_reads, 1,
+        "only startup establishes a REST event boundary"
+    );
     // Observe the actual worker across two former one-second polling intervals.
     assert!(matches!(
         received.recv_timeout(Duration::from_millis(2200)),
@@ -533,6 +542,35 @@ fn worker_with_stale_login_and_retained_sends_stays_idle_on_connected_stream() {
             .login
             .is_none()
     );
+    // Consume real SSE payloads: diagnostics perform no HTTP reads, and a
+    // thread change refreshes only summaries, never accounts or the event log.
+    {
+        let mut streams = streams.lock().unwrap();
+        write!(
+            &mut streams[0],
+            "id: 43\ndata: {{\"kind\":\"diagnostic\",\"data\":{{}}}}\n\n"
+        )
+        .unwrap();
+        streams[0].flush().unwrap();
+    }
+    assert!(matches!(
+        received.recv_timeout(Duration::from_millis(200)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ));
+    {
+        let mut streams = streams.lock().unwrap();
+        write!(&mut streams[0], "id: 44\ndata: {{\"kind\":\"thread.updated\",\"data\":{{\"threadId\":\"inactive\"}}}}\n\n").unwrap();
+        streams[0].flush().unwrap();
+    }
+    let route = received.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(
+        route.starts_with("/v1/accounts/account/threads?"),
+        "Unexpected read: {route}"
+    );
+    assert!(matches!(
+        received.recv_timeout(Duration::from_millis(200)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ));
     drop(session);
     stop.send(()).unwrap();
     peer.join().unwrap();

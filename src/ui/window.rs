@@ -93,7 +93,7 @@ pub(crate) fn open(connection: Connection, cx: &mut gpui_kit::App) -> Task<Resul
     crate::appearance::init(cx);
     crate::settings::init(cx);
     crate::settings_window::init(cx);
-    super::lifecycle::init(cx);
+    super::lifecycle::init(connection.updates.listener(), cx);
     crate::notifications::init(cx);
     let opening = open_sign_in(Source::Startup(connection), cx);
     cx.spawn(async move |cx| {
@@ -249,7 +249,7 @@ mod tests {
     fn sign_in_hands_off_and_reauthentication_preserves_the_main_window() {
         let completed = Arc::new(AtomicBool::new(false));
         let done = completed.clone();
-        let (updates, receiver) = mpsc::sync_channel(8);
+        let (updates, receiver) = whochats::worker::updates::channel(8);
         let (commands, _receiver) = mpsc::sync_channel(8);
         let connection = Connection {
             commands,

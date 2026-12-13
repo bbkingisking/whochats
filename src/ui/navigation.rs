@@ -246,7 +246,7 @@ mod tests {
         let completed = Arc::new(AtomicBool::new(false));
         let done = completed.clone();
         let (commands, command_rx) = mpsc::sync_channel(32);
-        let (snapshot_tx, updates) = mpsc::sync_channel(8);
+        let (snapshot_tx, updates) = whochats::worker::updates::channel(8);
         let connection = Connection {
             commands,
             updates,

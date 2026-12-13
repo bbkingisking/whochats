@@ -1510,10 +1510,16 @@ fn deferred_backend_initialization_does_not_block_the_caller_and_reports_failure
         Err(mpsc::TryRecvError::Empty)
     ));
     release.send(()).unwrap();
-    let snapshot = connection
-        .updates
-        .recv_timeout(Duration::from_secs(5))
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
         .unwrap();
+    let snapshot = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), connection.updates.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    });
     assert!(snapshot.error.unwrap().contains("initialization failed"));
     drop(session);
 }
@@ -2138,6 +2144,67 @@ fn admitted_login_timer_only_reads_operation_until_account_refresh_is_needed() {
     worker.view.account.as_mut().unwrap().authenticated = true;
     assert_eq!(worker.retry_delay(), None);
     assert_eq!(worker.operation_delay(), None);
+    peer.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn streamed_message_updates_read_only_affected_projections_and_ignore_replays() {
+    let (mut worker, directory) = submission(Some(r#"{"state":"accepted"}"#));
+    worker.initialized = true;
+    worker.events = Some("42".into());
+    worker.view.local.outbox.clear();
+    worker.view.selected = Some("test-chat".into());
+    let (backend, peer) = scripted_backend(vec![
+        (
+            call!("catalog", {"kind":"threads"}),
+            200,
+            json!({"items":[{"id":"test-chat"}]}),
+        ),
+        (
+            call!("catalog", {"kind":"messages","subject":"test-chat"}),
+            200,
+            json!({"items":[{"id":"new","type":1,"body":"new","direction":"incoming"}]}),
+        ),
+    ]);
+    worker.backend = Some(backend);
+    let event = json!({"cursor":"43","kind":"message.updated","data":{"messageId":"new","threadId":"test-chat"}});
+    worker.consume_stream(vec![event.clone()]).unwrap();
+    assert_eq!(worker.events.as_deref(), Some("43"));
+    assert_eq!(worker.view.messages[0].id, "new");
+    worker.consume_stream(vec![event]).unwrap();
+    worker
+        .consume_stream(vec![json!({"cursor":"44","kind":"diagnostic","data":{}})])
+        .unwrap();
+    assert_eq!(worker.events.as_deref(), Some("44"));
+    peer.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn failed_stream_application_keeps_checkpoint_for_replay() {
+    let (mut worker, directory) = submission(Some(r#"{"state":"accepted"}"#));
+    worker.initialized = true;
+    worker.events = Some("42".into());
+    worker.view.local.outbox.clear();
+    let (backend, peer) = scripted_backend(vec![
+        (
+            call!("catalog", {"kind":"threads"}),
+            503,
+            json!({"error":{"code":"unavailable"}}),
+        ),
+        (
+            call!("catalog", {"kind":"threads"}),
+            200,
+            json!({"items":[]}),
+        ),
+    ]);
+    worker.backend = Some(backend);
+    let event = json!({"cursor":"43","kind":"thread.updated","data":{"threadId":"test-chat"}});
+    assert!(worker.consume_stream(vec![event.clone()]).is_err());
+    assert_eq!(worker.events.as_deref(), Some("42"));
+    worker.consume_stream(vec![event]).unwrap();
+    assert_eq!(worker.events.as_deref(), Some("43"));
     peer.join().unwrap();
     fs::remove_dir_all(directory).unwrap();
 }

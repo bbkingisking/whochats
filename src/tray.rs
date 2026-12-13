@@ -35,9 +35,41 @@ pub(crate) enum Request {
     Quit,
 }
 
+/// Host changes and user requests wake the application without a tray poll.
+pub(crate) struct Availability {
+    state: AtomicU8,
+    wake: tokio::sync::watch::Sender<()>,
+}
+impl Availability {
+    fn new(state: u8) -> Self {
+        Self {
+            state: AtomicU8::new(state),
+            wake: tokio::sync::watch::channel(()).0,
+        }
+    }
+    fn load(&self, order: Ordering) -> u8 {
+        self.state.load(order)
+    }
+    pub(crate) fn store(&self, state: u8, order: Ordering) {
+        self.state.store(state, order);
+        self.wake.send_replace(());
+    }
+    fn compare_exchange(
+        &self,
+        current: u8,
+        new: u8,
+        success: Ordering,
+        failure: Ordering,
+    ) -> std::result::Result<u8, u8> {
+        let result = self.state.compare_exchange(current, new, success, failure);
+        self.wake.send_replace(());
+        result
+    }
+}
+
 #[derive(Clone)]
 struct Bridge {
-    available: Arc<AtomicU8>,
+    available: Arc<Availability>,
     requests: Arc<Mutex<mpsc::Receiver<Request>>>,
 }
 impl Bridge {
@@ -45,7 +77,7 @@ impl Bridge {
         let (sender, receiver) = mpsc::channel();
         (
             Self {
-                available: Arc::new(AtomicU8::new(0)),
+                available: Arc::new(Availability::new(0)),
                 requests: Arc::new(Mutex::new(receiver)),
             },
             sender,
@@ -78,20 +110,34 @@ impl Unread {
 
 pub(crate) fn install(unread: Option<Unread>, cx: &mut gpui_kit::App) {
     if let Some(unread) = unread {
+        let mut updates = unread.bridge.available.wake.subscribe();
         cx.set_global(unread);
+        cx.spawn(async move |cx| {
+            loop {
+                updates.borrow_and_update();
+                cx.update(crate::ui::lifecycle::wake);
+                if updates.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 }
 
 #[cfg(test)]
-pub(crate) fn install_test_bridge(cx: &mut gpui_kit::App) -> Arc<AtomicU8> {
+pub(crate) fn install_test_bridge(cx: &mut gpui_kit::App) -> Arc<Availability> {
     let (bridge, _) = Bridge::channel();
     bridge.available.store(1, Ordering::Release);
     let available = bridge.available.clone();
-    cx.set_global(Unread {
-        updates: mpsc::channel().0,
-        needs_attention: Cell::new(false),
-        bridge,
-    });
+    install(
+        Some(Unread {
+            updates: mpsc::channel().0,
+            needs_attention: Cell::new(false),
+            bridge,
+        }),
+        cx,
+    );
     available
 }
 
@@ -188,7 +234,7 @@ struct Tray {
     unread_icons: Vec<ksni::Icon>,
     needs_attention: bool,
     requests: mpsc::Sender<Request>,
-    available: Arc<AtomicU8>,
+    available: Arc<Availability>,
 }
 
 impl ksni::Tray for Tray {
@@ -206,6 +252,7 @@ impl ksni::Tray for Tray {
 
     fn activate(&mut self, _: i32, _: i32) {
         let _ = self.requests.send(Request::Open);
+        self.available.wake.send_replace(());
     }
 
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
@@ -214,6 +261,7 @@ impl ksni::Tray for Tray {
                 label: "Open Whochats".into(),
                 activate: Box::new(|tray: &mut Self| {
                     let _ = tray.requests.send(Request::Open);
+                    tray.available.wake.send_replace(());
                 }),
                 ..Default::default()
             }
@@ -223,6 +271,7 @@ impl ksni::Tray for Tray {
                 label: "Quit".into(),
                 activate: Box::new(|tray: &mut Self| {
                     let _ = tray.requests.send(Request::Quit);
+                    tray.available.wake.send_replace(());
                 }),
                 ..Default::default()
             }
@@ -352,7 +401,7 @@ mod tests {
             unread_icons: rasterize(unread_svg().as_bytes(), &ICON_SIZES).unwrap(),
             needs_attention: false,
             requests: mpsc::channel().0,
-            available: Arc::new(AtomicU8::new(0)),
+            available: Arc::new(Availability::new(0)),
         };
         assert!(tray.icon_name().is_empty());
         for (icon, size) in tray.icon_pixmap().iter().zip(ICON_SIZES) {
@@ -424,7 +473,7 @@ mod tests {
             unread_icons: rasterize(unread_svg().as_bytes(), &ICON_SIZES).unwrap(),
             needs_attention: false,
             requests: mpsc::channel().0,
-            available: Arc::new(AtomicU8::new(0)),
+            available: Arc::new(Availability::new(0)),
         };
         let pixels = |tray: &Tray| {
             tray.icon_pixmap()

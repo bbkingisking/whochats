@@ -32,6 +32,8 @@ pub(super) struct Navigation {
     seek: Option<Seek>,
     unavailable: HashMap<String, &'static str>,
     flash: Option<(String, Instant)>,
+    seek_timer: Option<Task<()>>,
+    flash_timer: Option<Task<()>>,
 }
 
 impl Navigation {
@@ -40,6 +42,7 @@ impl Navigation {
     }
 
     pub(super) fn cancel(&mut self) -> bool {
+        self.seek_timer.take();
         self.seek.take().is_some()
     }
 
@@ -189,6 +192,15 @@ impl ChatWindow {
             started: Instant::now(),
             active: Arc::new(AtomicBool::new(true)),
         });
+        let active = self.quote_navigation.seek.as_ref().unwrap().active.clone();
+        self.quote_navigation.seek_timer = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(SEEK_TIMEOUT).await;
+            if active.load(Ordering::Acquire) {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.advance_quote_navigation(window, cx)
+                });
+            }
+        }));
         self.advance_quote_navigation(window, cx);
         cx.notify();
     }
@@ -258,7 +270,17 @@ impl ChatWindow {
                             scroller.scroll_to_item(index, cx);
                         }
                     });
-                    self.quote_navigation.flash = Some((id, Instant::now()));
+                    let flash = (id, Instant::now());
+                    self.quote_navigation.flash = Some(flash.clone());
+                    self.quote_navigation.flash_timer = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(FLASH_TIME).await;
+                        let _ = this.update(cx, |this, cx| {
+                            if this.quote_navigation.flash.as_ref() == Some(&flash) {
+                                this.quote_navigation.flash = None;
+                                cx.notify();
+                            }
+                        });
+                    }));
                 }
                 cx.notify();
                 return;
@@ -365,16 +387,18 @@ mod tests {
         use gpui_kit::component::Root;
         use std::{cell::RefCell, rc::Rc, sync::mpsc};
         let directory = tempfile::tempdir().unwrap();
+        let (_updates, updates) = whochats::worker::updates::channel(8);
         cx.update(|cx| {
             crate::fonts::init(cx).unwrap();
             gpui_kit::init(cx);
             crate::appearance::init(cx);
+            crate::notifications::init(cx);
+            super::super::lifecycle::init(updates.listener(), cx);
             cx.set_global(crate::settings::Preferences::for_test(
                 directory.path().join("settings.yaml"),
             ));
         });
         let (commands, _requests) = mpsc::sync_channel(64);
-        let (_updates, updates) = mpsc::sync_channel(8);
         let created = Rc::new(RefCell::new(None));
         let captured = created.clone();
         let (_root, window) = cx.add_window_view(move |window, cx| {

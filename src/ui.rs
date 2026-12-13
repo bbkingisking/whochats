@@ -40,7 +40,7 @@ use gpui_kit::{
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::mpsc::{Receiver, SyncSender, TryRecvError},
+    sync::mpsc::{SyncSender, TryRecvError},
     time::Duration,
 };
 use uuid::Uuid;
@@ -119,7 +119,7 @@ pub struct ChatWindow {
     colors: Palette,
     draft_mailbox: whochats::drafts::Mailbox,
     tx: SyncSender<Command>,
-    rx: Option<Receiver<Snapshot>>,
+    rx: Option<whochats::worker::updates::Receiver>,
     view: Snapshot,
     selection: Selection,
     submission: Submission,
@@ -150,7 +150,7 @@ pub struct ChatWindow {
     rows: std::sync::Arc<Vec<Row>>,
     timezone: jiff::tz::TimeZone,
     today: jiff::civil::Date,
-    clock_check: std::time::Instant,
+    _calendar: Task<()>,
     immediate: Vec<PendingSend>,
     cleared_drafts: HashSet<String>,
     notice: Option<String>,
@@ -218,6 +218,7 @@ impl ChatWindow {
             },
         );
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
+        let quote_focus = cx.focus_handle();
         let mut font_size = crate::settings::Settings::get(cx).font_size;
         let preferences = vec![
             cx.observe_global::<crate::settings::Preferences>(move |this, cx| {
@@ -229,16 +230,22 @@ impl ChatWindow {
                 }
                 cx.notify();
             }),
-            cx.observe_window_activation(window, |_, window, cx| {
+            cx.on_focus_in(&quote_focus, window, |this, window, cx| {
+                this.view_activity(window, cx);
+            }),
+            cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
                     crate::settings::reload(cx);
+                    this.refresh_calendar(cx);
                 }
+                this.view_activity(window, cx);
             }),
         ];
-        let scroll_events = cx.observe(&scroller, |this, scroller, cx| {
+        let scroll_events = cx.observe_in(&scroller, window, |this, scroller, window, cx| {
             if !scroller.read(cx).is_scrolled_up() && this.new_messages.clear() {
                 cx.notify();
             }
+            this.view_activity(window, cx);
         });
         let owner = cx.entity().downgrade();
         let chat_list = cx.new(|cx| {
@@ -322,13 +329,38 @@ impl ChatWindow {
                 _ => {}
             },
         );
+        let mut updates = connection.updates.listener();
         let pump = cx.spawn_in(window, async move |this, cx| {
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(100))
-                    .await;
+                updates.borrow_and_update();
                 if this
                     .update_in(cx, |this, window, cx| this.drain(window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+                if updates.changed().await.is_err() {
+                    let _ = this.update_in(cx, |this, window, cx| this.drain(window, cx));
+                    break;
+                }
+            }
+        });
+        let calendar = cx.spawn(async move |this, cx| {
+            loop {
+                let now = jiff::Timestamp::now().to_zoned_datetime(jiff::tz::TimeZone::system());
+                let delay = now
+                    .tomorrow()
+                    .and_then(|next| next.start_of_day())
+                    .map(|next| {
+                        Duration::from_millis(
+                            (next.timestamp().as_millisecond() - now.timestamp().as_millisecond())
+                                .max(1) as u64,
+                        )
+                    })
+                    .unwrap_or(Duration::from_secs(86400));
+                cx.background_executor().timer(delay).await;
+                if this
+                    .update(cx, |this, cx| this.refresh_calendar(cx))
                     .is_err()
                 {
                     break;
@@ -372,7 +404,7 @@ impl ChatWindow {
             rows: Default::default(),
             timezone,
             today,
-            clock_check: std::time::Instant::now(),
+            _calendar: calendar,
             immediate: Vec::new(),
             cleared_drafts: HashSet::new(),
             notice: None,
@@ -439,7 +471,6 @@ impl ChatWindow {
     }
     fn drain(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         media_save::flush(&self.tx, &mut self.pending_save);
-        self.finish_save(window, cx);
         let mut changed = false;
         loop {
             match self
@@ -465,9 +496,12 @@ impl ChatWindow {
                 }
             }
         }
+        self.finish_save(window, cx);
         self.refresh_calendar(cx);
-        self.poll_view_requests(window, cx);
+        self.view_activity(window, cx);
         self.advance_quote_navigation(window, cx);
+        // Retry a notification target after applying the snapshot it awaited.
+        cx.defer(|cx| lifecycle::retry_target(cx));
         let active = match &self.selection {
             Selection::Chat(thread)
                 if window.is_window_active() && self.view.selected.as_ref() == Some(thread) =>
@@ -694,10 +728,6 @@ impl ChatWindow {
         }
     }
     fn refresh_calendar(&mut self, cx: &mut Context<Self>) {
-        if self.clock_check.elapsed() < Duration::from_secs(1) {
-            return;
-        }
-        self.clock_check = std::time::Instant::now();
         let timezone = jiff::tz::TimeZone::system();
         let today = jiff::Timestamp::now()
             .to_zoned_datetime(timezone.clone())

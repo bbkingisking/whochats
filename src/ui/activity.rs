@@ -65,7 +65,7 @@ pub(super) struct Activity {
     history: RequestGate,
 }
 impl ChatWindow {
-    pub(super) fn poll_view_requests(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn view_activity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !window.is_window_active() || window.has_active_dialog(cx) {
             return;
         }

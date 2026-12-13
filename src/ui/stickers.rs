@@ -682,16 +682,18 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let directory = tempfile::tempdir().unwrap();
+        let (_updates, updates) = whochats::worker::updates::channel(8);
         cx.update(|cx| {
             crate::fonts::init(cx).unwrap();
             gpui_kit::init(cx);
             crate::appearance::init(cx);
+            crate::notifications::init(cx);
+            super::super::lifecycle::init(updates.listener(), cx);
             cx.set_global(crate::settings::Preferences::for_test(
                 directory.path().join("settings.yaml"),
             ));
         });
         let (commands, requests) = mpsc::sync_channel(64);
-        let (_updates, updates) = mpsc::sync_channel(8);
         let created = Rc::new(RefCell::new(None));
         let captured = created.clone();
         let source = whochats::stickers::StickerSource::Saved {
