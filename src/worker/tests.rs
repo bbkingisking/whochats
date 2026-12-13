@@ -108,6 +108,7 @@ fn submission_content(response: Option<&'static str>, content: SendContent) -> (
         history: VecDeque::new(),
         refresh_selected: false,
         notification_events: notifications::Events::default(),
+        prefetch: prefetch::Prefetch::default(),
     };
     worker
         .view

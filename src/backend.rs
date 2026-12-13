@@ -58,6 +58,7 @@ pub struct Backend {
     #[cfg(test)]
     stub: Option<Arc<TestStub>>,
     connection: Arc<Connection>,
+    background: bool,
 }
 struct Connection {
     client: Client,
@@ -162,6 +163,7 @@ impl Backend {
         Ok(Self {
             #[cfg(test)]
             stub: None,
+            background: false,
             connection: Arc::new(Connection {
                 client,
                 endpoint: url::Url::parse(&format!("http://{address}/"))
@@ -171,6 +173,26 @@ impl Backend {
                 stopping: AtomicBool::new(false),
             }),
         })
+    }
+    pub(crate) fn background(&self) -> Self {
+        let mut backend = self.clone();
+        backend.background = true;
+        backend
+    }
+    pub(crate) fn thumbnail_bytes(&self, account: &str, id: &str) -> Result<Vec<u8>> {
+        use std::io::Read;
+        let response = Self::response(
+            self.account(Method::GET, account, &["media", id, "content"])?
+                .query(&[("representation", "original")]),
+        )?;
+        let mut bytes = Vec::new();
+        response.take(2 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > 2 * 1024 * 1024 {
+            return Err(Error::Io(std::io::Error::other(
+                "Thumbnail exceeds prefetch byte limit",
+            )));
+        }
+        Ok(bytes)
     }
     pub(crate) fn cache_namespace(&self) -> &str {
         &self.connection.server_id
@@ -192,7 +214,12 @@ impl Backend {
         if self.connection.stopping.load(Ordering::Acquire) {
             return Err(Error::ShuttingDown);
         }
-        Ok(self.connection.request(method, parts))
+        let request = self.connection.request(method, parts);
+        Ok(if self.background {
+            request.timeout(Duration::from_millis(750))
+        } else {
+            request
+        })
     }
     fn account(&self, method: Method, account: &str, parts: &[&str]) -> Result<RequestBuilder> {
         let mut path = vec!["v1", "accounts", account];

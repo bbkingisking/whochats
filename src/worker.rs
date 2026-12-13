@@ -13,6 +13,7 @@ use std::collections::{HashMap, VecDeque};
 mod login;
 mod media;
 mod notifications;
+mod prefetch;
 pub use notifications::Notice;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -283,6 +284,7 @@ pub fn start_with<G: Send + 'static>(
                 history: VecDeque::new(),
                 refresh_selected: false,
                 notification_events: notifications::Events::default(),
+                prefetch: prefetch::Prefetch::default(),
             };
             let mut next_poll = Instant::now();
             let mut save_due: Option<Instant> = None;
@@ -294,6 +296,11 @@ pub fn start_with<G: Send + 'static>(
                 }
                 let deadline = save_due.map_or(next_poll, |due| due.min(next_poll));
                 let wait = deadline.saturating_duration_since(Instant::now());
+                let wait = if worker.prefetch.busy() {
+                    wait.min(Duration::from_millis(100))
+                } else {
+                    wait
+                };
                 match rx.recv_timeout(wait) {
                     Ok(command) => {
                         if stop.load(std::sync::atomic::Ordering::Acquire) {
@@ -332,22 +339,22 @@ pub fn start_with<G: Send + 'static>(
                             }
                             save_due = None;
                         }
-                        if Instant::now() < next_poll {
-                            continue;
+                        worker.prefetch_idle();
+                        if Instant::now() >= next_poll {
+                            let result = worker.poll();
+                            worker.view.error = result.err().map(|e| e.to_string());
+                            if worker.view.error.is_some()
+                                && let Some(account) = &mut worker.view.account
+                            {
+                                account.connection = "unavailable".into();
+                            }
+                            next_poll = Instant::now()
+                                + if worker.view.error.is_some() {
+                                    Duration::from_secs(5)
+                                } else {
+                                    Duration::from_secs(2)
+                                };
                         }
-                        let result = worker.poll();
-                        worker.view.error = result.err().map(|e| e.to_string());
-                        if worker.view.error.is_some()
-                            && let Some(account) = &mut worker.view.account
-                        {
-                            account.connection = "unavailable".into();
-                        }
-                        next_poll = Instant::now()
-                            + if worker.view.error.is_some() {
-                                Duration::from_secs(5)
-                            } else {
-                                Duration::from_secs(2)
-                            };
                     }
                 }
                 worker.snapshot_history();
@@ -393,6 +400,7 @@ struct Worker {
     history: VecDeque<CachedHistory>,
     refresh_selected: bool,
     notification_events: notifications::Events,
+    prefetch: prefetch::Prefetch,
 }
 const HISTORY_CONVERSATIONS: usize = 50;
 const HISTORY_MESSAGES: usize = 10_000;
@@ -441,10 +449,12 @@ impl Worker {
         let page: Page<Account> = self.backend()?.accounts()?;
         self.view.needs_profile = page.items.is_empty();
         if self.view.needs_profile {
+            self.prefetch.reset();
             self.view.account = None;
             return self.create_profile();
         }
         if page.items.len() != 1 || page.next_cursor.is_some() {
+            self.prefetch.reset();
             return Err(Error::MultipleAccounts);
         }
         let account = page.items.into_iter().next().ok_or(Error::NoAccount)?;
@@ -455,13 +465,24 @@ impl Worker {
             .as_ref()
             .is_some_and(|id| id != &account.id)
         {
+            self.prefetch.reset();
             return Err(Error::JournalAccountMismatch);
         }
         let initial = !self.initialized;
+        if self
+            .view
+            .account
+            .as_ref()
+            .is_none_or(|old| old.id != account.id)
+            || !account.authenticated
+        {
+            self.prefetch.reset();
+        }
         self.view.local.account = Some(account.id.clone());
         self.view.account = Some(account);
         self.poll_login()?;
         if self.view.account.as_ref().is_some_and(|a| !a.authenticated) {
+            self.prefetch.reset();
             self.sign_in_automatically()?;
             return Ok(());
         }
@@ -495,6 +516,7 @@ impl Worker {
             {
                 Ok(events) => events,
                 Err(error) if crate::backend::has_code(&error, "event_cursor_expired") => {
+                    self.prefetch.reset();
                     self.events = None;
                     self.history.clear();
                     if self.view.selected.is_some() {
@@ -517,6 +539,7 @@ impl Worker {
             self.chats()?;
         }
         self.view.notices = Arc::new(self.notification_events.notices());
+        self.observe_prefetch(&events.items);
         for event in &events.items {
             // Recalls and edits can affect loaded history in inactive conversations.
             if let Some(id) = event.pointer("/data/messageId").and_then(Value::as_str)
@@ -589,13 +612,28 @@ impl Worker {
                 cursor: self.cursor.clone(),
             });
         }
+        // Until selection changes, the active messages also live in history.
         while self.history.len() >= HISTORY_CONVERSATIONS
             || self.history.iter().map(|h| h.messages.len()).sum::<usize>() > HISTORY_MESSAGES
         {
-            self.history.pop_front();
+            if self.history.pop_front().is_none() {
+                break;
+            }
+        }
+    }
+    fn trim_history(&mut self) {
+        while self.history.len() + usize::from(self.view.selected.is_some()) > HISTORY_CONVERSATIONS
+            || self.history.iter().map(|h| h.messages.len()).sum::<usize>()
+                + self.view.messages.len()
+                > HISTORY_MESSAGES
+        {
+            if self.history.pop_front().is_none() {
+                break;
+            }
         }
     }
     fn select(&mut self, thread: String) -> Result<()> {
+        self.prefetch.invalidate(&thread);
         if self.view.selected.as_ref() == Some(&thread) {
             return Ok(());
         }
@@ -620,6 +658,7 @@ impl Worker {
             self.view.older = false;
             self.latest(true)?;
         }
+        self.trim_history();
         self.save()
     }
     fn latest(&mut self, reset: bool) -> Result<()> {
@@ -884,6 +923,7 @@ impl Worker {
             }
             Command::Select(thread) => self.select(thread),
             Command::Refresh => {
+                self.prefetch.reset();
                 self.history.clear();
                 self.backend = None;
                 self.events = None;

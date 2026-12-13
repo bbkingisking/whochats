@@ -495,6 +495,21 @@ fn load_cached(
     }
     Ok(pixels)
 }
+/// Opportunistically decode an already available thumbnail; never start a download job.
+pub(crate) fn prefetch_thumbnail(backend: &Backend, key: &ImageKey) -> Result<Pixels> {
+    let id = match &key.target {
+        ImageTarget::VideoThumbnail(id) | ImageTarget::LinkThumbnail(id) => id,
+        _ => bail!("Not a thumbnail"),
+    };
+    #[derive(Deserialize)]
+    struct Assets {
+        items: Vec<Asset>,
+    }
+    let assets: Assets = backend.message_media(&key.account, id)?;
+    let asset = available_asset(&assets.items, "thumbnail").context("Thumbnail not available")?;
+    let bytes = backend.thumbnail_bytes(&key.account, &asset.id)?;
+    decode_for_key(&bytes, key)
+}
 fn decode_for_key(bytes: &[u8], key: &ImageKey) -> Result<Pixels> {
     match key.target {
         ImageTarget::Avatar(_) => decode_bounded(bytes, false, 96),
