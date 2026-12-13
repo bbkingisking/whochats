@@ -14,7 +14,7 @@ mod stickers;
 mod window;
 use gpui_kit::{
     component::{
-        Disableable, Sizable,
+        Disableable, ElementExt, Sizable,
         alert::Alert,
         attachment::{
             Attachment, AttachmentContent, AttachmentDescription, AttachmentMedia,
@@ -1373,6 +1373,20 @@ impl ChatWindow {
                 .as_ref()
                 .is_some_and(|a| a.authenticated && a.connection == "online");
         div()
+            .relative()
+            .on_prepaint({
+                let owner = cx.entity().downgrade();
+                move |bounds, _, cx| {
+                    cx.defer(move |cx| {
+                        let _ = owner.update(cx, |this, cx| {
+                            if this.stickers.pane_bounds != Some(bounds) {
+                                this.stickers.pane_bounds = Some(bounds);
+                                cx.notify();
+                            }
+                        });
+                    });
+                }
+            })
             .flex_1()
             .min_w_0()
             .h_full()
@@ -1409,7 +1423,6 @@ impl ChatWindow {
             .child(self.selection_toolbar(cx))
             .child(self.quote_navigation_status(cx))
             .child(history)
-            .child(self.sticker_panel(cx))
             .child(self.reply_preview(cx))
             .child(self.save_status(cx))
             .when_some(
@@ -1421,6 +1434,7 @@ impl ChatWindow {
             )
             .child(
                 div()
+                    .debug_selector(|| "chat-composer".into())
                     .relative()
                     .child({
                         let owner = cx.entity().downgrade();
@@ -1429,8 +1443,11 @@ impl ChatWindow {
                                 let owner = owner.clone();
                                 cx.defer(move |cx| {
                                     let _ = owner.update(cx, |this, cx| {
-                                        if this.composer_height != bounds.size.height {
+                                        if this.composer_height != bounds.size.height
+                                            || this.stickers.composer_bounds != Some(bounds)
+                                        {
                                             this.composer_height = bounds.size.height;
+                                            this.stickers.composer_bounds = Some(bounds);
                                             cx.notify();
                                         }
                                     });
@@ -1439,98 +1456,103 @@ impl ChatWindow {
                             |_, _, _, _| {},
                         )
                         .absolute()
+                        .top_0()
+                        .left_0()
                         .size_full()
                     })
-                    .key_context("Composer")
-                    .on_action(cx.listener(Self::paste_image))
-                    .on_action(cx.listener(Self::open_find))
-                    .border_t_1()
-                    .border_color(rgb(BORDER))
-                    .px_4()
-                    .py_3()
                     .child(
-                        InputGroup::new("composer")
-                            .w_full()
-                            .disabled(!ready)
-                            .input(Textarea::new(&self.input).min_h(px(40.)))
-                            .addon(
-                                InputGroupAddon::new("composer-actions")
-                                    .child(
-                                        Button::new("attach-media")
-                                            .icon(gpui_kit::assets::IconName::Plus)
-                                            .ghost()
-                                            .w(px(40.))
-                                            .h(px(40.))
-                                            .text_color(rgb(MUTED))
-                                            .tooltip("Attach image or video")
-                                            .accessibility_label("Attach image or video")
-                                            .disabled(
-                                                !ready
-                                                    || self.replies.contains_key(id)
-                                                    || !matches!(self.submission, Submission::Idle),
+                        div()
+                            .key_context("Composer")
+                            .on_action(cx.listener(Self::paste_image))
+                            .on_action(cx.listener(Self::open_find))
+                            .border_t_1()
+                            .border_color(rgb(BORDER))
+                            .px_4()
+                            .py_3()
+                            .child(
+                                InputGroup::new("composer")
+                                    .w_full()
+                                    .disabled(!ready)
+                                    .input(Textarea::new(&self.input).min_h(px(40.)))
+                                    .addon(
+                                        InputGroupAddon::new("composer-actions")
+                                            .child(
+                                                Button::new("attach-media")
+                                                    .icon(gpui_kit::assets::IconName::Plus)
+                                                    .ghost()
+                                                    .w(px(40.))
+                                                    .h(px(40.))
+                                                    .text_color(rgb(MUTED))
+                                                    .tooltip("Attach image or video")
+                                                    .accessibility_label("Attach image or video")
+                                                    .disabled(
+                                                        !ready
+                                                            || self.replies.contains_key(id)
+                                                            || !matches!(
+                                                                self.submission,
+                                                                Submission::Idle
+                                                            ),
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.choose_attachment(window, cx)
+                                                        },
+                                                    )),
                                             )
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.choose_attachment(window, cx)
-                                            })),
+                                            .child(self.sticker_popover(
+                                                !ready
+                                                    || !matches!(self.submission, Submission::Idle),
+                                                cx,
+                                            )),
                                     )
-                                    .child(
-                                        Button::new("stickers-toggle")
-                                            .icon(gpui_kit::assets::IconName::Sticker)
-                                            .ghost()
-                                            .w(px(40.))
-                                            .h(px(40.))
-                                            .text_color(rgb(MUTED))
-                                            .tooltip("Stickers")
-                                            .accessibility_label("Stickers")
-                                            .disabled(
-                                                !ready
-                                                    || !matches!(self.submission, Submission::Idle),
-                                            )
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.toggle_stickers(cx)
-                                            })),
-                                    ),
-                            )
-                            .addon(
-                                InputGroupAddon::new("composer-submit")
-                                    .align(InputGroupAddonAlignment::InlineEnd)
-                                    .child(
-                                        if !self.input.read(cx).value().trim().is_empty()
-                                            || matches!(self.submission, Submission::Sending { .. })
-                                        {
-                                            let label = if matches!(
-                                                self.submission,
-                                                Submission::Sending { .. }
-                                            ) {
-                                                "Sending…"
-                                            } else {
-                                                "Send message"
-                                            };
-                                            Button::new("send")
-                                                .icon(gpui_kit::assets::IconName::Send)
-                                                .ghost()
-                                                .w(px(40.))
-                                                .h(px(40.))
-                                                .text_color(rgb(self.colors.accent))
-                                                .tooltip(label)
-                                                .accessibility_label(label)
-                                                .disabled(!can_send)
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.send(window, cx)
-                                                }))
-                                        } else {
-                                            Button::new("voice-message")
-                                                .icon(gpui_kit::assets::IconName::Mic)
-                                                .ghost()
-                                                .w(px(40.))
-                                                .h(px(40.))
-                                                .text_color(rgb(MUTED))
-                                                .tooltip("Voice messages aren’t available yet")
-                                                .accessibility_label(
-                                                    "Voice messages aren’t available yet",
-                                                )
-                                                .disabled(true)
-                                        },
+                                    .addon(
+                                        InputGroupAddon::new("composer-submit")
+                                            .align(InputGroupAddonAlignment::InlineEnd)
+                                            .child(
+                                                if !self.input.read(cx).value().trim().is_empty()
+                                                    || matches!(
+                                                        self.submission,
+                                                        Submission::Sending { .. }
+                                                    )
+                                                {
+                                                    let label = if matches!(
+                                                        self.submission,
+                                                        Submission::Sending { .. }
+                                                    ) {
+                                                        "Sending…"
+                                                    } else {
+                                                        "Send message"
+                                                    };
+                                                    Button::new("send")
+                                                        .icon(gpui_kit::assets::IconName::Send)
+                                                        .ghost()
+                                                        .w(px(40.))
+                                                        .h(px(40.))
+                                                        .text_color(rgb(self.colors.accent))
+                                                        .tooltip(label)
+                                                        .accessibility_label(label)
+                                                        .disabled(!can_send)
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.send(window, cx)
+                                                            },
+                                                        ))
+                                                } else {
+                                                    Button::new("voice-message")
+                                                        .icon(gpui_kit::assets::IconName::Mic)
+                                                        .ghost()
+                                                        .w(px(40.))
+                                                        .h(px(40.))
+                                                        .text_color(rgb(MUTED))
+                                                        .tooltip(
+                                                            "Voice messages aren’t available yet",
+                                                        )
+                                                        .accessibility_label(
+                                                            "Voice messages aren’t available yet",
+                                                        )
+                                                        .disabled(true)
+                                                },
+                                            ),
                                     ),
                             ),
                     ),

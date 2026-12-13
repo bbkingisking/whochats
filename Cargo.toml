@@ -40,3 +40,6 @@ gpui-pre = { git = "https://github.com/bbkingisking/gpui-pre", rev = "44c63a3165
 # Match rockchat's 0.3.16 patches, including Wayland and font fallback fixes.
 gpui-pre-linux = { git = "https://github.com/bbkingisking/gpui-pre", rev = "c1188638d07d15d9742cd671fe9a71477a2c94b3" }
 gpui-pre-wgpu = { git = "https://github.com/bbkingisking/gpui-pre", rev = "c1188638d07d15d9742cd671fe9a71477a2c94b3" }
+
+[dev-dependencies]
+gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-pre", "component", "assets", "test-support"] }

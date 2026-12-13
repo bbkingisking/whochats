@@ -486,9 +486,11 @@ fn load_cached(
         .and_then(|cache| cache.read(&identity).ok().flatten())
     {
         if let Ok(pixels) = decode_for_key(&bytes, key) {
+            log::debug!("Image original cache hit (animated={})", key.animated);
             return Ok(pixels);
         }
     }
+    log::debug!("Image original cache miss (animated={})", key.animated);
     let asset = match &key.target {
         ImageTarget::Avatar(_) => unreachable!(),
         ImageTarget::Sticker(source) => sticker_asset(backend, key, source, stopped)?,
@@ -565,8 +567,8 @@ fn decode_photo(bytes: &[u8], expanded: bool) -> Result<Pixels> {
     )
 }
 /// Bound dimensions, decoded frame count and retained pixels independently of
-/// compressed size. A picker tile uses only its first frame; selected previews
-/// and message stickers animate without decoding 155 full-size GIFs at once.
+/// compressed size. Idle picker tiles use only the first frame; hovered tiles
+/// and message stickers decode animation lazily within the same pixel budget.
 pub fn decode(bytes: &[u8], animated: bool) -> Result<Pixels> {
     let edge = if animated { 192 } else { 112 };
     decode_bounded(bytes, animated, edge)
@@ -940,5 +942,74 @@ mod tests {
         assert!(downloaded.load(std::sync::atomic::Ordering::Acquire));
         let offline = Backend::stub(|name, _| panic!("Cached thumbnail requested backend: {name}"));
         assert!(load_cached(&offline, &key, &stopped, Some(&mut cache)).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod persistent_sticker_tests {
+    use super::*;
+
+    #[test]
+    fn hover_animation_uses_the_retained_original_after_cache_reopen_without_backend_io() {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
+            encoder
+                .encode_frames(
+                    [image::Rgba([255, 0, 0, 255]), image::Rgba([0, 255, 0, 255])].map(|color| {
+                        Frame::from_parts(
+                            image::RgbaImage::from_pixel(32, 32, color),
+                            0,
+                            0,
+                            image::Delay::from_numer_denom_ms(90, 1),
+                        )
+                    }),
+                )
+                .unwrap();
+        }
+        let original = bytes.clone();
+        let backend = Backend::stub(move |name, _| match name {
+            "sticker" => Ok(
+                json!({"id":"stable", "original":{"id":"asset", "state":"available", "contentType":"image/gif"}}),
+            ),
+            "media_content" => Ok(json!(original)),
+            _ => panic!("Unexpected sticker request: {name}"),
+        });
+        let key = ImageKey {
+            account: "fixture".into(),
+            target: ImageTarget::Sticker(StickerSource::Pack {
+                pack_id: "stable-pack".into(),
+                sticker_id: "stable".into(),
+            }),
+            animated: false,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("images.sqlite3");
+        let stopped = std::sync::atomic::AtomicBool::new(false);
+        let mut cache = cache::Cache::open(&path).unwrap();
+        assert_eq!(
+            load_cached(&backend, &key, &stopped, Some(&mut cache))
+                .unwrap()
+                .frames
+                .len(),
+            1
+        );
+        drop(cache);
+        let offline = Backend::stub(|name, _| panic!("Retained sticker contacted backend: {name}"));
+        let mut cache = cache::Cache::open(&path).unwrap();
+        let animated = ImageKey {
+            animated: true,
+            ..key.clone()
+        };
+        let pixels = load_cached(&offline, &animated, &stopped, Some(&mut cache)).unwrap();
+        assert_eq!(pixels.frames.len(), 2);
+        assert_ne!(pixels.frames[0].buffer(), pixels.frames[1].buffer());
+        assert_eq!(
+            load_cached(&offline, &key, &stopped, Some(&mut cache))
+                .unwrap()
+                .frames
+                .len(),
+            1
+        );
     }
 }
