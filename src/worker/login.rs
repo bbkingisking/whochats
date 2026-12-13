@@ -5,6 +5,7 @@ impl Worker {
         if self.automatic_login_started {
             return Ok(());
         }
+        log::debug!("Starting automatic sign-in");
         self.automatic_login_started = true;
         // Resume admitted operations by polling. An uncertain admission retains its
         // original key and options; replay it once at startup, never on every poll.
@@ -22,6 +23,7 @@ impl Worker {
     }
 
     pub(super) fn cancel_login(&mut self) -> Result<()> {
+        log::debug!("Cancelling sign-in");
         let account = self.view.account.as_ref().ok_or(Error::NoAccount)?;
         let attempt = self.view.local.login.as_ref().ok_or(Error::NoLogin)?;
         if account.id != attempt.account {
@@ -51,6 +53,7 @@ impl Worker {
         self.poll()
     }
     pub(super) fn begin_login(&mut self, qr: bool) -> Result<()> {
+        log::debug!("Sign-in requested (qr={qr})");
         let account = self.view.account.clone().ok_or(Error::NoAccount)?;
         if account.authenticated {
             return Ok(());
@@ -118,6 +121,16 @@ impl Worker {
         if operation.id != id || operation.account_id != account.id || operation.kind != "login" {
             return Err(Error::LoginIdentity);
         }
+        if self
+            .view
+            .login
+            .operation
+            .as_ref()
+            .map(|previous| &previous.state)
+            != Some(&operation.state)
+        {
+            log::debug!("Sign-in state changed: {}", operation.state);
+        }
         if operation.terminal() {
             self.view.login.clear_qr();
             self.view.local.login = None;
@@ -130,6 +143,7 @@ impl Worker {
             && operation.result["qrAvailable"].as_bool() == Some(true);
         self.view.login.operation = Some(operation);
         if needs_qr && (self.view.login.qr.is_none() || self.view.login.generation != generation) {
+            log::debug!("Fetching new sign-in QR generation");
             // Never leave an older challenge visible if fetching its replacement fails.
             self.view.login.clear_qr();
             let bytes = self.backend()?.qr(&account.id, &id, generation)?;

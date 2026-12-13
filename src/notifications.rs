@@ -144,6 +144,9 @@ pub(crate) fn init(cx: &mut App) {
 
 pub(crate) fn update(snapshot: &Snapshot, active: Option<&str>, cx: &mut App) {
     let effects = cx.update_global::<Policy, _>(|policy, _| policy.update(snapshot, active));
+    if !effects.is_empty() {
+        log::debug!("Applying {} desktop notification effects", effects.len());
+    }
     for effect in effects {
         match effect {
             Effect::Show {

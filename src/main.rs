@@ -12,9 +12,31 @@ mod tray;
 mod ui;
 
 fn main() -> std::process::ExitCode {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    use std::io::Write;
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
+        .format(|buffer, record| {
+            let thread = std::thread::current();
+            writeln!(
+                buffer,
+                "[{} {:5} {} {}] {}",
+                buffer.timestamp_millis(),
+                record.level(),
+                thread.name().unwrap_or("unnamed"),
+                record.target(),
+                record.args()
+            )
+        })
+        .init();
+    log::debug!(
+        "Starting Whochats {} (simulator={})",
+        env!("CARGO_PKG_VERSION"),
+        cfg!(feature = "simulator")
+    );
     match app::run() {
-        Ok(()) => std::process::ExitCode::SUCCESS,
+        Ok(()) => {
+            log::debug!("Whochats exited normally");
+            std::process::ExitCode::SUCCESS
+        }
         Err(error) => {
             eprintln!("{error}");
             let mut source = std::error::Error::source(&error);

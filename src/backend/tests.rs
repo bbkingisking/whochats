@@ -338,3 +338,30 @@ fn message_downloads_include_the_required_body_identity() {
     let body: Value = serde_json::from_str(requests[0].lines().last().unwrap()).unwrap();
     assert_eq!(body, json!({"messageId":"message-id","quality":"original"}));
 }
+
+#[test]
+fn diagnostic_routes_omit_account_ids_resource_ids_and_query_secrets() {
+    for (url, expected) in [
+        (
+            "http://127.0.0.1/v1/accounts/private-account/threads/private-chat/messages?cursor=secret",
+            "/v1/accounts/:account/threads/:id/messages",
+        ),
+        (
+            "http://127.0.0.1/v1/accounts/private-account/sends/by-idempotency-key?key=secret",
+            "/v1/accounts/:account/sends/by-idempotency-key",
+        ),
+        (
+            "http://127.0.0.1/v1/accounts/private-account/sticker-packs/private-pack/stickers/private-sticker",
+            "/v1/accounts/:account/sticker-packs/:id/stickers/:id",
+        ),
+        (
+            "http://127.0.0.1/v1/accounts/messages/messages/private%2Fmessage",
+            "/v1/accounts/:account/messages/:id",
+        ),
+    ] {
+        assert_eq!(
+            super::diagnostic_route(&url::Url::parse(url).unwrap()),
+            expected
+        );
+    }
+}

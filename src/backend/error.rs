@@ -31,3 +31,24 @@ pub enum Error {
     #[error("{0}")]
     Upstream(#[from] anyhow::Error),
 }
+
+impl Error {
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::ShuttingDown => "ShuttingDown",
+            Self::InvalidSendKey => "InvalidSendKey",
+            Self::NonLoopback => "NonLoopback",
+            Self::InvalidCatalog => "InvalidCatalog",
+            Self::InvalidErrorResponse { .. } => "InvalidErrorResponse",
+            Self::MissingOperationId => "MissingOperationId",
+            Self::Api { .. } => "Api",
+            Self::InvalidVideo(..) => "InvalidVideo",
+            Self::AvatarRefresh(..) => "AvatarRefresh",
+            Self::AvatarTimeout => "AvatarTimeout",
+            Self::Response(..) => "Response",
+            Self::Http(..) => "Http",
+            Self::Io(..) => "Io",
+            Self::Upstream(..) => "Upstream",
+        }
+    }
+}

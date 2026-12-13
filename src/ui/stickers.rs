@@ -175,8 +175,10 @@ impl ChatWindow {
     }
     pub(super) fn toggle_stickers(&mut self, cx: &mut Context<Self>) {
         if matches!(self.stickers.panel, Panel::Open { .. }) {
+            log::debug!("Closing sticker panel");
             self.stickers.close();
         } else if matches!(self.selection, Selection::Chat(_)) {
+            log::debug!("Opening sticker panel");
             self.stickers.scroll.scroll_to_item(0, ScrollStrategy::Top);
             self.stickers.panel = Panel::Open {
                 collection: "saved".into(),
@@ -186,6 +188,7 @@ impl ChatWindow {
         cx.notify();
     }
     fn choose_collection(&mut self, id: String, cx: &mut Context<Self>) {
+        log::debug!("Switching sticker collection");
         self.stickers.scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.stickers.panel = Panel::Open {
             collection: id.clone(),

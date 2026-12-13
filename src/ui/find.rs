@@ -125,6 +125,7 @@ impl ChatWindow {
             return;
         }
         self.quote_navigation.cancel();
+        log::debug!("Opening conversation text search");
         self.find.open = true;
         self.find.source = Arc::default();
         self.refresh_find(cx);
@@ -138,6 +139,7 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        log::debug!("Closing conversation text search");
         self.find = Find::default();
         self.find_input
             .update(cx, |input, cx| input.set_value("", window, cx));

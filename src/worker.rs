@@ -137,6 +137,46 @@ pub enum Command {
     Refresh,
     Lookup(String),
 }
+impl Command {
+    /// A payload-free name suitable for diagnostics; drafts, credentials and media stay private.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::RetrySend { .. } => "RetrySend",
+            Self::SendVideo { .. } => "SendVideo",
+            Self::SendImage { .. } => "SendImage",
+            Self::SendClipboardImage { .. } => "SendClipboardImage",
+            Self::DismissSend(..) => "DismissSend",
+            Self::StageReply { .. } => "StageReply",
+            Self::SendReply { .. } => "SendReply",
+            Self::CancelLogin => "CancelLogin",
+            Self::FlushDrafts => "FlushDrafts",
+            Self::MarkRead { .. } => "MarkRead",
+            Self::CreateProfile => "CreateProfile",
+            Self::Login { .. } => "Login",
+            Self::Select(..) => "Select",
+            Self::Draft { .. } => "Draft",
+            Self::Send { .. } => "Send",
+            Self::StickerCollection(..) => "StickerCollection",
+            Self::StageSticker { .. } => "StageSticker",
+            Self::SendSticker { .. } => "SendSticker",
+            Self::PrepareSave(..) => "PrepareSave",
+            Self::SavePrepared { .. } => "SavePrepared",
+            Self::ChoosingSave(..) => "ChoosingSave",
+            Self::SaveTo { .. } => "SaveTo",
+            Self::SaveFinished { .. } => "SaveFinished",
+            Self::DismissSave(..) => "DismissSave",
+            Self::OpenVideo(..) => "OpenVideo",
+            Self::VideoOpened { .. } => "VideoOpened",
+            Self::StickerImage(..) => "StickerImage",
+            Self::StickerImageFinished { .. } => "StickerImageFinished",
+            Self::Older { .. } => "Older",
+            Self::QuotePage { .. } => "QuotePage",
+            Self::Refresh => "Refresh",
+            Self::Lookup(..) => "Lookup",
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Snapshot {
     /// Monotonic within this worker, including command and error publications.
@@ -239,6 +279,7 @@ pub fn start_with<G: Send + 'static>(
     let worker_thread = thread::Builder::new()
         .name("whochats-backend".into())
         .spawn(move || {
+            log::debug!("Backend worker starting");
             let initialized = (|| {
                 let (settings, owner) = initialize()?;
                 let lease = crate::state::lease(&settings.state_file)?;
@@ -248,6 +289,7 @@ pub fn start_with<G: Send + 'static>(
             let (settings, _owner, _lease, media) = match initialized {
                 Ok(initialized) => initialized,
                 Err(error) => {
+                    log::error!("Backend initialization failed; publishing startup error to UI");
                     let _ = tx.send(Snapshot {
                         error: Some(format!("Could not start Whochats: {error:#}")),
                         ..Snapshot::default()
@@ -261,6 +303,7 @@ pub fn start_with<G: Send + 'static>(
             let local = match ClientState::load(&settings.state_file) {
                 Ok(local) => local,
                 Err(error) => {
+                    log::error!("Client state could not be loaded; preserving journal and publishing error to UI");
                     let _ = tx.send(Snapshot {
                         error: Some(error.to_string()),
                         ..Snapshot::default()
@@ -287,6 +330,10 @@ pub fn start_with<G: Send + 'static>(
                 prefetch: prefetch::Prefetch::default(),
                 collection_loader: media::CollectionLoader::default(),
             };
+            log::debug!(
+                "Backend worker ready (outbox={})",
+                worker.view.local.outbox.len()
+            );
             let mut next_poll = Instant::now();
             let mut save_due: Option<Instant> = None;
             while !stop.load(std::sync::atomic::Ordering::Acquire) {
@@ -343,6 +390,9 @@ pub fn start_with<G: Send + 'static>(
                         worker.prefetch_idle();
                         if Instant::now() >= next_poll {
                             let result = worker.poll();
+                            if let Err(error) = &result {
+                                log::warn!("Backend poll failed ({})", error.kind());
+                            }
                             worker.view.error = result.err().map(|e| e.to_string());
                             if worker.view.error.is_some()
                                 && let Some(account) = &mut worker.view.account
@@ -368,12 +418,16 @@ pub fn start_with<G: Send + 'static>(
                     break;
                 }
             }
+            log::debug!("Backend worker stopping; draining queued edits");
             // Preserve edits queued behind a slow read, but never start queued sends on exit.
             for command in rx.try_iter() {
                 worker.retain_edit(command);
             }
             let _ = inbox.drain_into(&mut worker.view.local);
-            let _ = worker.save();
+            if let Err(error) = worker.save() {
+                log::error!("Could not persist state at shutdown ({})", error.kind());
+            }
+            log::debug!("Backend worker stopped");
         })?;
     Ok((
         Connection {
@@ -435,6 +489,10 @@ impl Worker {
         Ok(self.backend()?.catalog(&account.id, kind, subject, query)?)
     }
     fn save(&mut self) -> Result<()> {
+        log::trace!(
+            "Persisting client state (outbox={})",
+            self.view.local.outbox.len()
+        );
         let result = self.view.local.save(&self.settings.state_file);
         self.view.persistence_error = result
             .as_ref()
@@ -446,6 +504,12 @@ impl Worker {
         result.map_err(Error::State)
     }
     fn poll(&mut self) -> Result<()> {
+        log::trace!(
+            "Polling backend (chats={}, messages={}, outbox={})",
+            self.view.chats.len(),
+            self.view.messages.len(),
+            self.view.local.outbox.len()
+        );
         if self.view.persistence_error.is_some() {
             let _ = self.save();
         }
@@ -645,6 +709,7 @@ impl Worker {
             .iter()
             .position(|h| h.thread == thread)
             .and_then(|index| self.history.remove(index));
+        log::debug!("Selecting conversation (cache_hit={})", cached.is_some());
         self.cache_current();
         self.view.selected = Some(thread.clone());
         self.view.incoming_arrivals = 0;
@@ -777,6 +842,24 @@ impl Worker {
         Ok(())
     }
     fn command(&mut self, command: Command) -> Result<()> {
+        let name = command.name();
+        let started = Instant::now();
+        log::debug!("Handling command {name}");
+        let result = self.handle_command(command);
+        match &result {
+            Ok(()) => log::debug!(
+                "Command {name} completed in {} ms",
+                started.elapsed().as_millis()
+            ),
+            Err(error) => log::warn!(
+                "Command {name} failed after {} ms ({})",
+                started.elapsed().as_millis(),
+                error.kind()
+            ),
+        }
+        result
+    }
+    fn handle_command(&mut self, command: Command) -> Result<()> {
         self.view.error = None;
         match command {
             Command::RetrySend {

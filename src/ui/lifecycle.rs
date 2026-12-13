@@ -326,6 +326,7 @@ fn tick(cx: &mut App) {
 }
 
 pub(super) fn attach(view: &Entity<ChatWindow>, window: &mut Window, cx: &mut App) {
+    log::debug!("Main window attached");
     let weak = view.downgrade();
     cx.update_global::<Windows, _>(|windows, _| {
         windows.main = Some((window.window_handle(), weak.clone()));
@@ -401,6 +402,7 @@ fn retry_target(cx: &mut App) {
 /// A notification can name only a known conversation in the current account.
 /// The pending target survives asynchronous window recreation, not account changes.
 pub(crate) fn open_conversation(target: crate::notifications::Target, cx: &mut App) {
+    log::debug!("Notification conversation activation requested");
     let windows = cx.global::<Windows>();
     let valid = windows
         .main
@@ -430,9 +432,11 @@ fn request_close(view: &mut ChatWindow, window: &mut Window, cx: &mut Context<Ch
         crate::settings::Settings::get(cx).closing,
         tray_available(cx),
     ) {
+        log::debug!("Closing main window; retaining session in tray");
         let hidden = view.detach(window, cx);
         cx.update_global::<Windows, _>(|windows, _| windows.hidden = Some(hidden));
     } else {
+        log::debug!("Closing main window; quitting application");
         cx.quit();
     }
     true
@@ -468,6 +472,7 @@ fn close_window(active: AnyWindowHandle, cx: &mut App) {
 
 /// Shared activation path for the tray and future launch/notification actions.
 pub(crate) fn open(cx: &mut App) {
+    log::debug!("Main window activation requested");
     let main = cx.global::<Windows>().main.clone();
     if let Some((handle, _)) = main {
         if handle

@@ -124,6 +124,7 @@ impl Service {
     }
 
     fn spawn(assume_available: bool) -> Result<Self> {
+        log::debug!("Starting tray service");
         let (updates, receiver) = mpsc::channel();
         let (bridge, requests) = Bridge::channel();
         let available = bridge.available.clone();
@@ -230,9 +231,11 @@ impl ksni::Tray for Tray {
     }
 
     fn watcher_online(&self) {
+        log::debug!("Tray host online");
         self.available.store(1, Ordering::Release);
     }
     fn watcher_offline(&self, _: ksni::OfflineReason) -> bool {
+        log::debug!("Tray host offline");
         self.available.store(2, Ordering::Release);
         true
     }

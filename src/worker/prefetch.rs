@@ -47,6 +47,10 @@ impl Prefetch {
         }
     }
     fn enqueue(&mut self, thread: String) {
+        log::debug!(
+            "Queueing conversation prefetch (pending={})",
+            self.pending.len()
+        );
         self.invalidate(&thread);
         self.pending.push_back(thread);
         while self.pending.len() > QUEUE {
@@ -109,6 +113,7 @@ impl Prefetch {
     }
 }
 fn fetch(job: &Job) -> Option<CachedHistory> {
+    log::debug!("Background conversation prefetch started");
     let mut messages = Vec::new();
     let mut cursor = None;
     for _ in 0..PAGES {
@@ -146,6 +151,10 @@ fn fetch(job: &Job) -> Option<CachedHistory> {
                 messages = merge_messages(&cached.messages, messages);
                 cursor = cached.cursor.clone();
             }
+            log::debug!(
+                "Background conversation prefetch loaded {} messages",
+                messages.len()
+            );
             return Some(CachedHistory {
                 thread: job.thread.clone(),
                 messages: Arc::new(messages),
@@ -192,6 +201,12 @@ impl Worker {
         if let Some((_, results, _)) = &self.prefetch.lane
             && let Ok(finished) = results.try_recv()
         {
+            log::debug!(
+                "Prefetch result received (cancelled={}, history={}, images={})",
+                finished.job.cancelled.load(Ordering::Acquire),
+                finished.history.is_some(),
+                finished.images.len()
+            );
             self.prefetch.running = None;
             if !finished.job.cancelled.load(Ordering::Acquire)
                 && self.view.account.as_ref().is_some_and(|a| {

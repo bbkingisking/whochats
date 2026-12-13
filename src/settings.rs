@@ -196,6 +196,7 @@ pub fn path(cx: &App) -> Option<&Path> {
 }
 
 pub fn init(cx: &mut App) {
+    log::debug!("Loading application preferences");
     let preferences = match config_path(
         std::env::var_os("XDG_CONFIG_HOME").as_deref(),
         std::env::var_os("HOME").as_deref(),
@@ -209,11 +210,16 @@ pub fn init(cx: &mut App) {
             ),
         },
     };
+    log::debug!(
+        "Preferences loaded (using_defaults_or_retained_values={})",
+        preferences.problem.is_some()
+    );
     cx.set_global(preferences);
     apply(cx);
 }
 
 pub fn reload(cx: &mut App) {
+    log::debug!("Reloading application preferences");
     cx.update_global::<Preferences, _>(|preferences, _| preferences.reload());
     apply(cx);
 }

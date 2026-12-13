@@ -37,6 +37,7 @@ impl Mailbox {
             .lock()
             .map_err(|_| anyhow::anyhow!("Draft mailbox unavailable"))?;
         let wake = edits.is_empty();
+        log::trace!("Staging draft edit (wake_worker={wake})");
         match update {
             Update::Reply { thread, draft } => edits.entry(thread).or_default().reply = Some(draft),
             Update::Text { thread, text } => edits.entry(thread).or_default().text = Some(text),
@@ -49,6 +50,9 @@ impl Mailbox {
     pub fn drain_into(&self, state: &mut ClientState) -> Result<bool> {
         let mut edits = self.0.lock().ok().context("Draft mailbox unavailable")?;
         let changed = !edits.is_empty();
+        if changed {
+            log::trace!("Applying draft edits for {} conversations", edits.len());
+        }
         for (thread, edit) in edits.drain() {
             if let Some(reply) = edit.reply {
                 if let Some(reply) = reply {

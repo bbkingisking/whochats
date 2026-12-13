@@ -15,6 +15,7 @@ pub(crate) enum Error {
 }
 
 pub(crate) fn open(connection: Connection, cx: &mut gpui_kit::App) -> Task<Result<(), Error>> {
+    log::debug!("Initializing fonts and UI components");
     if let Err(error) = crate::fonts::init(cx) {
         return Task::ready(Err(Error::Fonts(error)));
     }

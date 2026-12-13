@@ -79,6 +79,7 @@ impl Connection {
 }
 impl Engine {
     pub fn open(path: &Path) -> Result<Self> {
+        log::debug!("Opening embedded backend");
         let runtime = Self::runtime()?;
         let hub = runtime.block_on(wechat_hub::start(wechat_hub::Options::new(path)))?;
         let backend =
@@ -93,6 +94,7 @@ impl Engine {
                     return Err(error);
                 }
             };
+        log::debug!("Embedded backend ready");
         Ok(Self {
             runtime,
             hub: Some(hub),
@@ -110,6 +112,7 @@ impl Engine {
         self.backend.clone()
     }
     pub fn shutdown(&mut self) -> Result<()> {
+        log::debug!("Shutting down embedded backend");
         self.backend
             .connection
             .stopping
@@ -149,6 +152,47 @@ macro_rules! test_reply {
         }
     };
 }
+fn diagnostic_route(url: &url::Url) -> String {
+    url.path_segments().into_iter().flatten().enumerate().fold(
+        String::new(),
+        |mut route, (index, segment)| {
+            route.push('/');
+            route.push_str(if index == 2 {
+                ":account"
+            } else {
+                match segment {
+                    "v1"
+                    | "accounts"
+                    | "threads"
+                    | "messages"
+                    | "events"
+                    | "account-operations"
+                    | "auth"
+                    | "login"
+                    | "qr"
+                    | "read-state"
+                    | "sends"
+                    | "by-idempotency-key"
+                    | "media-jobs"
+                    | "uploads"
+                    | "sticker-collections"
+                    | "sticker-packs"
+                    | "stickers"
+                    | "custom-stickers"
+                    | "sticker-downloads"
+                    | "media"
+                    | "media-transfers"
+                    | "avatars"
+                    | "refresh"
+                    | "content" => segment,
+                    _ => ":id",
+                }
+            });
+            route
+        },
+    )
+}
+
 impl Backend {
     fn connect(address: std::net::SocketAddr, token: String, server_id: String) -> Result<Self> {
         if !address.ip().is_loopback() {
@@ -227,8 +271,30 @@ impl Backend {
         self.request(method, &path)
     }
     fn response(request: RequestBuilder) -> Result<Response> {
-        let response = request.send()?;
+        // Never log headers, bodies, query strings, or resource identities.
+        static REQUESTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let sequence = REQUESTS.fetch_add(1, Ordering::Relaxed);
+        let (client, request) = request.build_split();
+        let request = request.map_err(reqwest::Error::without_url)?;
+        let route = diagnostic_route(request.url());
+        let method = request.method().clone();
+        let started = Instant::now();
+        log::debug!("HTTP #{sequence} {method} {route} started");
+        let response = client.execute(request).map_err(|error| {
+            log::warn!(
+                "HTTP #{sequence} {method} {route} failed after {} ms (timeout={}, connect={})",
+                started.elapsed().as_millis(),
+                error.is_timeout(),
+                error.is_connect()
+            );
+            error.without_url()
+        })?;
         let status = response.status();
+        log::debug!(
+            "HTTP #{sequence} {method} {route}: status={} elapsed_ms={}",
+            status.as_u16(),
+            started.elapsed().as_millis()
+        );
         if status.is_success() {
             return Ok(response);
         }
@@ -240,16 +306,25 @@ impl Backend {
             .ok_or(Error::InvalidErrorResponse {
                 status: status.as_u16(),
             })?;
+        log::debug!(
+            "HTTP #{sequence} API error: status={} code={code:?}",
+            status.as_u16()
+        );
         Err(Error::Api {
             status: status.as_u16(),
             code: code.into(),
         })
     }
     fn json<T: DeserializeOwned>(request: RequestBuilder) -> Result<T> {
-        Ok(Self::response(request)?.json()?)
+        Ok(Self::response(request)?
+            .json()
+            .map_err(reqwest::Error::without_url)?)
     }
     fn bytes(request: RequestBuilder) -> Result<Vec<u8>> {
-        Ok(Self::response(request)?.bytes()?.to_vec())
+        Ok(Self::response(request)?
+            .bytes()
+            .map_err(reqwest::Error::without_url)?
+            .to_vec())
     }
     fn discard(request: RequestBuilder) -> Result<()> {
         // Consume small JSON receipts so the pooled connection can be reused.

@@ -71,3 +71,44 @@ pub enum Error {
     #[error("Could not open video: {0}")]
     OpenVideo(String),
 }
+
+impl Error {
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::BackendUnavailable => "BackendUnavailable",
+            Self::NoAccount => "NoAccount",
+            Self::NoChat => "NoChat",
+            Self::UnknownSendKey => "UnknownSendKey",
+            Self::NoLogin => "NoLogin",
+            Self::LoginNotAdmitted => "LoginNotAdmitted",
+            Self::ProfileExists => "ProfileExists",
+            Self::LoginAccountMismatch => "LoginAccountMismatch",
+            Self::LoginIdentity => "LoginIdentity",
+            Self::MultipleAccounts => "MultipleAccounts",
+            Self::JournalAccountMismatch => "JournalAccountMismatch",
+            Self::TooManyChats => "TooManyChats",
+            Self::SendNotRetryable => "SendNotRetryable",
+            Self::RetryDisconnected => "RetryDisconnected",
+            Self::RetryKeyReused => "RetryKeyReused",
+            Self::AttachmentUnavailable => "AttachmentUnavailable",
+            Self::CollectionUnavailable => "CollectionUnavailable",
+            Self::NotVideo => "NotVideo",
+            Self::MediaUnavailable => "MediaUnavailable",
+            Self::VideoDisconnected => "VideoDisconnected",
+            Self::PhotoDisconnected => "PhotoDisconnected",
+            Self::SendKeyExists => "SendKeyExists",
+            Self::MissingUploadId => "MissingUploadId",
+            Self::NotImageFile => "NotImageFile",
+            Self::PhotoTooLarge => "PhotoTooLarge",
+            Self::UnsupportedImage => "UnsupportedImage",
+            Self::Backend(error) => error.kind(),
+            Self::State(..) => "State",
+            Self::Media(..) => "Media",
+            Self::OpenPhoto(..) => "OpenPhoto",
+            Self::Io(..) => "Io",
+            Self::Image(..) => "Image",
+            Self::Response(..) => "Response",
+            Self::OpenVideo(..) => "OpenVideo",
+        }
+    }
+}

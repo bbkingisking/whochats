@@ -48,8 +48,14 @@ pub(crate) fn run() -> Result<()> {
     }
     #[cfg(target_os = "linux")]
     let instance = match crate::instance::start()? {
-        crate::instance::Start::Primary(instance) => instance,
-        crate::instance::Start::Activated => return Ok(()),
+        crate::instance::Start::Primary(instance) => {
+            log::debug!("Primary instance acquired");
+            instance
+        }
+        crate::instance::Start::Activated => {
+            log::debug!("Activated existing instance; this process will exit");
+            return Ok(());
+        }
     };
     let (app, connection) = App::open(
         #[cfg(target_os = "linux")]
@@ -72,6 +78,7 @@ impl App {
     pub(crate) fn open(
         #[cfg(target_os = "linux")] instance: Option<crate::instance::Instance>,
     ) -> Result<(Self, Connection)> {
+        log::debug!("Starting application services");
         let (connection, session) = worker::start_with(|| {
             let (engine, state_file) = open_engine()?;
             let settings = Settings {
@@ -103,6 +110,7 @@ impl App {
             .as_ref()
             .map(crate::instance::Instance::listener)
             .transpose()?;
+        log::debug!("Entering UI event loop");
         gpui_kit::application()
             .with_assets(crate::assets::Assets)
             .run(move |cx| {
@@ -125,6 +133,7 @@ impl App {
         if let Some(instance) = &self.instance {
             instance.stop_activation();
         }
+        log::debug!("UI event loop stopped");
         match error.take() {
             Some(error) => Err(error),
             None => Ok(()),

@@ -213,6 +213,8 @@ impl Pool {
                             if stopped.load(std::sync::atomic::Ordering::Acquire) {
                                 break;
                             }
+                            let started = Instant::now();
+                            log::trace!("Media job started");
                             let mut response = match request {
                                 Request::PrepareSave { request, id } => {
                                     let result = save::obtain(
@@ -261,6 +263,26 @@ impl Pool {
                                     }
                                 }
                             };
+                            let failed = match &response {
+                                crate::worker::Command::SavePrepared { result, .. } => {
+                                    result.is_err()
+                                }
+                                crate::worker::Command::SaveFinished { result, .. } => {
+                                    result.is_err()
+                                }
+                                crate::worker::Command::StickerImageFinished { result, .. } => {
+                                    result.is_err()
+                                }
+                                crate::worker::Command::VideoOpened { result, .. } => {
+                                    result.is_err()
+                                }
+                                _ => false,
+                            };
+                            log::debug!(
+                                "Media job {} finished in {} ms (failed={failed})",
+                                response.name(),
+                                started.elapsed().as_millis()
+                            );
                             loop {
                                 if stopped.load(std::sync::atomic::Ordering::Acquire) {
                                     break;

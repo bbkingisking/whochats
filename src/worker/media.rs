@@ -2,6 +2,10 @@ use super::*;
 use crate::stickers::ImageTarget;
 impl Worker {
     pub(super) fn sticker_collection(&mut self, collection: String) -> Result<()> {
+        log::debug!(
+            "Requesting sticker collection (tabs={})",
+            self.view.stickers.collections().len()
+        );
         let account = self
             .view
             .account
@@ -31,6 +35,13 @@ impl Worker {
             && matches!(&self.view.stickers, Library::Loading { collection, .. }
                 if Some(collection.as_str()) == library.collection())
         {
+            match &library {
+                Library::Ready { items, .. } => {
+                    log::debug!("Sticker collection ready (items={})", items.len())
+                }
+                Library::Failed { .. } => log::warn!("Sticker collection load failed"),
+                _ => {}
+            }
             self.view.stickers = library;
         }
     }
@@ -63,6 +74,7 @@ impl Worker {
         Ok(())
     }
     pub(super) fn sticker_image(&mut self, key: ImageKey) -> Result<()> {
+        log::trace!("Media image requested (animated={})", key.animated);
         if self
             .view
             .account
@@ -410,6 +422,7 @@ impl CollectionLoader {
     }
     fn request(&mut self, job: CollectionJob) {
         if let Some((_, cancelled)) = &self.running {
+            log::debug!("Superseding running sticker collection load");
             cancelled.store(true, std::sync::atomic::Ordering::Release);
         }
         self.pending = Some(job);
@@ -435,6 +448,8 @@ impl CollectionLoader {
             let stop = cancelled.clone();
             self.running = Some((rx, cancelled));
             thread::spawn(move || {
+                let started = Instant::now();
+                log::debug!("Sticker collection load started");
                 #[derive(serde::Deserialize)]
                 struct Collections {
                     items: Vec<stickers::Collection>,
@@ -470,6 +485,11 @@ impl CollectionLoader {
                     collection: job.collection,
                     error: error.to_string(),
                 });
+                log::debug!(
+                    "Sticker collection load finished in {} ms (superseded={})",
+                    started.elapsed().as_millis(),
+                    stop.load(std::sync::atomic::Ordering::Acquire)
+                );
                 let _ = tx.send((job.account, library));
             });
         }

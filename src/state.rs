@@ -195,6 +195,7 @@ impl ClientState {
         Ok(())
     }
     pub fn load(path: &Path) -> Result<Self> {
+        log::debug!("Loading client state journal");
         let mut state: Self = match fs::read(path) {
             Ok(bytes) => {
                 let mut value: serde_json::Value = serde_json::from_slice(&bytes)
@@ -234,6 +235,11 @@ impl ClientState {
                 };
             }
         }
+        log::debug!(
+            "Client state loaded (outbox={}, drafts={})",
+            state.outbox.len(),
+            state.drafts.len()
+        );
         Ok(state)
     }
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -309,6 +315,13 @@ impl ClientState {
     }
     pub fn resolve(&mut self, key: &str, stage: SendStage) {
         if let Some(send) = self.outbox.iter_mut().find(|s| s.key == key) {
+            if send.stage != stage {
+                log::debug!(
+                    "Send state changed: {} -> {}",
+                    send.stage.label(),
+                    stage.label()
+                );
+            }
             if stage == SendStage::Accepted {
                 match &send.content {
                     SendContent::Reply { text, draft } => {

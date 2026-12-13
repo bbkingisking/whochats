@@ -167,6 +167,7 @@ pub struct ChatWindow {
 }
 impl ChatWindow {
     fn close_contact_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        log::debug!("Closing contact search and clearing sidebar filter");
         self.show_contact_search = false;
         self.contact_search
             .update(cx, |input, cx| input.set_value("", window, cx));
@@ -385,9 +386,18 @@ impl ChatWindow {
         }
     }
     fn send_command(&mut self, command: Command) -> bool {
+        let name = command.name();
+        log::debug!("Queueing command {name}");
         match self.tx.try_send(command) {
             Ok(()) => true,
-            Err(_) => {
+            Err(error) => {
+                log::warn!(
+                    "Could not queue command {name}: {}",
+                    match error {
+                        std::sync::mpsc::TrySendError::Full(_) => "queue full",
+                        std::sync::mpsc::TrySendError::Disconnected(_) => "worker disconnected",
+                    }
+                );
                 self.notice = Some(
                     "Backend worker is busy or stopped. Your text remains in the composer.".into(),
                 );
@@ -440,6 +450,45 @@ impl ChatWindow {
         }
     }
     fn apply(&mut self, mut snapshot: Snapshot, window: &mut Window, cx: &mut Context<Self>) {
+        log::trace!(
+            "Applying snapshot revision={} chats={} messages={} authenticated={} error={}",
+            snapshot.revision,
+            snapshot.chats.len(),
+            snapshot.messages.len(),
+            snapshot
+                .account
+                .as_ref()
+                .is_some_and(|account| account.authenticated),
+            snapshot.error.is_some()
+        );
+        if snapshot.chats.len() != self.view.chats.len()
+            || snapshot.messages.len() != self.view.messages.len()
+            || snapshot
+                .account
+                .as_ref()
+                .map(|account| (account.authenticated, account.connection.as_str()))
+                != self
+                    .view
+                    .account
+                    .as_ref()
+                    .map(|account| (account.authenticated, account.connection.as_str()))
+            || snapshot.error != self.view.error
+        {
+            log::debug!(
+                "View changed: chats={} messages={} authenticated={} online={} error={}",
+                snapshot.chats.len(),
+                snapshot.messages.len(),
+                snapshot
+                    .account
+                    .as_ref()
+                    .is_some_and(|account| account.authenticated),
+                snapshot
+                    .account
+                    .as_ref()
+                    .is_some_and(|account| account.connection == "online"),
+                snapshot.error.is_some()
+            );
+        }
         self.reconcile_navigation(&snapshot, window, cx);
         let initialize_list =
             matches!(self.selection, Selection::Initial) && snapshot.account.is_some();
@@ -705,6 +754,7 @@ impl ChatWindow {
         self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
     }
     fn select(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        log::debug!("UI conversation selection requested");
         if matches!(&self.selection,Selection::Chat(current) if current==&id) {
             return;
         }
