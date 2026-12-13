@@ -872,6 +872,55 @@ mod tests {
         window.simulate_keystrokes("escape");
         redraw(window);
         assert!(window.update(|_, cx| matches!(chat.read(cx).stickers.panel, Panel::Closed)));
+        let before = window.update(|window, cx| {
+            chat.update(cx, |chat, cx| {
+                chat.input.update(cx, |input, cx| input.focus(window, cx));
+                chat.input.read(cx).value()
+            })
+        });
+        window.write_to_clipboard(ClipboardItem::new_string(
+            "x".repeat(whochats::state::MAX_MESSAGE_TEXT_BYTES + 1),
+        ));
+        window.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-v"
+        } else {
+            "ctrl-v"
+        });
+        window.update(|_, cx| {
+            assert_eq!(
+                chat.read(cx).input.read(cx).value(),
+                before,
+                "oversized paste must preserve the composer draft"
+            );
+            assert_eq!(chat.read(cx).notice.as_deref(), Some(MESSAGE_LIMIT_NOTICE));
+        });
+        window.simulate_keystrokes("escape");
+        window.update(|_, cx| {
+            assert!(
+                chat.read(cx).notice.is_none(),
+                "Escape must dismiss the notice"
+            );
+            assert_eq!(chat.read(cx).input.read(cx).value(), before);
+        });
+        window.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-v"
+        } else {
+            "ctrl-v"
+        });
+        redraw(window);
+        let banner = window.debug_bounds("composer-alert").unwrap();
+        // Alert's close control has no semantic test target; click its trailing icon.
+        let close_x = window.update(|window, _| banner.right() - window.rem_size() * 1.5);
+        window.simulate_click(point(close_x, banner.center().y), Modifiers::default());
+        redraw(window);
+        window.update(|_, cx| {
+            assert!(
+                chat.read(cx).notice.is_none(),
+                "the close icon must dismiss the notice"
+            );
+            assert_eq!(chat.read(cx).input.read(cx).value(), before);
+        });
+        assert!(window.debug_bounds("composer-alert").is_none());
         drop(root);
     }
 }

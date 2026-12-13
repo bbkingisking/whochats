@@ -73,6 +73,9 @@ actions!(
 
 const MESSAGE_MAX_WIDTH: f32 = 600.;
 const SIDEBAR_FOOTER_HEIGHT: f32 = 79.;
+const MESSAGE_LIMIT_NOTICE: &str = "Text wasn’t inserted. Message limit: 65,536 UTF-8 bytes.";
+const MESSAGE_TOO_LONG_NOTICE: &str =
+    "This draft exceeds 65,536 UTF-8 bytes. Shorten it before sending.";
 
 enum Selection {
     Initial,
@@ -162,10 +165,20 @@ pub struct ChatWindow {
         WindowHandle<gpui_kit::component::Root>,
         Entity<login::LoginWindow>,
     )>,
+    _input_limit_events: Subscription,
     _events: Subscription,
     _pump: Option<Task<()>>,
 }
 impl ChatWindow {
+    fn dismiss_notice(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.notice.take().is_none() {
+            return false;
+        }
+        log::debug!("Dismissed composer notice");
+        cx.notify();
+        true
+    }
+
     fn close_contact_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         log::debug!("Closing contact search and clearing sidebar filter");
         self.show_contact_search = false;
@@ -190,10 +203,20 @@ impl ChatWindow {
             .date();
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
+                .with_max_bytes(whochats::state::MAX_MESSAGE_TEXT_BYTES)
                 .placeholder("Write a message…")
                 .auto_grow(1, 6)
                 .submit_on_enter(true)
         });
+        let input_limit_events = cx.subscribe_in(
+            &input,
+            window,
+            |this, _, _: &gpui_kit::base::input::InputLimitReached, _, cx| {
+                log::debug!("Composer edit rejected: message byte limit reached");
+                this.notice = Some(MESSAGE_LIMIT_NOTICE.into());
+                cx.notify();
+            },
+        );
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
         let mut font_size = crate::settings::Settings::get(cx).font_size;
         let preferences = vec![
@@ -276,8 +299,17 @@ impl ChatWindow {
             window,
             |this, state, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
+                    if matches!(
+                        this.notice.as_deref(),
+                        Some(MESSAGE_LIMIT_NOTICE | MESSAGE_TOO_LONG_NOTICE)
+                    ) {
+                        this.notice = None;
+                    }
                     if let Selection::Chat(thread) = &this.selection {
                         let text = state.read(cx).value().to_string();
+                        if text.len() > whochats::state::MAX_MESSAGE_TEXT_BYTES {
+                            this.notice = Some(MESSAGE_TOO_LONG_NOTICE.into());
+                        }
                         this.drafts.insert(thread.clone(), text.clone());
                         this.command(Command::Draft {
                             thread: thread.clone(),
@@ -352,6 +384,7 @@ impl ChatWindow {
             opening_login: None,
             reauth_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             login_window: None,
+            _input_limit_events: input_limit_events,
             _events: events,
             _pump: Some(pump),
         }
@@ -795,6 +828,11 @@ impl ChatWindow {
         }
         let text = self.input.read(cx).value().to_string();
         if text.trim().is_empty() {
+            return;
+        }
+        if text.len() > whochats::state::MAX_MESSAGE_TEXT_BYTES {
+            self.notice = Some(MESSAGE_TOO_LONG_NOTICE.into());
+            cx.notify();
             return;
         }
         let content = match self.replies.get(thread) {
@@ -1365,8 +1403,10 @@ impl ChatWindow {
                 .child("Loading conversation…")
                 .into_any_element()
         };
+        let composer_text = self.input.read(cx).value();
         let can_send = matches!(self.submission, Submission::Idle)
-            && !self.input.read(cx).value().trim().is_empty()
+            && !composer_text.trim().is_empty()
+            && composer_text.len() <= whochats::state::MAX_MESSAGE_TEXT_BYTES
             && self
                 .view
                 .account
@@ -1430,7 +1470,23 @@ impl ChatWindow {
                     .clone()
                     .or(self.view.persistence_error.clone())
                     .or(self.view.error.clone()),
-                |pane, error| pane.child(Alert::error("chat-error", error).banner()),
+                |pane, error| {
+                    pane.child(
+                        div()
+                            .debug_selector(|| "composer-alert".into())
+                            .w_full()
+                            .child(
+                                Alert::error("chat-error", error)
+                                    .icon(gpui_kit::assets::IconName::TriangleAlert)
+                                    .banner()
+                                    .when(self.notice.is_some(), |alert| {
+                                        alert.on_close(cx.listener(|this, _, _, cx| {
+                                            this.dismiss_notice(cx);
+                                        }))
+                                    }),
+                            ),
+                    )
+                },
             )
             .child(
                 div()
@@ -1506,7 +1562,7 @@ impl ChatWindow {
                                         InputGroupAddon::new("composer-submit")
                                             .align(InputGroupAddonAlignment::InlineEnd)
                                             .child(
-                                                if !self.input.read(cx).value().trim().is_empty()
+                                                if !composer_text.trim().is_empty()
                                                     || matches!(
                                                         self.submission,
                                                         Submission::Sending { .. }
@@ -1570,6 +1626,13 @@ impl Render for ChatWindow {
                     "ChatWindow"
                 },
             )
+            .on_action(
+                cx.listener(|this, _: &gpui_kit::component::input::Escape, _, cx| {
+                    if this.navigation.open || !this.dismiss_notice(cx) {
+                        cx.propagate();
+                    }
+                }),
+            )
             .on_action(cx.listener(Self::open_switcher))
             .on_action(cx.listener(Self::next_unread))
             .on_action(cx.listener(Self::close_find))
@@ -1599,6 +1662,10 @@ impl Render for ChatWindow {
             .text_base()
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" && !this.navigation.open {
+                    if this.dismiss_notice(cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
                     this.stickers.close();
                     this.pending_photo = None;
                     this.selected_messages.clear();

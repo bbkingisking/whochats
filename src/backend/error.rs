@@ -2,6 +2,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("Messages cannot exceed 65,536 UTF-8 bytes")]
+    MessageTooLong,
     #[error("Backend is shutting down")]
     ShuttingDown,
     #[error("invalid_idempotency_key")]
@@ -35,6 +37,7 @@ pub enum Error {
 impl Error {
     pub(crate) fn kind(&self) -> &'static str {
         match self {
+            Self::MessageTooLong => "MessageTooLong",
             Self::ShuttingDown => "ShuttingDown",
             Self::InvalidSendKey => "InvalidSendKey",
             Self::NonLoopback => "NonLoopback",

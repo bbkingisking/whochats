@@ -440,6 +440,9 @@ impl Backend {
         content: &SendContent,
         key: &str,
     ) -> Result<Value> {
+        if !content.text_fits() {
+            return Err(Error::MessageTooLong);
+        }
         test_reply!(
             self,
             "send",

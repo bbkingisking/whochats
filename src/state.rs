@@ -76,6 +76,9 @@ impl PendingSend {
                     .is_some_and(|id| message.server_id.as_ref() == Some(id)))
     }
 }
+// Matches the send admission check in agent-wechat v4.6.1 (wechat-core/runtime.rs).
+pub const MAX_MESSAGE_TEXT_BYTES: usize = 64 * 1024;
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SendContent {
@@ -103,6 +106,17 @@ pub enum SendContent {
     },
 }
 impl SendContent {
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Self::Text { text } | Self::Reply { text, .. } => Some(text),
+            _ => None,
+        }
+    }
+    pub fn text_fits(&self) -> bool {
+        self.text()
+            .is_none_or(|text| text.len() <= MAX_MESSAGE_TEXT_BYTES)
+    }
+
     pub fn matches_text(&self, candidate: &str) -> bool {
         matches!(self, Self::Text { text } | Self::Reply { text, .. } if text == candidate)
     }
@@ -302,6 +316,9 @@ impl ClientState {
         key: String,
         created_at: Option<String>,
     ) -> Result<()> {
+        if !content.text_fits() {
+            bail!("Messages cannot exceed 65,536 UTF-8 bytes");
+        }
         if self.outbox.iter().any(|s| s.key == key) {
             bail!("Send key already exists");
         }

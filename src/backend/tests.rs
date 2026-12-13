@@ -365,3 +365,60 @@ fn diagnostic_routes_omit_account_ids_resource_ids_and_query_secrets() {
         );
     }
 }
+
+#[test]
+fn text_send_limit_counts_utf8_bytes_and_rejects_before_backend_io() {
+    use crate::{
+        replies::{Draft, Reference},
+        state::MAX_MESSAGE_TEXT_BYTES,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let backend = Backend::stub(move |name, _| {
+        assert_eq!(name, "send");
+        observed.fetch_add(1, Ordering::SeqCst);
+        Ok(serde_json::json!({"state":"accepted"}))
+    });
+    let draft = Draft {
+        reference: Reference {
+            message_id: "original".into(),
+            server_id: "1".into(),
+        },
+        sender: "Sender".into(),
+        preview: "Original".into(),
+    };
+    let boundary = format!("{}a", "한".repeat(MAX_MESSAGE_TEXT_BYTES / 3));
+    assert_eq!(boundary.len(), MAX_MESSAGE_TEXT_BYTES);
+    for quoted in [false, true] {
+        let content = |text| {
+            if quoted {
+                SendContent::Reply {
+                    text,
+                    draft: draft.clone(),
+                }
+            } else {
+                SendContent::Text { text }
+            }
+        };
+        backend
+            .send("account", "chat", &content(boundary.clone()), "key")
+            .unwrap();
+        let oversized = content(format!("{boundary}b"));
+        assert!(matches!(
+            backend.send("account", "chat", &oversized, "key"),
+            Err(Error::MessageTooLong)
+        ));
+        let mut state = crate::state::ClientState::default();
+        assert!(
+            state
+                .begin_content("account", "chat", oversized, "key".into())
+                .is_err()
+        );
+        assert!(state.outbox.is_empty());
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
