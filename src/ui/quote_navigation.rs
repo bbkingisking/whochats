@@ -129,6 +129,10 @@ impl ChatWindow {
         );
         div()
             .id(SharedString::from(format!("quote-jump-{}", message.id)))
+            .debug_selector({
+                let id = message.id.clone();
+                move || format!("quote-jump-{id}")
+            })
             .min_w_0()
             .max_w_full()
             .when(unavailable.is_none(), |preview| {
@@ -146,14 +150,6 @@ impl ChatWindow {
                     }))
             })
             .child(preview)
-            .when(unavailable.is_none(), |preview| {
-                preview.child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(MUTED))
-                        .child("Jump to original ↗"),
-                )
-            })
             .into_any_element()
     }
 
@@ -258,7 +254,9 @@ impl ChatWindow {
                     .position(|row| matches!(row, Row::Message(message) if message.id == id))
                 {
                     self.scroller.update(cx, |scroller, cx| {
-                        scroller.scroll_to_item(index, cx);
+                        if scroller.is_item_fully_visible(index) != Some(true) {
+                            scroller.scroll_to_item(index, cx);
+                        }
                     });
                     self.quote_navigation.flash = Some((id, Instant::now()));
                 }
@@ -360,6 +358,107 @@ impl ChatWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::prelude::v1::test;
+
+    #[gpui_kit::test]
+    fn quote_original_scrolls_only_when_not_fully_visible(cx: &mut TestAppContext) {
+        use gpui_kit::component::Root;
+        use std::{cell::RefCell, rc::Rc, sync::mpsc};
+        let directory = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            crate::fonts::init(cx).unwrap();
+            gpui_kit::init(cx);
+            crate::appearance::init(cx);
+            cx.set_global(crate::settings::Preferences::for_test(
+                directory.path().join("settings.yaml"),
+            ));
+        });
+        let (commands, _requests) = mpsc::sync_channel(64);
+        let (_updates, updates) = mpsc::sync_channel(8);
+        let created = Rc::new(RefCell::new(None));
+        let captured = created.clone();
+        let (_root, window) = cx.add_window_view(move |window, cx| {
+            let chat = cx.new(|cx| {
+                let mut chat = ChatWindow::new(Connection { commands, updates, drafts: Default::default() }, crate::appearance::PALETTE, window, cx);
+                chat.selection = Selection::Chat("chat".into());
+                chat.view.account = Some(whochats::model::Account { id: "fixture".into(), authenticated: true, connection: "online".into() });
+                chat.view.selected = Some("chat".into());
+                chat.view.messages = Arc::new((0..40).map(|i| {
+                    let mut value = serde_json::json!({"id":format!("message-{i}"),"serverId":format!("{}",i+1),"type":1,"body":format!("Message {i}"),"direction":"incoming"});
+                    if i == 11 { value["quote"] = serde_json::json!({"serverId":"11","type":1,"embeddedText":"Message 10"}); }
+                    serde_json::from_value(value).unwrap()
+                }).collect());
+                chat.sync_rows(true, cx);
+                chat
+            });
+            *captured.borrow_mut() = Some(chat.clone());
+            Root::new(chat, window, cx)
+        });
+        let chat = created.borrow_mut().take().unwrap();
+        let redraw = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        };
+        redraw(window);
+        for offset in [px(0.), px(17.)] {
+            window.update(|_, cx| {
+                chat.update(cx, |chat, cx| {
+                    let index = chat
+                        .rows
+                        .iter()
+                        .position(|row| matches!(row, Row::Message(m) if m.id == "message-10"))
+                        .unwrap();
+                    chat.scroller.update(cx, |state, cx| {
+                        state.scroll_to_offset(
+                            ListOffset {
+                                item_ix: index,
+                                offset_in_item: offset,
+                            },
+                            cx,
+                        );
+                    });
+                })
+            });
+            redraw(window);
+            let before =
+                window.update(|_, cx| chat.read(cx).scroller.read(cx).logical_scroll_top());
+            let preview = window.debug_bounds("quote-jump-message-11").unwrap();
+            window.simulate_click(preview.center(), Modifiers::default());
+            redraw(window);
+            window.update(|_, cx| {
+                let chat = chat.read(cx);
+                let after = chat.scroller.read(cx).logical_scroll_top();
+                assert_eq!(after.item_ix, before.item_ix);
+                assert_eq!(after.offset_in_item, px(0.));
+                assert!(chat.quote_navigation.is_highlighted("message-10"));
+            });
+        }
+        // Point the same visible quote at an original above the viewport.
+        window.update(|_, cx| {
+            chat.update(cx, |chat, cx| {
+                Arc::make_mut(&mut chat.view.messages)[11]
+                    .quote
+                    .as_mut()
+                    .unwrap()
+                    .server_id = Some("1".into());
+                chat.sync_rows(false, cx);
+                cx.notify();
+            })
+        });
+        redraw(window);
+        let preview = window.debug_bounds("quote-jump-message-11").unwrap();
+        window.simulate_click(preview.center(), Modifiers::default());
+        redraw(window);
+        window.update(|_, cx| {
+            let chat = chat.read(cx);
+            assert!(chat.quote_navigation.is_highlighted("message-0"));
+            let index = chat
+                .rows
+                .iter()
+                .position(|row| matches!(row, Row::Message(m) if m.id == "message-0"))
+                .unwrap();
+            assert_eq!(chat.scroller.read(cx).logical_scroll_top().item_ix, index);
+        });
+    }
 
     #[::core::prelude::v1::test]
     fn quote_resolution_rejects_recalled_and_ambiguous_originals() {

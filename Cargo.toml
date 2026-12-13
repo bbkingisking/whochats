@@ -36,7 +36,9 @@ ksni = { version = "0.3.6", features = ["blocking"] }
 resvg = { version = "0.46", default-features = false }
 
 [patch.crates-io]
-gpui-base = { git = "https://github.com/bbkingisking/gpui-kit", rev = "de4784b2b668bbd09915f047dfdddb8a19f7772e" }
+gpui-kit-assets = { git = "https://github.com/bbkingisking/gpui-kit", rev = "c130e9c673b3a4ffa859679d9d9f9976b2985ae1" }
+gpui-component = { git = "https://github.com/bbkingisking/gpui-kit", rev = "c130e9c673b3a4ffa859679d9d9f9976b2985ae1" }
+gpui-base = { git = "https://github.com/bbkingisking/gpui-kit", rev = "c130e9c673b3a4ffa859679d9d9f9976b2985ae1" }
 gpui-pre = { git = "https://github.com/bbkingisking/gpui-pre", rev = "44c63a31658e7e0999edeb0132c2340c32eab85b" }
 # Match rockchat's 0.3.16 patches, including Wayland and font fallback fixes.
 gpui-pre-linux = { git = "https://github.com/bbkingisking/gpui-pre", rev = "c1188638d07d15d9742cd671fe9a71477a2c94b3" }
