@@ -1993,3 +1993,34 @@ fn streamed_recalls_remove_deleted_rows_and_retry_failed_canonical_reads() {
         fs::remove_dir_all(directory).unwrap();
     }
 }
+
+#[test]
+fn accepted_sends_outside_loaded_history_do_not_schedule_polling() {
+    let (mut worker, directory) = submission(Some(
+        r#"{"state":"accepted","localMessageId":"old-message"}"#,
+    ));
+    worker.view.error = None;
+    worker.initialized = true;
+    worker.events = Some("42".into());
+    worker.view.selected = Some("another-chat".into());
+    let accepted = worker.view.local.outbox[0].clone();
+    assert_eq!(accepted.stage, SendStage::Accepted);
+    assert!(accepted.awaiting_history);
+    worker.view.local.outbox = vec![accepted; 100];
+    assert_eq!(worker.retry_delay(), None);
+
+    // Missing canonical identities still do not make an accepted send pending.
+    for send in &mut worker.view.local.outbox {
+        send.message_id = None;
+    }
+    assert_eq!(worker.retry_delay(), None);
+
+    worker.view.local.outbox[0].stage = SendStage::Pending("receipt".into());
+    assert_eq!(worker.retry_delay(), Some(Duration::from_secs(1)));
+    worker.view.local.outbox[0].dismissed = true;
+    assert_eq!(worker.retry_delay(), None);
+    worker.view.local.outbox[0].dismissed = false;
+    worker.view.local.outbox[0].account = "another-account".into();
+    assert_eq!(worker.retry_delay(), None);
+    fs::remove_dir_all(directory).unwrap();
+}

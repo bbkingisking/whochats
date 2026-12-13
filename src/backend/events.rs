@@ -61,7 +61,13 @@ impl Backend {
                             let result =
                                 read(&client, &connection, &watched, after, &commands, &queued)
                                     .await;
-                            let error = result.err().map(|error| error.to_string());
+                            let error = result.err().map(|error| {
+                                log::warn!(
+                                    "Event stream disconnected ({}); reconnecting in 1500 ms",
+                                    error.kind()
+                                );
+                                error.to_string()
+                            });
                             if !signal(&commands, &watched, error, false, &queued).await {
                                 return Ok::<(), Error>(());
                             }
@@ -130,6 +136,7 @@ async fn read(
         .get(url)
         .bearer_auth(&connection.token)
         .header(reqwest::header::ACCEPT, "text/event-stream");
+    log::debug!("Opening event stream (resume={})", after.is_some());
     let request = match after {
         Some(cursor) => request.query(&[("after", cursor)]),
         None => request.query(&[("newest", "true")]),
@@ -154,6 +161,7 @@ async fn read(
     {
         return Err(std::io::Error::other("Expected event stream").into());
     }
+    log::debug!("Event stream connected");
     // Reconcile after connecting too: this covers changes during a disconnect.
     if !signal(commands, account, None, true, pending).await {
         return Ok(());

@@ -571,8 +571,16 @@ impl Worker {
             && self.view.account.as_ref().is_some_and(|a| !a.authenticated))
             || self.view.local.login.is_some()
             || self.view.local.outbox.iter().any(|send| {
-                matches!(send.stage, SendStage::Pending(_))
-                    || (send.stage == SendStage::Accepted && send.awaiting_history)
+                // Accepted sends may remain outside loaded history indefinitely.
+                // Only an unfinished backend operation needs a status retry;
+                // history is reconciled on stream events and conversation opens.
+                !send.dismissed
+                    && self
+                        .view
+                        .account
+                        .as_ref()
+                        .is_some_and(|a| a.id == send.account)
+                    && matches!(send.stage, SendStage::Pending(_))
             })
         {
             return Some(Duration::from_secs(1));
