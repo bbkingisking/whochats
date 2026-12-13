@@ -7,6 +7,7 @@ mod login;
 mod logo;
 mod media_save;
 mod messages;
+mod navigation;
 mod photos;
 mod quote_navigation;
 mod stickers;
@@ -60,7 +61,13 @@ actions!(
         OpenFind,
         CloseFind,
         NextFind,
-        PreviousFind
+        PreviousFind,
+        OpenSwitcher,
+        CloseSwitcher,
+        SwitcherNext,
+        SwitcherPrevious,
+        ConfirmSwitcher,
+        NextUnread
     ]
 );
 
@@ -127,6 +134,9 @@ pub struct ChatWindow {
     chat_list: Entity<gpui_kit::component::list::ListState<chats::Chats>>,
     show_contact_search: bool,
     contact_search: Entity<InputState>,
+    navigation: navigation::Navigation,
+    switcher_input: Entity<InputState>,
+    _switcher_events: Subscription,
     find: find::Find,
     find_input: Entity<InputState>,
     _find_events: Subscription,
@@ -209,6 +219,20 @@ impl ChatWindow {
         });
         let contact_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search contacts…"));
+        let switcher_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Switch conversation…"));
+        let switcher_events = cx.subscribe_in(
+            &switcher_input,
+            window,
+            |this, _, event: &InputEvent, _, cx| {
+                if let InputEvent::Change = event {
+                    this.refresh_switcher(cx);
+                    cx.notify();
+                }
+            },
+        );
+        let root_focus = cx.focus_handle();
+        root_focus.focus(window, cx);
         let find_input = cx.new(|cx| InputState::new(window, cx).placeholder("Find text…"));
         let find_events =
             cx.subscribe_in(&find_input, window, |this, _, event: &InputEvent, _, cx| {
@@ -293,13 +317,16 @@ impl ChatWindow {
             scroller,
             new_messages: activity::NewMessages::default(),
             quote_navigation: quote_navigation::Navigation::default(),
-            quote_focus: cx.focus_handle(),
+            quote_focus: root_focus,
             quote_return_focus: None,
             _scroll_events: scroll_events,
             reading_positions: VecDeque::new(),
             chat_list,
             show_contact_search: false,
             contact_search,
+            navigation: navigation::Navigation::default(),
+            switcher_input,
+            _switcher_events: switcher_events,
             find: find::Find::default(),
             find_input,
             _find_events: find_events,
@@ -410,6 +437,7 @@ impl ChatWindow {
         }
     }
     fn apply(&mut self, mut snapshot: Snapshot, window: &mut Window, cx: &mut Context<Self>) {
+        self.reconcile_navigation(&snapshot, window, cx);
         let initialize_list =
             matches!(self.selection, Selection::Initial) && snapshot.account.is_some();
         #[cfg(target_os = "linux")]
@@ -541,6 +569,9 @@ impl ChatWindow {
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
         self.view = snapshot;
+        if self.navigation.open {
+            self.refresh_switcher(cx);
+        }
         self.refresh_find(cx);
         self.sync_chat_list(window, cx);
         if initialize_list {
@@ -1113,6 +1144,7 @@ impl ChatWindow {
                         .min_h_0()
                         .px_4(),
                 )
+                .child(self.navigation_controls(cx))
                 .child(footer)
                 .into_any_element();
         }
@@ -1178,6 +1210,7 @@ impl ChatWindow {
                         .child(Input::new(&self.contact_search).small().cleanable(true)),
                 )
             })
+            .child(self.navigation_controls(cx))
             .child(footer)
             .child(
                 resize_handle("conversations-resize", Axis::Horizontal)
@@ -1458,13 +1491,15 @@ impl Render for ChatWindow {
             .id("chat-window")
             .key_context(
                 if self.quote_navigation.is_seeking() && !self.show_contact_search {
-                    "QuoteNavigation"
+                    "ChatWindow QuoteNavigation"
                 } else if self.find.open {
-                    "ConversationFindActive"
+                    "ChatWindow ConversationFindActive"
                 } else {
                     "ChatWindow"
                 },
             )
+            .on_action(cx.listener(Self::open_switcher))
+            .on_action(cx.listener(Self::next_unread))
             .on_action(cx.listener(Self::close_find))
             .track_focus(&self.quote_focus)
             .on_action(cx.listener(|this, _: &CancelQuoteNavigation, window, cx| {
@@ -1475,6 +1510,7 @@ impl Render for ChatWindow {
                     cx.propagate();
                 }
             }))
+            .relative()
             .size_full()
             .flex()
             .on_drop(cx.listener(Self::drop_attachment))
@@ -1490,7 +1526,7 @@ impl Render for ChatWindow {
             .font(crate::fonts::ui_font(cx))
             .text_base()
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
+                if event.keystroke.key == "escape" && !this.navigation.open {
                     this.stickers.close();
                     this.pending_photo = None;
                     this.selected_messages.clear();
@@ -1499,6 +1535,7 @@ impl Render for ChatWindow {
             }))
             .child(self.sidebar(cx))
             .child(self.conversation(cx))
+            .when(self.navigation.open, |root| root.child(self.switcher(cx)))
     }
 }
 fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
