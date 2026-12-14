@@ -48,6 +48,10 @@ impl Local {
 
 impl Cache {
     #[cfg(test)]
+    pub(super) fn used(&self) -> u64 {
+        self.0.used().unwrap()
+    }
+    #[cfg(test)]
     pub(super) fn make_read_only(&self) {
         self.0.conn.execute_batch("PRAGMA query_only=ON;").unwrap();
     }

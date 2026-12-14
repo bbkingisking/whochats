@@ -1,6 +1,9 @@
 //! Sticker identities stay separate from media references. Media bytes are
 //! decoded off the UI thread.
 use crate::backend::Backend;
+mod animation;
+#[cfg(test)]
+mod animation_probe;
 mod cache;
 mod decoded;
 mod still;

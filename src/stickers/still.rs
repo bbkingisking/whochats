@@ -73,7 +73,30 @@ pub(super) fn load(
     };
     let avatar = profile == Profile::Avatar;
     let lookup = format!("bgra-v1/{edge}/{identity}");
+    // Only hover and message playback ask for frames. A picker tile never
+    // reads an animation entry and an animation entry never answers a tile.
+    let moving = (profile == Profile::Animation).then(|| format!("zstd-bgra-v1/{edge}/{identity}"));
     let started = Instant::now();
+    if let Some(moving) = &moving
+        && let Ok(Some((data, digest))) = db.object(moving, animation::max_bytes(edge))
+    {
+        match animation::restore(&data, edge) {
+            Ok(frames) => {
+                let pixels = decoded::intern(backend, key, b"animation", &digest, || {
+                    Ok(Arc::new(Pixels::from_frames(frames, false)))
+                })?;
+                log::debug!(
+                    "animation hit frames={} bytes={} stored={} elapsed_us={}",
+                    pixels.frames.len(),
+                    pixels.bytes,
+                    data.len(),
+                    started.elapsed().as_micros()
+                );
+                return Ok(pixels);
+            }
+            Err(_) => log::debug!("stored animation invalid, decoding original"),
+        }
+    }
     if let Ok(Some((data, digest))) = db.object(&lookup, (edge * edge * 4) as u64 + TRAILER as u64)
     {
         if let Ok(frame) = restore(data, edge, avatar) {
@@ -105,6 +128,27 @@ pub(super) fn load(
                 return decoded::intern(backend, key, b"still", &digest, || Ok(pixels));
             }
             Err(_) => log::warn!("Could not store display pixels profile={profile:?}"),
+        }
+    } else if let Some(moving) = moving
+        && pixels.frames.len() > 1
+        && !pixels.still_only
+    {
+        let start = Instant::now();
+        let stored = animation::encode(&pixels).and_then(|data| {
+            let len = data.len();
+            db.write(&moving, &data).map(|digest| (digest, len))
+        });
+        match stored {
+            Ok((digest, len)) => {
+                log::debug!(
+                    "animation stored frames={} bytes={} stored={len} elapsed_us={}",
+                    pixels.frames.len(),
+                    pixels.bytes,
+                    start.elapsed().as_micros()
+                );
+                return decoded::intern(backend, key, b"animation", &digest, || Ok(pixels));
+            }
+            Err(_) => log::warn!("Could not store animation frames"),
         }
     }
     Ok(pixels)
@@ -221,6 +265,85 @@ mod tests {
         })
         .unwrap();
         assert_eq!(result.bytes, 4);
+    }
+
+    fn frames(n: usize, seed: u8, still_only: bool) -> Arc<Pixels> {
+        let frames = (0..n)
+            .map(|i| {
+                Frame::from_parts(
+                    image::RgbaImage::from_pixel(150, 120, image::Rgba([seed, i as u8, 3, 255])),
+                    0,
+                    0,
+                    image::Delay::from_numer_denom_ms(70, 1),
+                )
+            })
+            .collect();
+        Arc::new(Pixels::from_frames(frames, still_only))
+    }
+
+    #[test]
+    fn animations_survive_reopen_without_answering_tiles_and_repair_damage() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Backend::stub(|name, _| panic!("unexpected {name}"));
+        let moving = ImageKey {
+            animated: true,
+            ..tile(0)
+        };
+        let id = media_identity(&backend, &moving).unwrap();
+        let mut db = cache::Cache::open(dir.path()).unwrap();
+        let first = load(&backend, &moving, &id, Some(&mut db), |_| {
+            Ok(frames(4, 9, false))
+        })
+        .unwrap();
+        assert_eq!(first.frames.len(), 4);
+        drop((first, db));
+        let mut db = cache::Cache::open(dir.path()).unwrap();
+        let stopped = AtomicBool::new(false);
+        let warm = load_cached(&backend, &moving, &stopped, Some(&mut db)).unwrap();
+        assert_eq!(warm.frames.len(), 4);
+        assert_eq!(warm.frames[3].as_bytes(0).unwrap()[..2], [9, 3]);
+        assert_eq!(warm.frames[3].delay(0).numer_denom_ms(), (70, 1));
+        drop(warm);
+        // The idle tile of the same sticker still needs its own still.
+        let still = load(&backend, &tile(0), &id, Some(&mut db), |_| {
+            Ok(pixels(112, 90, 5))
+        })
+        .unwrap();
+        assert_eq!(still.frames.len(), 1);
+        drop(still);
+        // A damaged entry falls back to the original and is replaced.
+        let lookup = format!("zstd-bgra-v1/192/{id}");
+        db.write(&lookup, b"WCA1 damaged").unwrap();
+        let repaired = load(&backend, &moving, &id, Some(&mut db), |_| {
+            Ok(frames(3, 1, false))
+        })
+        .unwrap();
+        assert_eq!(repaired.frames.len(), 3);
+        drop(repaired);
+        assert_eq!(
+            load_cached(&backend, &moving, &stopped, Some(&mut db))
+                .unwrap()
+                .frames
+                .len(),
+            3
+        );
+        // Safety-truncated decodes are never persisted, as frames or still.
+        let other = ImageKey {
+            animated: true,
+            ..tile(1)
+        };
+        let other_id = media_identity(&backend, &other).unwrap();
+        load(&backend, &other, &other_id, Some(&mut db), |_| {
+            Ok(frames(1, 2, true))
+        })
+        .unwrap();
+        for prefix in ["zstd-bgra-v1", "bgra-v1"] {
+            assert!(
+                db.object(&format!("{prefix}/192/{other_id}"), 1 << 30)
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 
     #[test]

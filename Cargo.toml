@@ -28,6 +28,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 crc32fast = "1"
+zstd = "0.13"
 caseless = "0.2.2"
 serde-saphyr = "3"
 url = "2"
@@ -51,4 +52,6 @@ gpui-pre-linux = { git = "https://github.com/bbkingisking/gpui-pre", rev = "c118
 gpui-pre-wgpu = { git = "https://github.com/bbkingisking/gpui-pre", rev = "c1188638d07d15d9742cd671fe9a71477a2c94b3" }
 
 [dev-dependencies]
+lz4_flex = "0.11"
+qoi = "0.4"
 gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-pre", "component", "assets", "test-support"] }
