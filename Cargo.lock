@@ -9623,6 +9623,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "caseless",
+ "crc32fast",
  "env_logger",
  "gpui-kit",
  "image",

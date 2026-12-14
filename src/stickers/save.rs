@@ -56,7 +56,6 @@ pub(super) fn obtain(
     backend: &Backend,
     key: &ImageKey,
     stopped: &AtomicBool,
-    cache: Option<&mut cache::Cache>,
 ) -> Result<Arc<Original>> {
     let target = match &key.target {
         ImageTarget::Photo { message, .. } => ImageTarget::Photo {
@@ -76,7 +75,7 @@ pub(super) fn obtain(
     }
     // Never hold the shared cache lock while downloading; another pool worker
     // must remain free to open an already cached file or finish an export.
-    let original = Arc::new(prepare(backend, key, stopped, cache)?);
+    let original = Arc::new(prepare(backend, key, stopped)?);
     let mut originals = originals
         .lock()
         .map_err(|_| anyhow::anyhow!("Media cache unavailable"))?;
@@ -90,12 +89,7 @@ pub(super) fn obtain(
     Ok(original)
 }
 
-fn prepare(
-    backend: &Backend,
-    key: &ImageKey,
-    stopped: &AtomicBool,
-    mut cache: Option<&mut cache::Cache>,
-) -> Result<Original> {
+fn prepare(backend: &Backend, key: &ImageKey, stopped: &AtomicBool) -> Result<Original> {
     anyhow::ensure!(!stopped.load(Ordering::Acquire), "Media worker stopped");
     let (id, video) = match &key.target {
         ImageTarget::Photo { message, .. } => (message, false),
@@ -132,22 +126,8 @@ fn prepare(
         .prefix("whochats-media-")
         .suffix(&format!(".{extension}"))
         .tempfile()?;
-    let identity = serde_json::to_string(&(
-        backend.cache_namespace(),
-        "asset",
-        &key.account,
-        &asset.id,
-        false,
-    ))?;
-    if let Some(bytes) = cache
-        .as_mut()
-        .and_then(|cache| cache.read(&identity).ok().flatten())
-    {
-        file.reopen()?.write_all(&bytes)?;
-    } else {
-        // false/raw content: WXGF previews are a different artifact.
-        backend.copy_media_cancellable(&key.account, &asset.id, file.reopen()?, stopped)?;
-    }
+    // Export only the backend's original, never a display derivative.
+    backend.copy_media_cancellable(&key.account, &asset.id, file.reopen()?, stopped)?;
     anyhow::ensure!(!stopped.load(Ordering::Acquire), "Media worker stopped");
     let safe_id: String = id
         .chars()
@@ -272,7 +252,7 @@ mod tests {
         });
         let files = Mutex::new(Originals::default());
         let stopped = AtomicBool::new(false);
-        let first = obtain(&files, &backend, &key(false), &stopped, None).unwrap();
+        let first = obtain(&files, &backend, &key(false), &stopped).unwrap();
         assert_eq!(first.filename, "photo-123.wxgf");
         assert_eq!(
             std::fs::read(first.file.path()).unwrap(),
@@ -282,40 +262,24 @@ mod tests {
         if let ImageTarget::Photo { expanded, .. } = &mut compact.target {
             *expanded = false;
         }
-        let second = obtain(&files, &backend, &compact, &stopped, None).unwrap();
+        let second = obtain(&files, &backend, &compact, &stopped).unwrap();
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(reads.load(Ordering::SeqCst), 1);
     }
     #[test]
-    fn cached_raw_asset_is_reused_and_preview_asset_is_not() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut cache = cache::Cache::open(&dir.path().join("images.sqlite3")).unwrap();
-        let backend = Backend::stub(|name, _| match name {
+    fn export_requests_raw_content_from_local_backend() {
+        let backend = Backend::stub(|name, args| match name {
             "message_media" => Ok(
                 json!({"items":[{"id":"asset","state":"available","variant":"original","contentType":"image/jpeg"}]}),
             ),
-            _ => panic!("cached original must not be downloaded: {name}"),
+            "media_content" => {
+                assert_eq!(args["preview"], false);
+                assert_eq!(args["id"], "asset");
+                Ok(json!(b"original bytes"))
+            }
+            _ => panic!("Unexpected transfer {name}"),
         });
-        let key = key(false);
-        let raw_id = serde_json::to_string(&(
-            backend.cache_namespace(),
-            "asset",
-            &key.account,
-            "asset",
-            false,
-        ))
-        .unwrap();
-        let preview_id = serde_json::to_string(&(
-            backend.cache_namespace(),
-            "asset",
-            &key.account,
-            "asset",
-            true,
-        ))
-        .unwrap();
-        cache.write(&raw_id, b"original bytes").unwrap();
-        cache.write(&preview_id, b"preview bytes").unwrap();
-        let original = prepare(&backend, &key, &AtomicBool::new(false), Some(&mut cache)).unwrap();
+        let original = prepare(&backend, &key(false), &AtomicBool::new(false)).unwrap();
         assert_eq!(
             std::fs::read(original.file.path()).unwrap(),
             b"original bytes"
@@ -333,7 +297,7 @@ mod tests {
             }
             _ => panic!("must never fetch thumbnail: {name}"),
         });
-        assert!(prepare(&backend, &key(false), &AtomicBool::new(false), None).is_err());
+        assert!(prepare(&backend, &key(false), &AtomicBool::new(false)).is_err());
     }
     #[test]
     fn video_prefers_advertised_original_but_accepts_full_normal_without_one() {
@@ -356,7 +320,7 @@ mod tests {
                 _ => panic!("unexpected {name}"),
             });
             assert_eq!(
-                prepare(&backend, &key(true), &AtomicBool::new(false), None)
+                prepare(&backend, &key(true), &AtomicBool::new(false))
                     .unwrap()
                     .filename,
                 "video-123.mp4"

@@ -3,6 +3,8 @@
 use crate::backend::Backend;
 mod cache;
 mod decoded;
+mod still;
+pub(crate) use cache::Local as MediaCache;
 pub use decoded::CachedImage;
 #[cfg(test)]
 use decoded::decode_for_key;
@@ -204,11 +206,9 @@ impl Pool {
         let (tx, rx) = mpsc::sync_channel::<Request>(48);
         let rx = Arc::new(Mutex::new(rx));
         let mut threads = Vec::new();
-        let cache_path = cache::default_path();
         let originals = Arc::new(Mutex::new(save::Originals::default()));
         for number in 0..2 {
             let originals = originals.clone();
-            let cache_path = cache_path.clone();
             let stopped = stopped.clone();
             let rx = rx.clone();
             let reply = reply.clone();
@@ -216,16 +216,7 @@ impl Pool {
                 thread::Builder::new()
                     .name(format!("whochats-stickers-{number}"))
                     .spawn(move || {
-                        let mut cache =
-                            cache_path
-                                .as_deref()
-                                .and_then(|path| match cache::Cache::open(path) {
-                                    Ok(cache) => Some(cache),
-                                    Err(error) => {
-                                        eprintln!("Cannot open image cache: {error}");
-                                        None
-                                    }
-                                });
+                        let mut cache = cache::Local::default();
                         let mut playing = std::collections::VecDeque::new();
                         loop {
                             let request = match rx.lock() {
@@ -247,7 +238,6 @@ impl Pool {
                                         &request.backend,
                                         &request.key,
                                         &stopped,
-                                        cache.as_mut(),
                                     )
                                     .map_err(|e| e.to_string());
                                     crate::worker::Command::SavePrepared { id, result }
@@ -263,7 +253,7 @@ impl Pool {
                                         &request.backend,
                                         &request.key,
                                         &stopped,
-                                        cache.as_mut(),
+                                        cache.for_request(&request.backend, &request.key.account),
                                     )
                                     .map_err(|e| e.to_string());
                                     crate::worker::Command::StickerImageFinished {
@@ -278,7 +268,6 @@ impl Pool {
                                         &stopped,
                                         &originals,
                                         &mut playing,
-                                        cache.as_mut(),
                                     )
                                     .map_err(|e| e.to_string());
                                     crate::worker::Command::VideoOpened {
@@ -495,13 +484,15 @@ fn load_cached(
     backend: &Backend,
     key: &ImageKey,
     stopped: &std::sync::atomic::AtomicBool,
-    mut cache: Option<&mut cache::Cache>,
+    cache: Option<&mut cache::Cache>,
 ) -> Result<Arc<Pixels>> {
-    // Avatars can change: read the backend's current copy instead of persisting
-    // an unversioned contact ID in the frontend's immutable media cache.
-    if let ImageTarget::Avatar(id) = &key.target {
-        return decoded::shared(backend, key, &backend.avatar(&key.account, id)?);
-    }
+    let identity = media_identity(backend, key)?;
+    still::load(backend, key, &identity, cache, |cache| {
+        load_original(backend, key, &identity, stopped, cache)
+    })
+}
+
+fn media_identity(backend: &Backend, key: &ImageKey) -> Result<String> {
     // Account and message IDs can recur in other stores, especially simulator
     // workspaces. Scope references to the store's persistent identity.
     // A sent sticker and its picker tile share the original, but belong
@@ -510,17 +501,48 @@ fn load_cached(
         ImageTarget::ConversationSticker(source) => &ImageTarget::Sticker(source.clone()),
         target => target,
     };
-    let identity = serde_json::to_string(&(backend.cache_namespace(), &key.account, target))?;
-    if let Some(bytes) = cache
-        .as_mut()
-        .and_then(|cache| cache.read(&identity).ok().flatten())
-    {
-        if let Ok(pixels) = decoded::shared(backend, key, &bytes) {
-            log::debug!("Image original cache hit (animated={})", key.animated);
-            return Ok(pixels);
-        }
+    Ok(serde_json::to_string(&(
+        backend.cache_namespace(),
+        &key.account,
+        target,
+    ))?)
+}
+
+fn load_original(
+    backend: &Backend,
+    key: &ImageKey,
+    identity: &str,
+    stopped: &std::sync::atomic::AtomicBool,
+    cache: Option<&mut cache::Cache>,
+) -> Result<Arc<Pixels>> {
+    if let ImageTarget::Avatar(id) = &key.target {
+        return decoded::shared(backend, key, &backend.avatar(&key.account, id)?);
     }
-    log::debug!("Image original cache miss (animated={})", key.animated);
+    // The local hub validates access and serves these bytes without starting
+    // a transfer. A backend eviction or changed reference needs rediscovery.
+    if let Some(record) = cache
+        .as_ref()
+        .and_then(|db| db.read(identity).ok().flatten())
+        && let Ok((id, preview)) = serde_json::from_slice::<(String, bool)>(&record)
+    {
+        match backend.media_content(&key.account, &id, preview) {
+            Ok(bytes) => {
+                log::debug!("media reference hit (preview={preview})");
+                return decoded::shared(backend, key, &bytes);
+            }
+            Err(error)
+                if matches!(
+                    error,
+                    crate::backend::Error::Api {
+                        status: 404 | 410,
+                        ..
+                    }
+                ) || crate::backend::has_code(&error, "media_not_cached")
+                    || crate::backend::has_code(&error, "media_not_available") => {}
+            Err(error) => return Err(error.into()),
+        }
+        log::debug!("media reference unavailable, rediscovering");
+    }
     let asset = match &key.target {
         ImageTarget::Avatar(_) => unreachable!(),
         ImageTarget::Sticker(source) | ImageTarget::ConversationSticker(source) => {
@@ -539,49 +561,69 @@ fn load_cached(
         )?,
     };
     let preview = asset.content_type.as_deref() == Some("image/x-wxgf") && asset.preview.is_some();
-    let asset_identity = serde_json::to_string(&(
-        backend.cache_namespace(),
-        "asset",
-        &key.account,
-        &asset.id,
-        preview,
-    ))?;
-    let cached = cache
-        .as_mut()
-        .and_then(|cache| cache.read(&asset_identity).ok().flatten());
-    let (bytes, pixels) = if let Some(bytes) = cached
-        && let Ok(pixels) = decoded::shared(backend, key, &bytes)
+    let bytes = backend.media_content(&key.account, &asset.id, preview)?;
+    let pixels = decoded::shared(backend, key, &bytes)?;
+    if let Some(db) = cache
+        && db
+            .write(identity, &serde_json::to_vec(&(&asset.id, preview))?)
+            .is_err()
     {
-        (bytes, pixels)
-    } else {
-        let bytes = backend.media_content(&key.account, &asset.id, preview)?;
-        let pixels = decoded::shared(backend, key, &bytes)?;
-        (bytes, pixels)
-    };
-    if let Some(cache) = cache {
-        if let Err(error) = cache
-            .write(&identity, &bytes)
-            .and_then(|()| cache.write(&asset_identity, &bytes))
-        {
-            eprintln!("Cannot cache image: {error}");
-        }
+        log::warn!("Could not cache local media reference");
     }
     Ok(pixels)
 }
+#[cfg(all(test, feature = "simulator"))]
+pub(crate) fn probe_cached_photo(
+    root: &std::path::Path,
+    backend: &Backend,
+    message: &str,
+    expanded: bool,
+) -> Result<Arc<Pixels>> {
+    let key = ImageKey {
+        account: "preview".into(),
+        target: ImageTarget::Photo {
+            message: message.into(),
+            expanded,
+        },
+        animated: false,
+    };
+    let mut cache = cache::Cache::open(root)?;
+    load_cached(
+        backend,
+        &key,
+        &std::sync::atomic::AtomicBool::new(false),
+        Some(&mut cache),
+    )
+}
+
 /// Opportunistically decode an already available thumbnail; never start a download job.
-pub(crate) fn prefetch_thumbnail(backend: &Backend, key: &ImageKey) -> Result<Arc<Pixels>> {
+pub(crate) fn prefetch_thumbnail(
+    backend: &Backend,
+    key: &ImageKey,
+    local: &mut MediaCache,
+) -> Result<Arc<Pixels>> {
     let id = match &key.target {
         ImageTarget::VideoThumbnail(id) | ImageTarget::LinkThumbnail(id) => id,
         _ => bail!("Not a thumbnail"),
     };
-    #[derive(Deserialize)]
-    struct Assets {
-        items: Vec<Asset>,
-    }
-    let assets: Assets = backend.message_media(&key.account, id)?;
-    let asset = available_asset(&assets.items, "thumbnail").context("Thumbnail not available")?;
-    let bytes = backend.thumbnail_bytes(&key.account, &asset.id)?;
-    decoded::shared(backend, key, &bytes)
+    let identity = media_identity(backend, key)?;
+    still::load(
+        backend,
+        key,
+        &identity,
+        local.for_request(backend, &key.account),
+        |_| {
+            #[derive(Deserialize)]
+            struct Assets {
+                items: Vec<Asset>,
+            }
+            let assets: Assets = backend.message_media(&key.account, id)?;
+            let asset =
+                available_asset(&assets.items, "thumbnail").context("Thumbnail not available")?;
+            let bytes = backend.thumbnail_bytes(&key.account, &asset.id)?;
+            decoded::shared(backend, key, &bytes)
+        },
+    )
 }
 fn decode_photo(bytes: &[u8], expanded: bool) -> Result<Pixels> {
     decode_with_limits(
@@ -914,7 +956,7 @@ mod tests {
         assert!(load(&missing, &key, &stopped).is_err());
     }
     #[test]
-    fn persistent_original_serves_animation_without_backend_access() {
+    fn persistent_reference_serves_animation_without_asset_discovery() {
         let directory = tempfile::tempdir().unwrap();
         let mut cache = cache::Cache::open(&directory.path().join("images.sqlite3")).unwrap();
         let mut key = ImageKey {
@@ -924,10 +966,15 @@ mod tests {
             }),
             animated: false,
         };
-        let backend = Backend::stub(|name, _| panic!("Cache hit called backend: {name}"));
+        let bytes = gif();
+        let backend = Backend::stub(move |name, args| {
+            assert_eq!(name, "media_content");
+            assert_eq!(args["id"], "local");
+            Ok(json!(bytes))
+        });
         let identity =
             serde_json::to_string(&(backend.cache_namespace(), &key.account, &key.target)).unwrap();
-        cache.write(&identity, &gif()).unwrap();
+        cache.write(&identity, br#"["local",false]"#).unwrap();
         let stopped = std::sync::atomic::AtomicBool::new(false);
         assert_eq!(
             load_cached(&backend, &key, &stopped, Some(&mut cache))
@@ -946,7 +993,7 @@ mod tests {
         );
     }
     #[test]
-    fn link_preview_downloads_only_the_thumbnail_and_reuses_cached_bytes() {
+    fn link_preview_downloads_only_the_thumbnail_and_reuses_display_pixels() {
         let downloaded = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let status = downloaded.clone();
         let backend = Backend::stub(move |name, args| match name {
@@ -980,7 +1027,7 @@ mod tests {
         let pixels = load_cached(&backend, &key, &stopped, Some(&mut cache)).unwrap();
         assert_eq!(pixels.dimensions(), (320, 200));
         assert!(downloaded.load(std::sync::atomic::Ordering::Acquire));
-        let offline = Backend::stub(|name, _| panic!("Cached thumbnail requested backend: {name}"));
+        let offline = Backend::stub(|name, _| panic!("warm still requested {name}"));
         assert!(load_cached(&offline, &key, &stopped, Some(&mut cache)).is_ok());
     }
     #[test]
@@ -991,11 +1038,14 @@ mod tests {
             .unwrap();
         let thumbnail = encoded.into_inner();
         let remote_thumbnail = thumbnail.clone();
-        let backend = Backend::stub(move |name, _| match name {
+        let backend = Backend::stub(move |name, args| match name {
             "message_media" => Ok(json!({"items": [
                 {"id":"thumb", "state":"available", "variant":"thumbnail", "contentType":"image/jpeg"}
             ]})),
-            "media_content" => Ok(json!(remote_thumbnail)),
+            "media_content" => {
+                assert_eq!(args["id"], "thumb");
+                Ok(json!(remote_thumbnail))
+            }
             _ => panic!("Unexpected thumbnail request: {name}"),
         });
         let key = ImageKey {
@@ -1012,7 +1062,7 @@ mod tests {
             serde_json::to_string(&("other-store", &key.account, &key.target)).unwrap(),
             serde_json::to_string(&("other-store", "asset", &key.account, "thumb", false)).unwrap(),
         ] {
-            cache.write(&identity, &gif()).unwrap();
+            cache.write(&identity, br#"["wrong",true]"#).unwrap();
         }
         let stopped = std::sync::atomic::AtomicBool::new(false);
         let actual = load_cached(&backend, &key, &stopped, Some(&mut cache)).unwrap();
@@ -1023,7 +1073,44 @@ mod tests {
         );
         let identity =
             serde_json::to_string(&(backend.cache_namespace(), &key.account, &key.target)).unwrap();
-        assert_eq!(cache.read(&identity).unwrap().unwrap(), thumbnail);
+        assert_eq!(
+            cache.read(&identity).unwrap().unwrap(),
+            br#"["thumb",false]"#
+        );
+    }
+
+    #[test]
+    fn stale_reference_is_replaced_but_transient_failures_do_not_start_transfers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = cache::Cache::open(dir.path()).unwrap();
+        let key = ImageKey {
+            account: "fixture".into(),
+            target: ImageTarget::Message("m".into()),
+            animated: true,
+        };
+        let stopped = std::sync::atomic::AtomicBool::new(false);
+        let offline = Backend::stub(|name, _| {
+            assert_eq!(name, "media_content");
+            bail!("unavailable transport")
+        });
+        let identity =
+            serde_json::to_string(&(offline.cache_namespace(), &key.account, &key.target)).unwrap();
+        cache.write(&identity, br#"["old",false]"#).unwrap();
+        assert!(load_cached(&offline, &key, &stopped, Some(&mut cache)).is_err());
+        let bytes = gif();
+        let backend = Backend::stub(move |name, args| match name {
+            "media_content" if args["id"] == "old" => bail!("media_not_cached"),
+            "message_media" => Ok(
+                json!({"items":[{"id":"replacement","state":"available","variant":"original","contentType":"image/gif"}]}),
+            ),
+            "media_content" => Ok(json!(bytes)),
+            _ => panic!("Unexpected transfer {name}"),
+        });
+        load_cached(&backend, &key, &stopped, Some(&mut cache)).unwrap();
+        assert_eq!(
+            cache.read(&identity).unwrap().unwrap(),
+            br#"["replacement",false]"#
+        );
     }
 
     #[test]
@@ -1073,7 +1160,7 @@ mod tests {
         assert_eq!(pixels.dimensions(), (32, 32));
     }
     #[test]
-    fn video_preview_downloads_only_the_thumbnail_and_reuses_cached_bytes() {
+    fn video_preview_downloads_only_the_thumbnail_and_reuses_display_pixels() {
         let downloaded = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let status = downloaded.clone();
         let backend = Backend::stub(move |name, args| match name {
@@ -1107,7 +1194,7 @@ mod tests {
         let pixels = load_cached(&backend, &key, &stopped, Some(&mut cache)).unwrap();
         assert_eq!(pixels.dimensions(), (320, 200));
         assert!(downloaded.load(std::sync::atomic::Ordering::Acquire));
-        let offline = Backend::stub(|name, _| panic!("Cached thumbnail requested backend: {name}"));
+        let offline = Backend::stub(|name, _| panic!("warm still requested {name}"));
         assert!(load_cached(&offline, &key, &stopped, Some(&mut cache)).is_ok());
     }
 }
@@ -1117,7 +1204,7 @@ mod persistent_sticker_tests {
     use super::*;
 
     #[test]
-    fn hover_animation_uses_the_retained_original_after_cache_reopen_without_backend_io() {
+    fn hover_after_reopen_uses_local_content_without_repeating_sticker_discovery() {
         let mut bytes = Vec::new();
         {
             let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
@@ -1162,7 +1249,11 @@ mod persistent_sticker_tests {
             1
         );
         drop(cache);
-        let offline = Backend::stub(|name, _| panic!("Retained sticker contacted backend: {name}"));
+        let offline = Backend::stub(move |name, args| {
+            assert_eq!(name, "media_content");
+            assert_eq!(args["id"], "asset");
+            Ok(json!(bytes))
+        });
         let mut cache = cache::Cache::open(&path).unwrap();
         let animated = ImageKey {
             animated: true,

@@ -1,4 +1,4 @@
-//! Share work only after obtaining the authorized original. Weak references
+//! Share decoded originals and restored display pixels within each profile. Weak references
 //! leave retention to the worker cache and outstanding UI snapshots.
 use super::*;
 use sha2::{Digest, Sha256};
@@ -11,7 +11,7 @@ use std::{
 };
 
 #[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
-enum Profile {
+pub(super) enum Profile {
     Avatar,
     Tile,
     Animation,
@@ -20,7 +20,7 @@ enum Profile {
 }
 
 impl ImageKey {
-    fn profile(&self) -> Profile {
+    pub(super) fn profile(&self) -> Profile {
         match self.target {
             ImageTarget::Avatar(_) => Profile::Avatar,
             ImageTarget::Photo { expanded, .. } => Profile::Photo(expanded),
@@ -37,13 +37,26 @@ static INDEX: LazyLock<Mutex<Index>> = LazyLock::new(Default::default);
 static SALT: LazyLock<uuid::Uuid> = LazyLock::new(uuid::Uuid::new_v4);
 
 pub(super) fn shared(backend: &Backend, key: &ImageKey, bytes: &[u8]) -> Result<Arc<Pixels>> {
+    intern(backend, key, b"source", bytes, || {
+        decode_for_key(bytes, key).map(Arc::new)
+    })
+}
+
+pub(super) fn intern(
+    backend: &Backend,
+    key: &ImageKey,
+    domain: &[u8],
+    identity: &[u8],
+    create: impl FnOnce() -> Result<Arc<Pixels>>,
+) -> Result<Arc<Pixels>> {
     let mut hash = Sha256::new();
+    hash.update(domain);
     hash.update(SALT.as_bytes());
     for scope in [backend.cache_namespace(), &key.account] {
         hash.update(scope.len().to_le_bytes());
         hash.update(scope.as_bytes());
     }
-    hash.update(bytes);
+    hash.update(identity);
     let digest: [u8; 32] = hash.finalize().into();
     let tag = u64::from_le_bytes(digest[..8].try_into().unwrap());
     let profile = key.profile();
@@ -63,14 +76,16 @@ pub(super) fn shared(backend: &Backend, key: &ImageKey, bytes: &[u8]) -> Result<
         );
         return Ok(pixels);
     }
-    let pixels = Arc::new(decode_for_key(bytes, key)?);
+    let pixels = create()?;
     *cached = Arc::downgrade(&pixels);
-    log::debug!(
-        "image decoded content={tag:016x} profile={profile:?} frames={} decoded_bytes={} elapsed_us={}",
-        pixels.frames.len(),
-        pixels.bytes,
-        start.elapsed().as_micros()
-    );
+    if domain == b"source" {
+        log::debug!(
+            "image decoded content={tag:016x} profile={profile:?} frames={} decoded_bytes={} elapsed_us={}",
+            pixels.frames.len(),
+            pixels.bytes,
+            start.elapsed().as_micros()
+        );
+    }
     Ok(pixels)
 }
 

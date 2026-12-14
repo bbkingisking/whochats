@@ -69,6 +69,7 @@ impl Prefetch {
         let handle = thread::Builder::new()
             .name("whochats-prefetch".into())
             .spawn(move || {
+                let mut media = stickers::MediaCache::default();
                 while let Ok(job) = rx.recv() {
                     let history = fetch(&job);
                     let mut images = Vec::new();
@@ -91,7 +92,9 @@ impl Prefetch {
                                 target,
                                 animated: false,
                             };
-                            if let Ok(pixels) = stickers::prefetch_thumbnail(&job.backend, &key) {
+                            if let Ok(pixels) =
+                                stickers::prefetch_thumbnail(&job.backend, &key, &mut media)
+                            {
                                 images.push((key, pixels));
                             }
                         }
@@ -485,7 +488,8 @@ mod tests {
                         account: "account".into(),
                         target,
                         animated: false
-                    }
+                    },
+                    &mut stickers::MediaCache::default()
                 )
                 .is_err()
             );

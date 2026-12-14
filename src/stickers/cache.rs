@@ -1,92 +1,272 @@
-use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension, params};
-use std::path::{Path, PathBuf};
+use crate::cache::{self, Database, Kind, Protection};
+use anyhow::{Result, ensure};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use sha2::{Digest, Sha256};
+use std::path::Path;
 
-pub(super) fn default_path() -> Option<PathBuf> {
-    let root = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .map(|path| path.join(".cache"))
-        })?;
-    Some(root.join("whochats/images-v1.sqlite3"))
+// Index fixed-size digests only. UNIQUE(bytes) builds a second copy of every
+// payload in the index. References and payloads share one eviction boundary.
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS objects(
+    id INTEGER PRIMARY KEY, digest BLOB NOT NULL UNIQUE, bytes BLOB NOT NULL,
+    touched INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS oldest ON objects(touched);
+CREATE TABLE IF NOT EXISTS refs(
+    key BLOB PRIMARY KEY, object INTEGER NOT NULL REFERENCES objects(id) ON DELETE CASCADE
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS aliases ON refs(object);";
+
+pub(super) struct Cache(Database);
+
+#[derive(Default)]
+pub(crate) struct Local {
+    current: Option<(String, Option<Cache>)>,
 }
 
-// Store compressed originals once, independently of picker size, animation,
-// message identity, or account. References remain scoped to their account.
-// This is disposable cache data: failures must never prevent displaying media.
-pub(super) struct Cache(Connection);
+impl Local {
+    pub(super) fn for_request(
+        &mut self,
+        backend: &crate::backend::Backend,
+        account: &str,
+    ) -> Option<&mut Cache> {
+        let scope = cache::profile(backend.cache_namespace(), account);
+        if self.current.as_ref().is_none_or(|(id, _)| id != &scope) {
+            let opened = cache::root().and_then(|root| {
+                let protection = cache::PLAINTEXT;
+                if cache::init_history(&root, &scope, protection).is_err() {
+                    log::warn!("Conversation cache unavailable");
+                }
+                Cache::profile(&root, &scope, protection)
+                    .map_err(|_| log::warn!("Media cache unavailable"))
+                    .ok()
+            });
+            self.current = Some((scope, opened));
+        }
+        self.current.as_mut()?.1.as_mut()
+    }
+}
+
 impl Cache {
-    pub(super) fn open(path: &Path) -> Result<Self> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        options.open(path)?;
-        let connection = Connection::open(path)?;
-        connection.busy_timeout(std::time::Duration::from_secs(5))?;
-        connection.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             CREATE TABLE IF NOT EXISTS images (id INTEGER PRIMARY KEY, bytes BLOB NOT NULL UNIQUE);
-             CREATE TABLE IF NOT EXISTS refs (key TEXT PRIMARY KEY, image INTEGER NOT NULL REFERENCES images(id));",
-        )?;
-        Ok(Self(connection))
+    #[cfg(test)]
+    pub(super) fn make_read_only(&self) {
+        self.0.conn.execute_batch("PRAGMA query_only=ON;").unwrap();
     }
-
+    fn profile(root: &Path, scope: &str, protection: Protection<'_>) -> Result<Self> {
+        Ok(Self(Database::open(
+            root,
+            scope,
+            Kind::Media,
+            protection,
+            SCHEMA,
+        )?))
+    }
+    #[cfg(test)]
+    pub(super) fn open(root: &Path) -> Result<Self> {
+        Self::profile(root, &cache::profile("test", "fixture"), cache::PLAINTEXT)
+    }
     pub(super) fn read(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        Ok(self
-            .0
-            .query_row(
-                "SELECT bytes FROM images JOIN refs ON images.id = refs.image WHERE refs.key = ?1",
-                [key],
-                |row| row.get(0),
-            )
-            .optional()?)
+        let Some((bytes, digest)) = self.object(key, self.0.limit)? else {
+            return Ok(None);
+        };
+        Ok((digest == <[u8; 32]>::from(Sha256::digest(&bytes))).then_some(bytes))
     }
 
-    pub(super) fn write(&mut self, key: &str, bytes: &[u8]) -> Result<()> {
-        let tx = self.0.transaction()?;
-        tx.execute("INSERT OR IGNORE INTO images(bytes) VALUES (?1)", [bytes])?;
-        tx.execute(
-            "INSERT OR REPLACE INTO refs(key, image) SELECT ?1, id FROM images WHERE bytes = ?2",
-            params![key, bytes],
+    // Filter oversized records in SQLite, before allocating the Rust buffer.
+    // Display records carry a fast checksum and can reuse the stored digest.
+    pub(super) fn object(&self, key: &str, max_bytes: u64) -> Result<Option<(Vec<u8>, [u8; 32])>> {
+        let hash: [u8; 32] = Sha256::digest(key).into();
+        let mut stmt = self.0.conn.prepare_cached(
+            "SELECT id,bytes,digest,touched < unixepoch()-300
+             FROM objects JOIN refs ON object=id WHERE key=?1 AND length(bytes)<=?2",
         )?;
+        let found = stmt
+            .query_row(params![hash, max_bytes], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, [u8; 32]>(2)?,
+                    r.get::<_, bool>(3)?,
+                ))
+            })
+            .optional()?;
+        let Some((id, bytes, digest, stale)) = found else {
+            return Ok(None);
+        };
+        if stale {
+            let _ = self.0.conn.execute(
+                "UPDATE objects SET touched=unixepoch() WHERE id=?1 AND digest=?2",
+                params![id, digest],
+            );
+        }
+        Ok(Some((bytes, digest)))
+    }
+    pub(super) fn write(&mut self, key: &str, bytes: &[u8]) -> Result<[u8; 32]> {
+        let hash: [u8; 32] = Sha256::digest(key).into();
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        let db = &mut self.0;
+        let reserve = bytes.len() as u64 + db.page_size * 8;
+        ensure!(reserve < db.limit, "Oversized cache entry");
+        let tx = db
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let used = || Database::usage(&tx, db.page_size);
+        let mut removed = 0;
+        if used()? + reserve > db.limit {
+            while used()? + reserve > db.limit * 85 / 100 {
+                let n = tx.execute(
+                    "DELETE FROM objects WHERE id IN
+                     (SELECT id FROM objects ORDER BY touched,id LIMIT 16)",
+                    [],
+                )?;
+                if n == 0 {
+                    break;
+                }
+                removed += n;
+            }
+        }
+        let old: Option<i64> = tx
+            .query_row("SELECT object FROM refs WHERE key=?1", [hash], |r| r.get(0))
+            .optional()?;
+        tx.execute(
+            "INSERT INTO objects(digest,bytes,touched) VALUES(?1,?2,unixepoch())
+            ON CONFLICT(digest) DO UPDATE SET touched=unixepoch(),bytes=excluded.bytes",
+            params![digest, bytes],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO refs(key,object) SELECT ?1,id FROM objects WHERE digest=?2",
+            params![hash, digest],
+        )?;
+        if let Some(old) = old {
+            tx.execute(
+                "DELETE FROM objects WHERE id=?1
+                 AND NOT EXISTS(SELECT 1 FROM refs WHERE object=?1)",
+                [old],
+            )?;
+        }
         tx.commit()?;
-        Ok(())
+        if removed > 0 {
+            let _ = db.conn.execute_batch("PRAGMA incremental_vacuum(256);");
+            log::debug!(
+                "media cache eviction objects={removed} used_bytes={}",
+                db.used()?
+            );
+        }
+        Ok(digest)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
+    use tempfile::tempdir;
     #[test]
-    fn persists_and_deduplicates_across_identities() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("cache/images.sqlite3");
-        let mut cache = Cache::open(&path).unwrap();
-        cache.write("picker", b"original").unwrap();
-        cache.write("message", b"original").unwrap();
+    fn scoped_references_deduplicate_rebind_and_survive_reopen() {
+        let dir = tempdir().unwrap();
+        let first = cache::profile("store", "a");
+        let open = |scope: &str| Cache::profile(dir.path(), scope, cache::PLAINTEXT).unwrap();
+        let mut c = open(&first);
+        let bytes = vec![42u8; 256 * 1024];
+        c.write("a", &bytes).unwrap();
+        c.write("alias", &bytes).unwrap();
+        assert!(c.0.used().unwrap() < 350 * 1024);
+        c.write("a", b"new").unwrap();
+        drop(c);
+        let mut c = open(&first);
+        assert_eq!(c.read("a").unwrap().unwrap(), b"new");
+        assert_eq!(c.read("alias").unwrap().unwrap(), bytes);
+        c.write("alias", b"new").unwrap();
         assert_eq!(
-            cache
-                .0
-                .query_row("SELECT count(*) FROM images", [], |row| row
-                    .get::<_, i64>(0))
+            c.0.conn
+                .query_row("SELECT count(*) FROM objects", [], |row| row
+                    .get::<_, usize>(0))
                 .unwrap(),
             1
         );
-        drop(cache);
-        let cache = Cache::open(&path).unwrap();
-        assert_eq!(cache.read("message").unwrap().unwrap(), b"original");
-        assert!(cache.read("other account").unwrap().is_none());
+        for scope in [cache::profile("store", "b"), cache::profile("other", "a")] {
+            assert!(open(&scope).read("a").unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn encrypted_database_survives_wrong_locked_and_missing_key() {
+        let dir = tempdir().unwrap();
+        let scope = cache::profile("store", "alice");
+        let open = |mode: Protection<'_>| Cache::profile(dir.path(), &scope, mode);
+        let mode: Protection = Some(&|_| Ok([23; 32]));
+        let mut db = open(mode).unwrap();
+        db.write("route", b"private payload").unwrap();
+        drop(db);
+        let file = dir.path().join(&scope).join("media.sqlite3");
+        assert!(
+            !std::fs::read(&file)
+                .unwrap()
+                .starts_with(b"SQLite format 3")
+        );
+        assert!(open(Some(&|_| anyhow::bail!("locked"))).is_err());
+        assert!(open(Some(&|_| Ok([1; 32]))).is_err());
+        assert!(open(cache::PLAINTEXT).is_err());
+        assert_eq!(
+            open(mode).unwrap().read("route").unwrap().unwrap(),
+            b"private payload"
+        );
+    }
+
+    #[test]
+    fn evict_cold_objects_with_all_aliases_but_keep_recent_reads() {
+        let dir = tempdir().unwrap();
+        let mut c = Cache::open(dir.path()).unwrap();
+        for n in 0..40u8 {
+            c.write(&n.to_string(), &vec![n; 8192]).unwrap();
+        }
+        c.write("alias", &vec![1; 8192]).unwrap();
+        c.0.conn
+            .execute("UPDATE objects SET touched=0", [])
+            .unwrap();
+        assert!(c.read("0").unwrap().is_some());
+        c.0.limit = c.0.used().unwrap() + c.0.page_size * 8;
+        c.write("trigger", &[4; 8192]).unwrap();
+        assert!(c.read("0").unwrap().is_some());
+        assert!(c.read("alias").unwrap().is_none());
+        assert!(c.read("1").unwrap().is_none());
+        assert!(c.0.used().unwrap() < c.0.limit * 85 / 100);
+        assert!(c.write("too big", &vec![0; c.0.limit as usize]).is_err());
+        assert!(c.read("trigger").unwrap().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_files_and_independent_databases() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = tempdir().unwrap();
+        let scope = cache::profile("store", "a");
+        let open = || Cache::profile(dir.path(), &scope, cache::PLAINTEXT);
+        let db = open().unwrap();
+        let path = dir.path().join(&scope);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        for file in fs::read_dir(&path).unwrap() {
+            assert_eq!(
+                file.unwrap().metadata().unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let history = Database::open(
+            dir.path(),
+            &scope,
+            Kind::Conversations,
+            cache::PLAINTEXT,
+            "CREATE TABLE test(id INTEGER)",
+        )
+        .unwrap();
+        assert_eq!(history.limit + db.0.limit, 500 * 1024 * 1024);
+        db.0.conn.pragma_update(None, "user_version", 999).unwrap();
+        drop(db);
+        assert!(open().is_err());
+        history
+            .conn
+            .execute("INSERT INTO test VALUES(1)", [])
+            .unwrap();
     }
 }

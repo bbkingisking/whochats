@@ -497,7 +497,9 @@ mod tests {
     #[test]
     #[ignore = "requires wx-dev v4.6.1 (make simulator-tools); set WHOCHATS_WX_DEV"]
     fn preview_downloads_received_media_through_a_transfer_job() {
-        let engine = Engine::preview(None).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().join("preview");
+        let mut engine = Engine::preview(Some(&root)).unwrap();
         let backend = engine.backend();
         let control = &engine.preview.as_ref().unwrap().control;
         Backend::discard(control.request(reqwest::Method::POST, &["control"]).unwrap()
@@ -547,5 +549,51 @@ mod tests {
             .copy_media("preview", id, file.reopen().unwrap())
             .unwrap();
         assert_eq!(std::fs::read(file.path()).unwrap(), bytes);
+        let frontend = scratch.path().join("frontend");
+        let first =
+            crate::stickers::probe_cached_photo(&frontend, &backend, &message.id, true).unwrap();
+        let size = first.dimensions();
+        drop(first);
+        let inline =
+            crate::stickers::probe_cached_photo(&frontend, &backend, &message.id, false).unwrap();
+        let expected = inline.frames[0].as_bytes(0).unwrap().to_vec();
+        drop(inline);
+        // Prove the hub retains originals across restarts without any
+        // frontend image database or live upstream to redownload them.
+        engine.shutdown().unwrap();
+        let mut reopened = Engine::preview(Some(&root)).unwrap();
+        let session = reopened.preview.as_mut().unwrap();
+        session.upstream.stop(&session.control, false).unwrap();
+        let local = reopened.backend();
+        let before = local.request_count();
+        let start = Instant::now();
+        assert_eq!(local.media_content("preview", id, false).unwrap(), bytes);
+        eprintln!(
+            "offline original after restart bytes={} elapsed_us={}",
+            bytes.len(),
+            start.elapsed().as_micros()
+        );
+        assert_eq!(local.request_count() - before, 1);
+        let warm =
+            crate::stickers::probe_cached_photo(&frontend, &local, &message.id, true).unwrap();
+        assert_eq!(warm.dimensions(), size);
+        assert_eq!(
+            local.request_count() - before,
+            2,
+            "expanded photo should only read local content"
+        );
+        let start = Instant::now();
+        let still =
+            crate::stickers::probe_cached_photo(&frontend, &local, &message.id, false).unwrap();
+        eprintln!(
+            "offline inline still including database reopen elapsed_us={}",
+            start.elapsed().as_micros()
+        );
+        assert_eq!(still.frames[0].as_bytes(0).unwrap(), expected);
+        assert_eq!(
+            local.request_count() - before,
+            2,
+            "inline still must skip backend entirely"
+        );
     }
 }
