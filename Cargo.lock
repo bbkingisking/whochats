@@ -3675,7 +3675,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-wgpu"
 version = "0.3.16"
-source = "git+https://github.com/bbkingisking/gpui-pre?rev=c1188638d07d15d9742cd671fe9a71477a2c94b3#c1188638d07d15d9742cd671fe9a71477a2c94b3"
+source = "git+https://github.com/bbkingisking/gpui-pre?rev=44c63a31658e7e0999edeb0132c2340c32eab85b#44c63a31658e7e0999edeb0132c2340c32eab85b"
 dependencies = [
  "anyhow",
  "bytemuck",
