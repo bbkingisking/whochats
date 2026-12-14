@@ -904,13 +904,3 @@ mod tests {
         assert!(!timed_out.load(Ordering::Acquire));
     }
 }
-
-#[cfg(test)]
-pub(super) fn test_main(cx: &App) -> (AnyWindowHandle, Entity<ChatWindow>) {
-    let (window, view) = cx
-        .global::<Windows>()
-        .main
-        .as_ref()
-        .expect("main window attached");
-    (*window, view.upgrade().expect("main view alive"))
-}

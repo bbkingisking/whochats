@@ -70,25 +70,6 @@ pub(crate) fn open(connection: Connection, cx: &mut gpui_kit::App) -> Task<Resul
             Some("ConversationFind > Input"),
         ),
     ]);
-    let (switcher_key, unread_key) = if cfg!(target_os = "macos") {
-        ("cmd-k", "cmd-shift-n")
-    } else {
-        ("ctrl-k", "ctrl-shift-n")
-    };
-    for context in ["ChatWindow", "ChatWindow > Input"] {
-        cx.bind_keys([
-            KeyBinding::new(switcher_key, super::OpenSwitcher, Some(context)),
-            KeyBinding::new(unread_key, super::NextUnread, Some(context)),
-        ]);
-    }
-    for context in ["ConversationSwitcher", "ConversationSwitcher > Input"] {
-        cx.bind_keys([
-            KeyBinding::new("escape", super::CloseSwitcher, Some(context)),
-            KeyBinding::new("enter", super::ConfirmSwitcher, Some(context)),
-            KeyBinding::new("down", super::SwitcherNext, Some(context)),
-            KeyBinding::new("up", super::SwitcherPrevious, Some(context)),
-        ]);
-    }
     cx.set_app_identity(crate::app::ID, crate::app::NAME);
     crate::appearance::init(cx);
     crate::settings::init(cx);
