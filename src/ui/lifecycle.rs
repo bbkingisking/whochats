@@ -140,7 +140,7 @@ impl Retained {
             .connection
             .take()
             .expect("connection is handed back once");
-        let mut view = ChatWindow::new(connection, crate::appearance::PALETTE, window, cx);
+        let mut view = ChatWindow::new(connection, window, cx);
         view.selection = self.selection;
         view.submission = self.submission;
         view.drafts = self.drafts;

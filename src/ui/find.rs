@@ -185,9 +185,11 @@ impl ChatWindow {
                 (
                     range.clone(),
                     HighlightStyle {
-                        background_color: Some(
-                            rgb(if active { 0x7f6238 } else { 0x494639 }).into(),
-                        ),
+                        background_color: Some(if active {
+                            colors().find_current
+                        } else {
+                            colors().find_match
+                        }),
                         ..Default::default()
                     },
                 )
@@ -213,16 +215,18 @@ impl ChatWindow {
             .px_6()
             .py_2()
             .border_b_1()
-            .border_color(rgb(BORDER))
+            .border_color(colors().border)
             .child(
                 Input::new(&self.find_input)
                     .small()
-                    .prefix(Icon::new(gpui_kit::assets::IconName::Search).text_color(rgb(MUTED)))
+                    .prefix(
+                        Icon::new(gpui_kit::assets::IconName::Search).text_color(colors().muted),
+                    )
                     .suffix(
                         div()
                             .text_xs()
                             .whitespace_nowrap()
-                            .text_color(rgb(MUTED))
+                            .text_color(colors().muted)
                             .when(!self.find.query.is_empty(), |count| {
                                 count.child(if self.find.hits.is_empty() {
                                     "No matches".to_string()

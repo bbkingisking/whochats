@@ -26,7 +26,6 @@ pub enum Error {
 }
 const SVG: &str = include_str!("../assets/icons/wechat.svg");
 const FRONT_BUBBLE: &str = r#"id="front-bubble""#;
-const UNREAD_BUBBLE: &str = r##"id="front-bubble" fill="#c4746e""##;
 const ICON_SIZES: [u32; 5] = [16, 24, 32, 48, 64];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,7 +178,7 @@ impl Service {
             .spawn(move || {
                 let result = (|| -> Result<()> {
                     let tray = Tray {
-                        icons: rasterize(SVG.as_bytes(), &ICON_SIZES)?,
+                        icons: rasterize(svg().as_bytes(), &ICON_SIZES)?,
                         unread_icons: rasterize(unread_svg().as_bytes(), &ICON_SIZES)?,
                         needs_attention: false,
                         requests,
@@ -311,8 +310,15 @@ impl ksni::Tray for Tray {
     }
 }
 
+/// The icon in the theme's tray colour; the file's own fill is a placeholder.
+fn svg() -> String {
+    let fill = whochats::theme::hex(whochats::theme::colors().tray_icon);
+    SVG.replacen(r##"fill="#ebdbb2""##, &format!(r#"fill="{fill}""#), 1)
+}
+
 fn unread_svg() -> String {
-    SVG.replace(FRONT_BUBBLE, UNREAD_BUBBLE)
+    let fill = whochats::theme::hex(whochats::theme::colors().tray_unread);
+    svg().replace(FRONT_BUBBLE, &format!(r#"{FRONT_BUBBLE} fill="{fill}""#))
 }
 
 fn rasterize(svg: &[u8], sizes: &[u32]) -> Result<Vec<ksni::Icon>> {
@@ -397,7 +403,7 @@ mod tests {
     #[test]
     fn embedded_icon_has_visible_pixels_at_every_advertised_size() {
         let tray = Tray {
-            icons: rasterize(SVG.as_bytes(), &ICON_SIZES).unwrap(),
+            icons: rasterize(svg().as_bytes(), &ICON_SIZES).unwrap(),
             unread_icons: rasterize(unread_svg().as_bytes(), &ICON_SIZES).unwrap(),
             needs_attention: false,
             requests: mpsc::channel().0,
@@ -415,7 +421,9 @@ mod tests {
     #[test]
     fn unread_front_bubble_is_distinct_without_changing_the_small_icon_shape() {
         assert_eq!(SVG.matches(FRONT_BUBBLE).count(), 1);
-        let normal = rasterize(SVG.as_bytes(), &ICON_SIZES).unwrap();
+        // The theme's colour replaces this placeholder fill.
+        assert_eq!(SVG.matches(r##"fill="#ebdbb2""##).count(), 1);
+        let normal = rasterize(svg().as_bytes(), &ICON_SIZES).unwrap();
         let unread = rasterize(unread_svg().as_bytes(), &ICON_SIZES).unwrap();
         for ((normal, unread), size) in normal.iter().zip(&unread).zip(ICON_SIZES) {
             assert_eq!((unread.width, unread.height), (size as i32, size as i32));
@@ -469,7 +477,7 @@ mod tests {
         ]))
         .unwrap();
         let mut tray = Tray {
-            icons: rasterize(SVG.as_bytes(), &ICON_SIZES).unwrap(),
+            icons: rasterize(svg().as_bytes(), &ICON_SIZES).unwrap(),
             unread_icons: rasterize(unread_svg().as_bytes(), &ICON_SIZES).unwrap(),
             needs_attention: false,
             requests: mpsc::channel().0,

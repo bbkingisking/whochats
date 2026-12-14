@@ -1,5 +1,4 @@
 mod app;
-mod appearance;
 mod assets;
 mod fonts;
 #[cfg(target_os = "linux")]

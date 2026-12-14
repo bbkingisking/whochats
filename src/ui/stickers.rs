@@ -210,7 +210,7 @@ impl ChatWindow {
                 .items_center()
                 .justify_center()
                 .text_xs()
-                .text_color(rgb(MUTED))
+                .text_color(colors().muted)
                 .child(label)
                 .into_any_element()
         }
@@ -230,7 +230,7 @@ impl ChatWindow {
         let owner = cx.entity().downgrade();
         let trigger_bounds = self.stickers.trigger_bounds.clone();
         let open = matches!(self.stickers.panel, Panel::Open { .. });
-        let accent = self.colors.selected_message;
+        let accent = colors().selected_message;
         Popover::new("sticker-popover")
             .anchor(Anchor::BottomCenter)
             .when_some(
@@ -239,8 +239,8 @@ impl ChatWindow {
             )
             .p_0()
             .border_1()
-            .border_color(rgb(BORDER))
-            .bg(rgb(PANEL))
+            .border_color(colors().border)
+            .bg(colors().panel)
             .open(open)
             .on_open_change(cx.listener(move |this, open, _, cx| {
                 if *open && !disabled {
@@ -261,11 +261,11 @@ impl ChatWindow {
                     .debug_selector(|| "sticker-trigger".into())
                     .icon(gpui_kit::assets::IconName::Sticker)
                     .ghost()
-                    .when(open, |button| button.bg(rgb(accent)))
+                    .when(open, |button| button.bg(accent))
                     .on_prepaint(move |bounds, _, _| trigger_bounds.set(Some(bounds)))
                     .w(px(40.))
                     .h(px(40.))
-                    .text_color(rgb(MUTED))
+                    .text_color(colors().muted)
                     .tooltip("Stickers")
                     .accessibility_label("Stickers")
                     .disabled(disabled),
@@ -466,7 +466,7 @@ impl ChatWindow {
                         fill.line_to(points[2]);
                         fill.close();
                         if let Ok(path) = fill.build() {
-                            window.paint_path(path, rgb(PANEL));
+                            window.paint_path(path, colors().panel);
                         }
                         // Join through the surface border without drawing a seam across the tail.
                         window.paint_quad(gpui_kit::fill(
@@ -474,14 +474,14 @@ impl ChatWindow {
                                 points[0] + point(px(1.), -px(1.)),
                                 points[2] + point(-px(1.), px(1.)),
                             ),
-                            rgb(PANEL),
+                            colors().panel,
                         ));
                         let mut edge = PathBuilder::stroke(px(1.));
                         edge.move_to(points[0]);
                         edge.line_to(points[1]);
                         edge.line_to(points[2]);
                         if let Ok(path) = edge.build() {
-                            window.paint_path(path, rgb(BORDER));
+                            window.paint_path(path, colors().border);
                         }
                     },
                 )
@@ -578,7 +578,7 @@ impl ChatWindow {
                     .gap_1()
                     .rounded_md()
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0x302d2d)))
+                    .hover(|style| style.bg(colors().sticker_hover))
                     .on_hover(cx.listener(move |this, hovered, _, cx| {
                         if *hovered {
                             this.stickers.hovered = Some((source.clone(), Instant::now()));
@@ -600,7 +600,7 @@ impl ChatWindow {
                             .min_w_0()
                             .truncate()
                             .text_xs()
-                            .text_color(rgb(MUTED))
+                            .text_color(colors().muted)
                             .child(if label == "Sticker" {
                                 String::new()
                             } else {
@@ -834,7 +834,7 @@ mod tests {
         cx.update(|cx| {
             crate::fonts::init(cx).unwrap();
             gpui_kit::init(cx);
-            crate::appearance::init(cx);
+            whochats::theme::install(cx);
             crate::notifications::init(cx);
             super::super::lifecycle::init(updates.listener(), cx);
             cx.set_global(crate::settings::Preferences::for_test(
@@ -860,7 +860,6 @@ mod tests {
                         updates,
                         drafts: Default::default(),
                     },
-                    crate::appearance::PALETTE,
                     window,
                     cx,
                 );

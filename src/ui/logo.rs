@@ -1,6 +1,6 @@
 use gpui_kit::{prelude::*, *};
 
-pub(super) fn element(accent: u32, background: u32) -> impl IntoElement {
+pub(super) fn element(accent: Hsla, background: Hsla) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
@@ -74,12 +74,12 @@ fn bubble(transform: Transform, second: bool, stroke: bool) -> Path {
     path.close();
     path.build().expect("fixed logo path is valid")
 }
-fn paint_logo(logo: Transform, accent: u32, background: u32, window: &mut Window) {
-    window.paint_path(bubble(logo, false, false), rgb(accent));
+fn paint_logo(logo: Transform, accent: Hsla, background: Hsla, window: &mut Window) {
+    window.paint_path(bubble(logo, false, false), accent);
     let eye = |x: f64, y: f64, radius: f64, window: &mut Window| {
         let mut circle = fill(
             logo.bounds(x - radius, y - radius, radius * 2., radius * 2.),
-            rgb(background),
+            background,
         );
         circle.corner_radii = px(radius as f32 * logo.scale).into();
         window.paint_quad(circle);
@@ -88,8 +88,8 @@ fn paint_logo(logo: Transform, accent: u32, background: u32, window: &mut Window
     eye(34.5, 22., 2.5, window);
     // The stage is uniformly dark inside the exclusion zone, so overpainting
     // cuts out the rear bubble without a texture or an offscreen raster surface.
-    window.paint_path(bubble(logo, true, true), rgb(background));
-    window.paint_path(bubble(logo, true, false), rgb(accent));
+    window.paint_path(bubble(logo, true, true), background);
+    window.paint_path(bubble(logo, true, false), accent);
     eye(35., 38.75, 2.25, window);
     eye(49., 38.75, 2.25, window);
 }

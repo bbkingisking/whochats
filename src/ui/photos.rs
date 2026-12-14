@@ -84,13 +84,13 @@ impl ChatWindow {
                 self.request_sticker_image(&key);
                 self.rendered_still(&key)
             });
-        self.message_row_with_thumbnail(message, self.colors, thumbnail, cx)
+        self.message_row_with_thumbnail(message, thumbnail, cx)
     }
 
     pub(super) fn video_message(&self, message: &Message, cx: &mut Context<Self>) -> AnyElement {
         let Some(key) = self.image_key(ImageTarget::VideoThumbnail(message.id.clone()), false)
         else {
-            return self.message_row(message, self.colors, cx);
+            return self.message_row(message, cx);
         };
         self.request_sticker_image(&key);
         let opening = self.view.opening_videos.contains(&key);
@@ -125,7 +125,7 @@ impl ChatWindow {
             .w(px(280.))
             .h(px(180.))
             .max_w_full()
-            .bg(rgb(PANEL))
+            .bg(colors().panel)
             .status(status)
             .tooltip(if opening {
                 "Opening video…"
@@ -157,7 +157,7 @@ impl ChatWindow {
             },
             false,
         ) else {
-            return self.message_row(message, self.colors, cx);
+            return self.message_row(message, cx);
         };
         self.request_sticker_image(&key);
         let failed = matches!(
@@ -636,7 +636,7 @@ fn attachment_thumbnail(preview: &AttachmentPreview) -> AnyElement {
             .into_any_element(),
         Some(Err(error)) => div()
             .text_sm()
-            .text_color(rgb(0xc4746e))
+            .text_color(colors().error)
             .child(error.clone())
             .into_any_element(),
         None => div()
@@ -644,7 +644,7 @@ fn attachment_thumbnail(preview: &AttachmentPreview) -> AnyElement {
             .flex()
             .items_center()
             .justify_center()
-            .text_color(rgb(MUTED))
+            .text_color(colors().muted)
             .child("Preparing preview…")
             .into_any_element(),
     }

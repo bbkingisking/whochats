@@ -165,12 +165,12 @@ impl ChatWindow {
                         .child(
                             div()
                                 .text_sm()
-                                .text_color(rgb(TEXT))
+                                .text_color(colors().text)
                                 .truncate()
                                 .child(chat.title().to_owned()),
                         )
                         .child(
-                            div().text_xs().text_color(rgb(MUTED)).truncate().child(
+                            div().text_xs().text_color(colors().muted).truncate().child(
                                 chat.last_message
                                     .as_ref()
                                     .map(|m| m.text.clone())
@@ -189,7 +189,7 @@ impl ChatWindow {
                         .size(px(8.))
                         .flex_shrink_0()
                         .rounded_full()
-                        .bg(rgb(0xe46876)),
+                        .bg(colors().unread),
                 )
             })
             .context_menu(move |menu, _, cx| {

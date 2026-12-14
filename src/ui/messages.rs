@@ -20,11 +20,11 @@ impl ChatWindow {
             .w_full()
             .min_w_0()
             .child(geometry)
-            .when(selected, |row| row.bg(rgb(self.colors.selected_message)))
+            .when(selected, |row| row.bg(colors().selected_message))
             .when(self.quote_navigation.is_highlighted(&id), |row| {
-                row.bg(rgb(self.colors.selected_message))
+                row.bg(colors().selected_message)
                     .border_l_2()
-                    .border_color(rgb(self.colors.accent))
+                    .border_color(colors().accent)
             })
             .on_click(cx.listener(move |this, _, _, cx| {
                 if !this.selected_messages.is_empty() {
@@ -199,7 +199,6 @@ impl ChatWindow {
             .child(div().flex_1().min_w_0().child(quote_block(
                 &format!("Replying to {}", draft.sender),
                 &draft.preview,
-                self.colors.accent,
             )))
             .child(
                 Button::new("cancel-reply")
@@ -246,7 +245,7 @@ impl ChatWindow {
             .px_6()
             .py_2()
             .border_b_1()
-            .border_color(rgb(BORDER))
+            .border_color(colors().border)
             .flex()
             .items_center()
             .gap_3()
@@ -347,7 +346,7 @@ impl ChatWindow {
                             div()
                                 .flex_none()
                                 .text_xs()
-                                .text_color(rgb(MUTED))
+                                .text_color(colors().muted)
                                 .whitespace_nowrap()
                                 .invisible()
                                 .group_hover(&hover, |time| time.visible())
@@ -362,18 +361,12 @@ impl ChatWindow {
             .child(row)
             .into_any_element()
     }
-    pub(super) fn message_row(
-        &self,
-        message: &Message,
-        colors: Palette,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        self.message_row_with_thumbnail(message, colors, None, cx)
+    pub(super) fn message_row(&self, message: &Message, cx: &Context<Self>) -> AnyElement {
+        self.message_row_with_thumbnail(message, None, cx)
     }
     pub(super) fn message_row_with_thumbnail(
         &self,
         message: &Message,
-        colors: Palette,
         thumbnail: Option<std::sync::Arc<RenderImage>>,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -391,7 +384,11 @@ impl ChatWindow {
                 .max_w_full()
                 .p_4()
                 .rounded(px(14.))
-                .bg(rgb(if outgoing { colors.outgoing } else { 0x252222 }))
+                .bg(if outgoing {
+                    colors().outgoing
+                } else {
+                    colors().incoming
+                })
                 .flex()
                 .flex_col()
                 .gap_2()
@@ -445,7 +442,7 @@ impl ChatWindow {
                             .max_w_full()
                             .whitespace_normal()
                             .text_xs()
-                            .text_color(rgb(MUTED))
+                            .text_color(colors().muted)
                             .child("Open in browser ↗"),
                     );
                 }
@@ -464,7 +461,7 @@ impl ChatWindow {
                                     .min_w_0()
                                     .truncate()
                                     .text_xs()
-                                    .text_color(rgb(MUTED))
+                                    .text_color(colors().muted)
                                     .child(name),
                             ),
                     );
@@ -492,8 +489,12 @@ impl ChatWindow {
                 })
                 .content(
                     BubbleContent::new()
-                        .bg(rgb(if outgoing { colors.outgoing } else { 0x252222 }))
-                        .text_color(rgb(TEXT))
+                        .bg(if outgoing {
+                            colors().outgoing
+                        } else {
+                            colors().incoming
+                        })
+                        .text_color(colors().text)
                         .flex()
                         .flex_col()
                         .gap_2()

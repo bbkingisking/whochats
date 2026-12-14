@@ -11,7 +11,8 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use whochats::sign_in_visual::{BACKGROUND, INK, Visual, element};
+use whochats::sign_in_visual::{Visual, element};
+use whochats::theme::colors;
 
 const DEMO_PAYLOAD: &str = "https://example.com/loader/demo/0123456789a";
 
@@ -193,8 +194,8 @@ impl Render for Preview {
             .items_center()
             .gap_4()
             .p_6()
-            .bg(rgb(BACKGROUND))
-            .text_color(rgb(INK))
+            .bg(colors().background)
+            .text_color(colors().sign_in_ink)
             .font(fonts::ui_font(cx))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {

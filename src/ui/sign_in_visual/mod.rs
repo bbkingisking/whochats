@@ -2,7 +2,7 @@
 mod choreography;
 mod paint;
 
-pub use choreography::{Animation, BACKGROUND, Frame, INK, LOGO, PreparedQr, Rectangle, VIEWBOX};
+pub use choreography::{Animation, Frame, PreparedQr, Rectangle, Tone, VIEWBOX};
 pub use paint::element;
 
 use std::{sync::Arc, time::Instant};

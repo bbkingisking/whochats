@@ -155,8 +155,8 @@ impl Render for LoginWindow {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(BG))
-            .text_color(rgb(TEXT))
+            .bg(colors().background)
+            .text_color(colors().text)
             .font(crate::fonts::ui_font(cx))
             .text_base()
             .child(self.login_panel(window, cx))
@@ -195,7 +195,7 @@ impl LoginWindow {
             .child(div().text_2xl().child("Sign in to WeChat"));
         if let Some(qr) = &self.fallback_image {
             panel = panel.child(
-                div().p_4().bg(rgb(0xffffff)).child(
+                div().p_4().bg(colors().qr_background).child(
                     img(qr.clone())
                         .w(px(288.))
                         .h(px(288.))

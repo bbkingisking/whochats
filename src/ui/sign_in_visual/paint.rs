@@ -1,5 +1,6 @@
 //! Native GPUI painting; every animated bar and logo contour stays vector geometry.
-use super::{BACKGROUND, Frame, INK, LOGO, VIEWBOX};
+use super::{Frame, Tone, VIEWBOX};
+use crate::theme::colors;
 use gpui_kit::{prelude::*, *};
 
 /// Shared by the real sign-in window and the standalone Cargo example.
@@ -48,7 +49,11 @@ pub fn paint(frame: &Frame, bounds: Bounds<Pixels>, window: &mut Window) {
         if rect.width <= 0. || rect.height <= 0. || rect.opacity <= 0. {
             continue;
         }
-        let color = rgba((rect.color << 8) | (rect.opacity.clamp(0., 1.) * 255.).round() as u32);
+        let color = match rect.color {
+            Tone::Background => colors().background,
+            Tone::Ink => colors().sign_in_ink,
+        }
+        .opacity(rect.opacity.clamp(0., 1.) as f32);
         window.paint_quad(fill(
             transform.bounds(rect.x, rect.y, rect.width, rect.height),
             color,
@@ -59,9 +64,13 @@ pub fn paint(frame: &Frame, bounds: Bounds<Pixels>, window: &mut Window) {
         window.paint_quad(quad(
             transform.bounds(122., 122., 56., 56.),
             px(8. * transform.scale),
-            rgba((BACKGROUND << 8) | (frame.logo_border_opacity * 255.).round() as u32),
+            colors()
+                .background
+                .opacity(frame.logo_border_opacity as f32),
             px(transform.scale),
-            rgba((INK << 8) | (0.35 * frame.logo_border_opacity * 255.).round() as u32),
+            colors()
+                .sign_in_ink
+                .opacity(0.35 * frame.logo_border_opacity as f32),
             BorderStyle::Solid,
         ));
     }
@@ -112,11 +121,11 @@ fn paint_logo(stage: Transform, window: &mut Window) {
         origin: stage.point(126., 126.),
         scale: stage.scale * 48. / 64.,
     };
-    window.paint_path(bubble(logo, false, false), rgb(LOGO));
+    window.paint_path(bubble(logo, false, false), colors().sign_in_logo);
     let eye = |x: f64, y: f64, radius: f64, window: &mut Window| {
         let mut circle = fill(
             logo.bounds(x - radius, y - radius, radius * 2., radius * 2.),
-            rgb(BACKGROUND),
+            colors().background,
         );
         circle.corner_radii = px(radius as f32 * logo.scale).into();
         window.paint_quad(circle);
@@ -125,8 +134,8 @@ fn paint_logo(stage: Transform, window: &mut Window) {
     eye(34.5, 22., 2.5, window);
     // The stage is uniformly dark inside the exclusion zone, so overpainting
     // cuts out the rear bubble without a texture or an offscreen raster surface.
-    window.paint_path(bubble(logo, true, true), rgb(BACKGROUND));
-    window.paint_path(bubble(logo, true, false), rgb(LOGO));
+    window.paint_path(bubble(logo, true, true), colors().background);
+    window.paint_path(bubble(logo, true, false), colors().sign_in_logo);
     eye(35., 38.75, 2.25, window);
     eye(49., 38.75, 2.25, window);
 }

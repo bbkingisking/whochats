@@ -1,4 +1,4 @@
-use crate::appearance::{BG, BORDER, MUTED, PANEL, Palette, TEXT};
+use whochats::theme::colors;
 mod activity;
 mod chats;
 mod find;
@@ -108,7 +108,6 @@ impl Render for SidebarResize {
 pub struct ChatWindow {
     sidebar_collapsed: bool,
     sidebar_width: Pixels,
-    colors: Palette,
     draft_mailbox: whochats::drafts::Mailbox,
     tx: SyncSender<Command>,
     rx: Option<whochats::worker::updates::Receiver>,
@@ -180,12 +179,7 @@ impl ChatWindow {
         cx.notify();
     }
 
-    pub fn new(
-        connection: Connection,
-        colors: Palette,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(connection: Connection, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let timezone = jiff::tz::TimeZone::system();
         let today = jiff::Timestamp::now()
             .to_zoned_datetime(timezone.clone())
@@ -333,7 +327,6 @@ impl ChatWindow {
         Self {
             sidebar_collapsed: false,
             sidebar_width: px(288.),
-            colors,
             draft_mailbox: connection.drafts,
             tx: connection.commands,
             rx: Some(connection.updates),
@@ -918,14 +911,14 @@ impl ChatWindow {
             }
         };
         let color = if settled {
-            self.colors.outgoing
+            colors().outgoing
         } else {
-            self.colors.pending
+            colors().pending
         };
         let border = if problem {
-            0xc4b28a
+            colors().warning
         } else {
-            self.colors.pending_border
+            colors().pending_border
         };
         let key = send.key.clone();
         let content = div()
@@ -939,13 +932,7 @@ impl ChatWindow {
                     SendContent::Reply { draft, .. } => Some(draft),
                     _ => None,
                 },
-                |content, draft| {
-                    content.child(quote_block(
-                        &draft.sender,
-                        &draft.preview,
-                        self.colors.accent,
-                    ))
-                },
+                |content, draft| content.child(quote_block(&draft.sender, &draft.preview)),
             )
             .child(content)
             .when(matches!(send.stage, SendStage::Uncertain(_)), |content| {
@@ -967,10 +954,10 @@ impl ChatWindow {
                 .with_variant(BubbleVariant::Tinted)
                 .content(
                     BubbleContent::new()
-                        .text_color(rgb(TEXT))
-                        .bg(rgb(color))
+                        .text_color(colors().text)
+                        .bg(color)
                         .border_1()
-                        .border_color(rgb(border))
+                        .border_color(border)
                         .when(!settled, |bubble| bubble.border_dashed())
                         .child(content),
                 )
@@ -985,7 +972,11 @@ impl ChatWindow {
                 .py_3()
                 .footer(
                     MessageFooter::new()
-                        .text_color(rgb(if problem { 0xc4b28a } else { MUTED }))
+                        .text_color(if problem {
+                            colors().warning
+                        } else {
+                            colors().muted
+                        })
                         .child(send.stage.label()),
                 )
                 .content(MessageContent::new().child(message_width(surface))),
@@ -1112,14 +1103,14 @@ impl ChatWindow {
             .tooltip(move |window, cx| {
                 gpui_kit::component::tooltip::Tooltip::new(status).build(window, cx)
             })
-            .child(logo::element(self.colors.accent, PANEL))
+            .child(logo::element(colors().accent, colors().panel))
     }
     fn sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let toggle = Button::new("toggle-conversations")
             .ghost()
             .w(px(40.))
             .h(px(40.))
-            .text_color(rgb(TEXT))
+            .text_color(colors().text)
             .icon(if self.sidebar_collapsed {
                 gpui_kit::assets::IconName::PanelLeftOpen
             } else {
@@ -1144,7 +1135,7 @@ impl ChatWindow {
             .debug_selector(|| "sidebar-footer".into())
             .h(px(SIDEBAR_FOOTER_HEIGHT))
             .border_t_1()
-            .border_color(rgb(BORDER))
+            .border_color(colors().border)
             .px_5()
             .flex_shrink_0()
             .flex()
@@ -1160,7 +1151,7 @@ impl ChatWindow {
                             .ghost()
                             .w(px(40.))
                             .h(px(40.))
-                            .text_color(rgb(TEXT))
+                            .text_color(colors().text)
                             .tooltip(if self.show_contact_search {
                                 "Hide contact search"
                             } else {
@@ -1184,7 +1175,7 @@ impl ChatWindow {
                             .ghost()
                             .w(px(40.))
                             .h(px(40.))
-                            .text_color(rgb(TEXT))
+                            .text_color(colors().text)
                             .tooltip("Settings")
                             .accessibility_label("Settings")
                             .on_click(|_, window, cx| crate::settings_window::open(window, cx)),
@@ -1196,9 +1187,9 @@ impl ChatWindow {
                 .w(px(94.))
                 .h_full()
                 .flex_shrink_0()
-                .bg(rgb(PANEL))
+                .bg(colors().panel)
                 .border_r_1()
-                .border_color(rgb(BORDER))
+                .border_color(colors().border)
                 .flex()
                 .flex_col()
                 .child(
@@ -1206,7 +1197,7 @@ impl ChatWindow {
                         .px_5()
                         .h(px(78.))
                         .border_b_1()
-                        .border_color(rgb(BORDER))
+                        .border_color(colors().border)
                         .flex_shrink_0()
                         .flex()
                         .items_center()
@@ -1230,9 +1221,9 @@ impl ChatWindow {
             .max_w(relative(0.5))
             .h_full()
             .flex_shrink_0()
-            .bg(rgb(PANEL))
+            .bg(colors().panel)
             .border_r_1()
-            .border_color(rgb(BORDER))
+            .border_color(colors().border)
             .flex()
             .flex_col()
             .child(
@@ -1241,7 +1232,7 @@ impl ChatWindow {
                     .pr_5()
                     .h(px(78.))
                     .border_b_1()
-                    .border_color(rgb(BORDER))
+                    .border_color(colors().border)
                     .flex_shrink_0()
                     .flex()
                     .items_center()
@@ -1359,7 +1350,7 @@ impl ChatWindow {
                             {
                                 this.link_message(message, cx)
                             } else {
-                                this.message_row(message, this.colors, cx)
+                                this.message_row(message, cx)
                             };
                             this.message_menu(message, bubble, cx)
                         }
@@ -1391,7 +1382,7 @@ impl ChatWindow {
             div()
                 .flex_1()
                 .p_8()
-                .text_color(rgb(MUTED))
+                .text_color(colors().muted)
                 .child("Loading conversation…")
                 .into_any_element()
         };
@@ -1432,7 +1423,7 @@ impl ChatWindow {
                     .flex()
                     .items_center()
                     .border_b_1()
-                    .border_color(rgb(BORDER))
+                    .border_color(colors().border)
                     .child(
                         div()
                             .text_lg()
@@ -1446,7 +1437,7 @@ impl ChatWindow {
                             .ghost()
                             .icon(
                                 Icon::new(gpui_kit::assets::IconName::Search)
-                                    .text_color(rgb(MUTED)),
+                                    .text_color(colors().muted),
                             )
                             .selected(self.find.open)
                             .tooltip(if cfg!(target_os = "macos") {
@@ -1523,7 +1514,7 @@ impl ChatWindow {
                             .on_action(cx.listener(Self::paste_image))
                             .on_action(cx.listener(Self::open_find))
                             .border_t_1()
-                            .border_color(rgb(BORDER))
+                            .border_color(colors().border)
                             .px_4()
                             .py_3()
                             .child(
@@ -1539,7 +1530,7 @@ impl ChatWindow {
                                                     .ghost()
                                                     .w(px(40.))
                                                     .h(px(40.))
-                                                    .text_color(rgb(MUTED))
+                                                    .text_color(colors().muted)
                                                     .tooltip("Attach image or video")
                                                     .accessibility_label("Attach image or video")
                                                     .disabled(
@@ -1585,7 +1576,7 @@ impl ChatWindow {
                                                         .ghost()
                                                         .w(px(40.))
                                                         .h(px(40.))
-                                                        .text_color(rgb(self.colors.accent))
+                                                        .text_color(colors().accent)
                                                         .tooltip(label)
                                                         .accessibility_label(label)
                                                         .disabled(!can_send)
@@ -1600,7 +1591,7 @@ impl ChatWindow {
                                                         .ghost()
                                                         .w(px(40.))
                                                         .h(px(40.))
-                                                        .text_color(rgb(MUTED))
+                                                        .text_color(colors().muted)
                                                         .tooltip(
                                                             "Voice messages aren’t available yet",
                                                         )
@@ -1657,8 +1648,8 @@ impl Render for ChatWindow {
                     cx.notify();
                 },
             ))
-            .bg(rgb(BG))
-            .text_color(rgb(TEXT))
+            .bg(colors().background)
+            .text_color(colors().text)
             .font(crate::fonts::ui_font(cx))
             .text_base()
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
@@ -1690,7 +1681,7 @@ fn empty_state(title: &str, description: &str) -> EmptyState {
 }
 
 fn date_separator(date: Option<jiff::civil::Date>, today: jiff::civil::Date) -> impl IntoElement {
-    let line = || div().flex_1().h(px(1.)).bg(rgb(BORDER));
+    let line = || div().flex_1().h(px(1.)).bg(colors().border);
     div()
         .id(SharedString::from(format!("date-{date:?}")))
         .px_6()
@@ -1699,7 +1690,7 @@ fn date_separator(date: Option<jiff::civil::Date>, today: jiff::civil::Date) -> 
         .items_center()
         .gap_3()
         .text_xs()
-        .text_color(rgb(MUTED))
+        .text_color(colors().muted)
         .child(line())
         .child(timeline::date_label(date, today))
         .child(line())
@@ -1712,13 +1703,14 @@ fn message_width(content: impl IntoElement) -> Div {
         .child(div().min_w_0().max_w(px(MESSAGE_MAX_WIDTH)).child(content))
 }
 
-fn quote_block(sender: &str, preview: &str, accent: u32) -> Div {
+fn quote_block(sender: &str, preview: &str) -> Div {
+    let accent = colors().accent;
     div()
         .min_w_0()
         .max_w_full()
         .overflow_hidden()
         .border_l_2()
-        .border_color(rgb(accent))
+        .border_color(accent)
         .pl_3()
         .flex()
         .flex_col()
@@ -1726,7 +1718,7 @@ fn quote_block(sender: &str, preview: &str, accent: u32) -> Div {
         .child(
             div()
                 .text_xs()
-                .text_color(rgb(accent))
+                .text_color(accent)
                 .min_w_0()
                 .max_w_full()
                 .truncate()
@@ -1735,7 +1727,7 @@ fn quote_block(sender: &str, preview: &str, accent: u32) -> Div {
         .child(
             div()
                 .text_xs()
-                .text_color(rgb(MUTED))
+                .text_color(colors().muted)
                 .min_w_0()
                 .max_w_full()
                 .truncate()

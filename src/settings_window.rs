@@ -412,7 +412,7 @@ impl SettingsWindow {
             .h_full()
             .flex_none()
             .p_3()
-            .bg(rgb(crate::appearance::PANEL))
+            .bg(whochats::theme::colors().panel)
             .border_r_1()
             .border_color(theme.border)
             .child(
@@ -440,9 +440,9 @@ impl SettingsWindow {
                             .text_sm()
                             .cursor_pointer()
                             .when(selected, |item| {
-                                item.bg(rgb(crate::appearance::PALETTE.selected_chat))
+                                item.bg(whochats::theme::colors().selected_chat)
                             })
-                            .hover(|item| item.bg(rgb(crate::appearance::PALETTE.selected_message)))
+                            .hover(|item| item.bg(whochats::theme::colors().selected_message))
                             .child(page.name())
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.page = page;
@@ -548,8 +548,8 @@ impl Render for SettingsWindow {
             .text_base()
             .flex()
             .overflow_hidden()
-            .bg(rgb(crate::appearance::BG))
-            .text_color(rgb(crate::appearance::TEXT))
+            .bg(whochats::theme::colors().background)
+            .text_color(whochats::theme::colors().text)
             .child(self.sidebar(cx))
             .child(self.content(cx))
     }

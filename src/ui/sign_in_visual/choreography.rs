@@ -4,9 +4,13 @@
 use crate::qr::Matrix;
 use std::{sync::Arc, time::Duration};
 
-pub const BACKGROUND: u32 = 0x181616;
-pub const INK: u32 = 0xede9e3;
-pub const LOGO: u32 = 0x07c160;
+/// What a rectangle is painted in; `paint` gives each its theme colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    /// The stage behind the artwork; painting it erases.
+    Background,
+    Ink,
+}
 pub const VIEWBOX: f64 = 300.;
 #[cfg(test)]
 const DEMO_PAYLOAD: &str = "https://example.com/loader/demo/0123456789a";
@@ -47,7 +51,7 @@ pub struct Rectangle {
     pub width: f64,
     pub height: f64,
     pub opacity: f64,
-    pub color: u32,
+    pub color: Tone,
 }
 
 pub struct Frame {
@@ -143,7 +147,7 @@ impl PreparedQr {
                             width: b - a,
                             height: yb - ya,
                             opacity: 1.,
-                            color: INK,
+                            color: Tone::Ink,
                         });
                     }
                 }
@@ -205,7 +209,7 @@ fn segments(cell: usize) -> Vec<Segment> {
                     width: b - a,
                     height: 10.,
                     opacity: 1.,
-                    color: INK,
+                    color: Tone::Ink,
                 },
                 draw: 0.,
                 erase: 0.,
@@ -363,12 +367,12 @@ impl Animation {
                     // Erase by painting over the bar in its original drawing
                     // direction, rather than retracting its right edge.
                     let mut wipe = segment.rect;
-                    wipe.color = BACKGROUND;
+                    wipe.color = Tone::Background;
                     wipe.width *= ease((phase - segment.erase) / segment.duration);
                     frame.rectangles.push(wipe);
                     // Restore the track over the cleared area. Painting translucent
                     // ink directly over the bright bar would leave it bright.
-                    wipe.color = INK;
+                    wipe.color = Tone::Ink;
                     wipe.opacity = track.opacity;
                     frame.rectangles.push(wipe);
                 }
@@ -436,7 +440,7 @@ mod tests {
         let elapsed = Duration::from_secs_f64(STEP.min(FULL) * 0.25 / FPS);
         let ink = visible(animation.frame(elapsed, false))
             .into_iter()
-            .filter(|r| r.color == INK && r.opacity == 1.)
+            .filter(|r| r.color == Tone::Ink && r.opacity == 1.)
             .collect::<Vec<_>>();
         assert_eq!(ink.len(), 1);
         assert_eq!((ink[0].x, ink[0].y), (18., 162.));
@@ -481,7 +485,7 @@ mod tests {
                     .rectangles
                     .iter()
                     .filter(|r| {
-                        r.color == BACKGROUND && r.y == y + 28. && r.x >= x && r.x < x + 100.
+                        r.color == Tone::Background && r.y == y + 28. && r.x >= x && r.x < x + 100.
                     })
                     .map(|r| r.width)
                     .sum();
@@ -494,7 +498,9 @@ mod tests {
                 let drawn = frame
                     .rectangles
                     .iter()
-                    .find(|r| r.color == INK && r.opacity == 1. && r.x == first.x && r.y == first.y)
+                    .find(|r| {
+                        r.color == Tone::Ink && r.opacity == 1. && r.x == first.x && r.y == first.y
+                    })
                     .unwrap();
                 assert!(
                     drawn.width > 0. && drawn.width < first.width,
@@ -518,14 +524,14 @@ mod tests {
         let wipe = erasing
             .rectangles
             .iter()
-            .find(|r| r.x == 218. && r.y == 262. && r.color == BACKGROUND)
+            .find(|r| r.x == 218. && r.y == 262. && r.color == Tone::Background)
             .unwrap();
         assert!((filling.width - 32.).abs() < 0.001);
         assert!((wipe.width - filling.width).abs() < 0.001);
         assert!(erasing.rectangles.iter().any(|r| r.x == wipe.x
             && r.y == wipe.y
             && r.width == wipe.width
-            && r.color == INK
+            && r.color == Tone::Ink
             && r.opacity == 0.14));
         let cleared = animation.frame(Duration::from_secs_f64((offset + 140.) / FPS), false);
         let restored = cleared
@@ -534,7 +540,7 @@ mod tests {
             .rev()
             .find(|r| r.x == 218. && r.y == 262.)
             .unwrap();
-        assert_eq!(restored.color, INK);
+        assert_eq!(restored.color, Tone::Ink);
         assert_eq!(restored.opacity, 0.14);
         assert_eq!(restored.width, 64.);
 
@@ -542,7 +548,7 @@ mod tests {
             !erasing
                 .rectangles
                 .iter()
-                .any(|r| r.x == 218. && r.y == 245. && r.color == BACKGROUND)
+                .any(|r| r.x == 218. && r.y == 245. && r.color == Tone::Background)
         );
     }
 

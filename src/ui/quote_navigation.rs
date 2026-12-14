@@ -184,11 +184,7 @@ impl ChatWindow {
         let source = message.id.clone();
         let account = self.view.account.as_ref().map(|account| account.id.clone());
         let thread = self.view.selected.clone();
-        let preview = quote_block(
-            quote.sender(),
-            unavailable.unwrap_or(quote.excerpt()),
-            self.colors.accent,
-        );
+        let preview = quote_block(quote.sender(), unavailable.unwrap_or(quote.excerpt()));
         div()
             .id(SharedString::from(format!("quote-jump-{}", message.id)))
             .debug_selector({
@@ -450,7 +446,7 @@ mod tests {
         cx.update(|cx| {
             crate::fonts::init(cx).unwrap();
             gpui_kit::init(cx);
-            crate::appearance::init(cx);
+            whochats::theme::install(cx);
             crate::notifications::init(cx);
             super::super::lifecycle::init(updates.listener(), cx);
             cx.set_global(crate::settings::Preferences::for_test(
@@ -462,7 +458,7 @@ mod tests {
         let captured = created.clone();
         let (_root, window) = cx.add_window_view(move |window, cx| {
             let chat = cx.new(|cx| {
-                let mut chat = ChatWindow::new(Connection { commands, updates, drafts: Default::default() }, crate::appearance::PALETTE, window, cx);
+                let mut chat = ChatWindow::new(Connection { commands, updates, drafts: Default::default() }, window, cx);
                 chat.selection = Selection::Chat("chat".into());
                 chat.view.account = Some(whochats::model::Account { id: "fixture".into(), authenticated: true, connection: "online".into() });
                 chat.view.selected = Some("chat".into());

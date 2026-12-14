@@ -12,5 +12,6 @@ pub mod replies;
 pub mod sign_in_visual;
 pub mod state;
 pub mod stickers;
+pub mod theme;
 pub mod timeline;
 pub mod worker;
