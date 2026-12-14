@@ -73,7 +73,6 @@ actions!(
 
 const MESSAGE_MAX_WIDTH: f32 = 600.;
 const SIDEBAR_FOOTER_HEIGHT: f32 = 79.;
-const MESSAGE_LIMIT_NOTICE: &str = "Text wasn’t inserted. Message limit: 65,536 UTF-8 bytes.";
 const MESSAGE_TOO_LONG_NOTICE: &str =
     "This draft exceeds 65,536 UTF-8 bytes. Shorten it before sending.";
 
@@ -166,7 +165,6 @@ pub struct ChatWindow {
         WindowHandle<gpui_kit::component::Root>,
         Entity<login::LoginWindow>,
     )>,
-    _input_limit_events: Subscription,
     _events: Subscription,
     _pump: Option<Task<()>>,
 }
@@ -204,20 +202,10 @@ impl ChatWindow {
             .date();
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .with_max_bytes(whochats::state::MAX_MESSAGE_TEXT_BYTES)
                 .placeholder("Write a message…")
                 .auto_grow(1, 6)
                 .submit_on_enter(true)
         });
-        let input_limit_events = cx.subscribe_in(
-            &input,
-            window,
-            |this, _, _: &gpui_kit::base::input::InputLimitReached, _, cx| {
-                log::debug!("Composer edit rejected: message byte limit reached");
-                this.notice = Some(MESSAGE_LIMIT_NOTICE.into());
-                cx.notify();
-            },
-        );
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
         let quote_focus = cx.focus_handle();
         let mut font_size = crate::settings::Settings::get(cx).font_size;
@@ -307,10 +295,7 @@ impl ChatWindow {
             window,
             |this, state, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
-                    if matches!(
-                        this.notice.as_deref(),
-                        Some(MESSAGE_LIMIT_NOTICE | MESSAGE_TOO_LONG_NOTICE)
-                    ) {
+                    if this.notice.as_deref() == Some(MESSAGE_TOO_LONG_NOTICE) {
                         this.notice = None;
                     }
                     if let Selection::Chat(thread) = &this.selection {
@@ -418,7 +403,6 @@ impl ChatWindow {
             opening_login: None,
             reauth_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             login_window: None,
-            _input_limit_events: input_limit_events,
             _events: events,
             _pump: Some(pump),
         }

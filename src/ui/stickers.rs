@@ -1038,13 +1038,17 @@ mod tests {
         } else {
             "ctrl-v"
         });
-        window.update(|_, cx| {
+        // The composer keeps an oversized paste; the notice explains, and
+        // sending stays refused until the draft is short enough.
+        let oversized = window.update(|_, cx| {
+            let value = chat.read(cx).input.read(cx).value();
+            assert!(value.len() > whochats::state::MAX_MESSAGE_TEXT_BYTES);
+            assert!(value.contains(before.as_ref()));
             assert_eq!(
-                chat.read(cx).input.read(cx).value(),
-                before,
-                "oversized paste must preserve the composer draft"
+                chat.read(cx).notice.as_deref(),
+                Some(MESSAGE_TOO_LONG_NOTICE)
             );
-            assert_eq!(chat.read(cx).notice.as_deref(), Some(MESSAGE_LIMIT_NOTICE));
+            value
         });
         window.simulate_keystrokes("escape");
         window.update(|_, cx| {
@@ -1052,7 +1056,7 @@ mod tests {
                 chat.read(cx).notice.is_none(),
                 "Escape must dismiss the notice"
             );
-            assert_eq!(chat.read(cx).input.read(cx).value(), before);
+            assert_eq!(chat.read(cx).input.read(cx).value(), oversized);
         });
         window.simulate_keystrokes(if cfg!(target_os = "macos") {
             "cmd-v"
@@ -1070,7 +1074,7 @@ mod tests {
                 chat.read(cx).notice.is_none(),
                 "the close icon must dismiss the notice"
             );
-            assert_eq!(chat.read(cx).input.read(cx).value(), before);
+            assert!(chat.read(cx).input.read(cx).value().len() > oversized.len());
         });
         assert!(window.debug_bounds("composer-alert").is_none());
         drop(root);

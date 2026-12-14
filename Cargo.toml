@@ -39,8 +39,6 @@ ksni = { version = "0.3.6", features = ["blocking"] }
 resvg = { version = "0.46", default-features = false }
 
 [patch.crates-io]
-# GPUI Kit v0.13.0 base: the composer's hard UTF-8 byte limit (with_max_bytes).
-gpui-base = { git = "https://github.com/bbkingisking/gpui-kit", rev = "c130e9c673b3a4ffa859679d9d9f9976b2985ae1" }
 # gpui-pre 0.3.16 with two fixes: hover styles that follow content moving under
 # a still pointer (gpui), and fallback fonts without a Latin `m`, such as color
 # emoji, kept usable on Linux (wgpu). gpui-pre-linux needs no patch.
