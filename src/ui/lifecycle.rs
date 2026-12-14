@@ -382,6 +382,10 @@ fn select_target(
 }
 
 pub(super) fn retry_target(cx: &mut App) {
+    apply_pending_target(false, cx);
+}
+
+fn apply_pending_target(activate: bool, cx: &mut App) {
     let Some(pending) = cx.global::<Windows>().pending.clone() else {
         return;
     };
@@ -391,6 +395,9 @@ pub(super) fn retry_target(cx: &mut App) {
     }
     if let Some((handle, view)) = cx.global::<Windows>().main.clone() {
         let result = handle.update(cx, |_, window, cx| {
+            if activate {
+                window.activate_window();
+            }
             view.update(cx, |view, cx| {
                 select_target(view, &pending.target, window, cx)
             })
@@ -427,8 +434,12 @@ pub(crate) fn open_conversation(target: crate::notifications::Target, cx: &mut A
             started: std::time::Instant::now(),
         })
     });
-    open(cx);
-    retry_target(cx);
+    if cx.global::<Windows>().hidden.is_some() {
+        open(cx);
+        return;
+    }
+    cx.activate(true);
+    apply_pending_target(true, cx);
 }
 
 fn request_close(view: &mut ChatWindow, window: &mut Window, cx: &mut Context<ChatWindow>) -> bool {
