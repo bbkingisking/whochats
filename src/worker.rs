@@ -17,6 +17,7 @@ mod login;
 mod media;
 mod notifications;
 mod prefetch;
+mod store;
 pub mod updates;
 pub use notifications::Notice;
 use serde::de::DeserializeOwned;
@@ -358,6 +359,7 @@ pub fn start_with<G: Send + 'static>(
                 prefetch: prefetch::Prefetch::default(),
                 selection_due: None,
                 collection_loader: media::CollectionLoader::new(event_commands.clone()),
+                store: store::Store::new(crate::cache::root()),
             };
             log::debug!(
                 "Backend worker ready (elapsed_us={}, outbox={})",
@@ -526,6 +528,7 @@ pub fn start_with<G: Send + 'static>(
                     worker.view.error = Some(error.to_string());
                 }
                 worker.finish_collection();
+                worker.persist();
                 worker.snapshot_history();
                 worker.view.revision = worker.view.revision.saturating_add(1);
                 let mut snapshot = worker.view.clone();
@@ -578,6 +581,7 @@ struct Worker {
     prefetch: prefetch::Prefetch,
     selection_due: Option<Instant>,
     collection_loader: media::CollectionLoader,
+    store: store::Store,
 }
 const HISTORY_CONVERSATIONS: usize = 50;
 const HISTORY_MESSAGES: usize = 10_000;
@@ -763,8 +767,12 @@ impl Worker {
             self.sign_in_automatically()?;
             return Ok(());
         }
+        if initial && self.events.is_none() {
+            self.restore_cache();
+        }
         // Establish the baseline before any catalog reads. Changes committed
         // during startup are replayed below, including across multiple pages.
+        // A restored cursor instead replays what changed while closed.
         if initial && self.events.is_none() {
             let account = self.view.account.as_ref().ok_or(Error::NoAccount)?;
             self.events = Some(self.event_boundary(&account.id)?);
@@ -1072,8 +1080,72 @@ impl Worker {
             started.elapsed().as_micros()
         );
         self.view.chats = items;
+        self.store.chats_changed();
         Ok(())
     }
+    /// Resume from the previous session's records for this profile. Restored
+    /// conversations keep their stale marks; the restored event cursor then
+    /// replays edits, recalls and commits made while Whochats was closed.
+    fn restore_cache(&mut self) {
+        let (Some(backend), Some(account)) = (&self.backend, &self.view.account) else {
+            return;
+        };
+        let Some(restored) = self.store.restore(backend.cache_namespace(), &account.id) else {
+            return;
+        };
+        if restored.histories.is_empty() && restored.chats.is_empty() {
+            return;
+        }
+        self.history = restored.histories.into();
+        self.trim_history();
+        self.dirty.extend(restored.stale);
+        if self.view.chats.is_empty() {
+            self.view.chats = restored.chats;
+        }
+        // Without a cursor the restored records cannot be reconciled with
+        // changes made while closed. Refresh each one when it is opened.
+        match restored.events {
+            Some(events) => self.events = Some(events),
+            None => self.invalidate_history(),
+        }
+    }
+
+    fn persist(&mut self) {
+        if !self.initialized {
+            return;
+        }
+        let (Some(backend), Some(account), Some(events)) =
+            (&self.backend, &self.view.account, self.events.as_deref())
+        else {
+            return;
+        };
+        let mut entries: Vec<_> = self
+            .history
+            .iter()
+            .map(|h| store::Entry {
+                thread: &h.thread,
+                messages: &h.messages,
+                older: h.cursor.as_deref(),
+                stale: self.dirty.contains(&h.thread),
+            })
+            .collect();
+        if let Some(thread) = &self.view.selected {
+            entries.push(store::Entry {
+                thread,
+                messages: &self.view.messages,
+                older: self.cursor.as_deref(),
+                stale: self.dirty.contains(thread),
+            });
+        }
+        let _ = self.store.sync(
+            backend.cache_namespace(),
+            &account.id,
+            &entries,
+            &self.view.chats,
+            events,
+        );
+    }
+
     fn invalidate_history(&mut self) {
         self.dirty
             .extend(self.history.iter().map(|h| h.thread.clone()));

@@ -82,6 +82,7 @@ fn test_worker(backend: Backend, state_file: PathBuf) -> Worker {
         prefetch: prefetch::Prefetch::default(),
         selection_due: None,
         collection_loader: media::CollectionLoader::new(mpsc::sync_channel(1).0),
+        store: Default::default(),
     }
 }
 
@@ -3174,4 +3175,100 @@ fn read_ack_failure_reconciles_summary_and_reports_error() {
     assert!(worker.drive_acks().is_err());
     assert_eq!(worker.view.chats[0].unread_count, 2);
     script.join().unwrap();
+}
+
+#[test]
+fn restart_restores_cached_conversations_and_replays_changes_made_while_closed() {
+    let cache = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let state_file = directory.path().join("client.json");
+    let message = |id: &str, body: &str| -> Message {
+        serde_json::from_value(json!({"id":id,"body":body,"direction":"incoming","type":1}))
+            .unwrap()
+    };
+    let chats = json!({"items":[
+        {"id":"test-chat","displayName":"Test","lastMessage":{"id":"m2","text":"two"}},
+        {"id":"inactive","displayName":"Other","lastMessage":{"id":"i2","text":"b"}}
+    ]});
+
+    // First session: one open conversation, one cached in the background.
+    let (backend, _) = scripted_backend(vec![]);
+    let mut first = test_worker(backend, state_file.clone());
+    first.store = store::Store::new(Some(cache.path().into()));
+    first.initialized = true;
+    first.events = Some("41".into());
+    first.view.chats = serde_json::from_value(chats["items"].clone()).unwrap();
+    first.store.chats_changed();
+    first.view.selected = Some("test-chat".into());
+    first.view.messages = Arc::new(vec![message("m1", "one"), message("m2", "two")]);
+    first.cursor = Some("older".into());
+    first.history.push_back(CachedHistory {
+        thread: "inactive".into(),
+        messages: Arc::new(vec![message("i1", "a"), message("i2", "b")]),
+        cursor: None,
+    });
+    first.persist();
+    drop(first);
+
+    // Second session resumes from cursor 41: no new event baseline, and the
+    // edit made while closed reaches the cached background conversation.
+    let (backend, peer) = scripted_backend(vec![
+        (
+            call!("accounts", {}),
+            200,
+            json!({"items":[{"id":"test-account","authenticated":true,"connection":"online"}]}),
+        ),
+        (call!("catalog", {"kind":"threads"}), 200, chats.clone()),
+        (
+            call!("catalog", {"kind":"messages","subject":"test-chat","limit":50,"cursor":null}),
+            200,
+            json!({"items":[
+                {"id":"m2","body":"two","direction":"incoming","type":1},
+                {"id":"m1","body":"one","direction":"incoming","type":1}
+            ],"nextCursor":"older"}),
+        ),
+        (
+            call!("events", {"after":"41","limit":100}),
+            200,
+            json!({"items":[{"cursor":"42","kind":"message.updated",
+                "data":{"threadId":"inactive","messageId":"i1"}}],"nextCursor":"42"}),
+        ),
+        (call!("catalog", {"kind":"threads"}), 200, chats),
+        (
+            call!("message", {"id":"i1"}),
+            200,
+            json!({"id":"i1","body":"edited","direction":"incoming","type":1}),
+        ),
+    ]);
+    let mut second = test_worker(backend, state_file);
+    second.store = store::Store::new(Some(cache.path().into()));
+    second.view.local.selected = Some("test-chat".into());
+    second.poll().unwrap();
+    peer.join().unwrap();
+    assert_eq!(second.events.as_deref(), Some("42"));
+    assert_eq!(second.view.selected.as_deref(), Some("test-chat"));
+    assert_eq!(second.cursor.as_deref(), Some("older"));
+    let inactive = second
+        .history
+        .iter()
+        .find(|h| h.thread == "inactive")
+        .unwrap();
+    assert_eq!(inactive.messages[0].body, "edited");
+    second.persist();
+    drop(second);
+
+    let restored = store::Store::new(Some(cache.path().into()))
+        .restore(
+            Backend::stub(|_, _| unreachable!()).cache_namespace(),
+            "test-account",
+        )
+        .unwrap();
+    assert_eq!(restored.events.as_deref(), Some("42"));
+    let inactive = restored
+        .histories
+        .iter()
+        .find(|h| h.thread == "inactive")
+        .unwrap();
+    assert_eq!(inactive.messages[0].body, "edited");
+    assert_eq!(restored.chats.len(), 2);
 }

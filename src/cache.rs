@@ -20,7 +20,7 @@ pub(crate) enum Kind {
 impl Kind {
     fn settings(self) -> (&'static str, u64, i64) {
         match self {
-            Self::Conversations => ("conversations.sqlite3", HISTORY, 1),
+            Self::Conversations => ("conversations.sqlite3", HISTORY, 2),
             Self::Media => ("media.sqlite3", TOTAL - HISTORY, 1),
         }
     }
@@ -50,20 +50,6 @@ pub(crate) fn profile(store: &str, account: &str) -> String {
 pub(crate) type KeyProvider<'a> = dyn Fn(&str) -> Result<[u8; 32]> + 'a;
 pub(crate) type Protection<'a> = Option<&'a KeyProvider<'a>>;
 pub(crate) const PLAINTEXT: Protection<'static> = None;
-
-pub(crate) fn init_history(
-    root: &Path,
-    scope: &str,
-    protection: Protection<'_>,
-) -> Result<Database> {
-    Database::open(
-        root,
-        scope,
-        Kind::Conversations,
-        protection,
-        "CREATE TABLE IF NOT EXISTS checkpoints(stream TEXT PRIMARY KEY, cursor TEXT NOT NULL);",
-    )
-}
 
 pub(crate) struct Database {
     pub conn: Connection,
@@ -117,44 +103,61 @@ impl Database {
         let dir = fs::canonicalize(root)?.join(scope);
         private_dir(&dir)?;
         let path = dir.join(name);
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        match options.open(&path) {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let meta = fs::symlink_metadata(&path)?;
-                ensure!(meta.is_file(), "Invalid cache file");
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                    ensure!(meta.nlink() == 1, "Unexpected cache hard link");
-                    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        // A disposable cache with another schema version is rebuilt. A key
+        // that cannot read the file fails the version query and never wipes.
+        let mut wiped = false;
+        let (mut conn, existing) = loop {
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&path) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let meta = fs::symlink_metadata(&path)?;
+                    ensure!(meta.is_file(), "Invalid cache file");
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                        ensure!(meta.nlink() == 1, "Unexpected cache hard link");
+                        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            }
+            let conn = Connection::open_with_flags(
+                &path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )?;
+            conn.busy_timeout(Duration::from_millis(250))?;
+            if let Some(key) = key {
+                let encoded: String = key.iter().map(|b| format!("{b:02x}")).collect();
+                conn.pragma_update(None, "key", format!("x'{encoded}'"))
+                    .map_err(|_| anyhow::anyhow!("Cache key rejected"))?;
+                conn.query_row("PRAGMA cipher_version", [], |row| row.get::<_, String>(0))
+                    .context("SQLCipher unavailable")?;
+            }
+            let existing: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if existing == 0 || existing == version {
+                break (conn, existing);
+            }
+            ensure!(!wiped, "Unsupported cache version");
+            drop(conn);
+            log::info!(
+                "cache schema changed kind={kind:?} from={existing} to={version}, rebuilding"
+            );
+            for suffix in ["", "-wal", "-shm"] {
+                let file = dir.join(format!("{name}{suffix}"));
+                match fs::remove_file(&file) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                    _ => {}
                 }
             }
-            Err(e) => return Err(e.into()),
-        }
-        let mut conn = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        conn.busy_timeout(Duration::from_millis(250))?;
-        if let Some(key) = key {
-            let encoded: String = key.iter().map(|b| format!("{b:02x}")).collect();
-            conn.pragma_update(None, "key", format!("x'{encoded}'"))
-                .map_err(|_| anyhow::anyhow!("Cache key rejected"))?;
-            conn.query_row("PRAGMA cipher_version", [], |row| row.get::<_, String>(0))
-                .context("SQLCipher unavailable")?;
-        }
-        let existing: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        ensure!(
-            existing == 0 || existing == version,
-            "Unsupported cache version"
-        );
+            wiped = true;
+        };
         if existing == 0 {
             conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;")?;
         }

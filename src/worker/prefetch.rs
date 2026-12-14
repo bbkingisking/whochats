@@ -271,6 +271,7 @@ mod tests {
             prefetch: Prefetch::default(),
             selection_due: None,
             collection_loader: media::CollectionLoader::new(mpsc::sync_channel(1).0),
+            store: Default::default(),
         }
     }
     fn completed(worker: &mut Worker, cancelled: Arc<AtomicBool>) {

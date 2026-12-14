@@ -19,7 +19,7 @@ pub struct Account {
     pub connection: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Chat {
     pub id: String,
@@ -47,7 +47,7 @@ impl Chat {
         }
     }
 }
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
 pub struct Preview {
     #[serde(default)]
     pub id: Option<String>,
@@ -56,7 +56,7 @@ pub struct Preview {
     #[serde(default)]
     pub text: String,
 }
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Message {
     pub id: String,
@@ -80,7 +80,7 @@ pub struct Message {
     #[serde(default)]
     pub app_message_type: Option<i64>,
 }
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct LinkCard {
     pub title: Option<String>,
@@ -105,7 +105,7 @@ impl LinkCard {
         })
     }
 }
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Quote {
     #[serde(default)]

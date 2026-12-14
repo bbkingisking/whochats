@@ -32,11 +32,7 @@ impl Local {
         let scope = cache::profile(backend.cache_namespace(), account);
         if self.current.as_ref().is_none_or(|(id, _)| id != &scope) {
             let opened = cache::root().and_then(|root| {
-                let protection = cache::PLAINTEXT;
-                if cache::init_history(&root, &scope, protection).is_err() {
-                    log::warn!("Conversation cache unavailable");
-                }
-                Cache::profile(&root, &scope, protection)
+                Cache::profile(&root, &scope, cache::PLAINTEXT)
                     .map_err(|_| log::warn!("Media cache unavailable"))
                     .ok()
             });
@@ -265,9 +261,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(history.limit + db.0.limit, 500 * 1024 * 1024);
+        let mut db = db;
+        db.write("kept until rebuild", b"x").unwrap();
         db.0.conn.pragma_update(None, "user_version", 999).unwrap();
         drop(db);
-        assert!(open().is_err());
+        // Another schema version is rebuilt empty rather than disabling the cache.
+        let db = open().unwrap();
+        assert!(db.read("kept until rebuild").unwrap().is_none());
         history
             .conn
             .execute("INSERT INTO test VALUES(1)", [])
