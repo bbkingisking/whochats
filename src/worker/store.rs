@@ -3,17 +3,19 @@
 //! cursor, and the event cursor those records reflect. Everything changed
 //! since the last write commits in one transaction, so the event cursor never
 //! runs ahead of the records it covers. This is a rebuildable copy: errors are
-//! logged without content and disable it for the profile until restart.
+//! logged by category only, damage rebuilds it, and other write errors
+//! disable it for the profile until restart.
 use super::*;
 use crate::cache::{self, Database, Kind, Protection};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
-use std::{collections::HashSet, path::Path};
+use std::{collections::HashSet, path::Path, sync::LazyLock};
 
 const SCHEMA: &str = "
 CREATE TABLE stored(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE threads(
-    id TEXT PRIMARY KEY, older TEXT, stale INTEGER NOT NULL, recency INTEGER NOT NULL);
+    id TEXT PRIMARY KEY, older TEXT, stale INTEGER NOT NULL, recency INTEGER NOT NULL,
+    unconfirmed TEXT);
 CREATE TABLE messages(
     id INTEGER PRIMARY KEY,
     thread TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
@@ -23,6 +25,46 @@ CREATE TABLE chats(
     id INTEGER PRIMARY KEY, chat TEXT NOT NULL UNIQUE, position INTEGER NOT NULL,
     hash INTEGER NOT NULL, payload BLOB NOT NULL);";
 const EVENTS: &str = "events";
+const FORMAT: &str = "format";
+
+/// Fingerprint of the stored JSON shapes. Adding, removing or renaming a
+/// field of Message or Chat (or their nested types) changes it, so an old
+/// copy is discarded instead of restoring silently defaulted fields.
+static RECORD_FORMAT: LazyLock<String> = LazyLock::new(|| {
+    fn paths(value: &Value, prefix: &str, out: &mut Vec<String>) {
+        if let Value::Object(map) = value {
+            for (key, value) in map {
+                let path = format!("{prefix}/{key}");
+                paths(value, &path, out);
+                out.push(path);
+            }
+        }
+    }
+    let message: Message =
+        serde_json::from_value(serde_json::json!({"id":"","type":0,"quote":{},"link":{}}))
+            .expect("sample message");
+    let chat: Chat =
+        serde_json::from_value(serde_json::json!({"id":"","lastMessage":{}})).expect("sample chat");
+    let mut out = Vec::new();
+    paths(&serde_json::to_value(message).unwrap(), "m", &mut out);
+    paths(&serde_json::to_value(chat).unwrap(), "c", &mut out);
+    out.sort();
+    let digest = Sha256::digest(out.join("\n"));
+    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+});
+
+/// Log categories only: SQLite and serde errors can quote stored content.
+fn describe(error: &anyhow::Error) -> &'static str {
+    if cache::damaged(error) {
+        "damaged"
+    } else if error.is::<FormatChanged>() || error.chain().any(|e| e.is::<serde_json::Error>()) {
+        "record format"
+    } else if error.chain().any(|e| e.is::<rusqlite::Error>()) {
+        "storage"
+    } else {
+        "other"
+    }
+}
 
 /// One conversation as the worker currently holds it.
 pub(super) struct Entry<'a> {
@@ -30,12 +72,15 @@ pub(super) struct Entry<'a> {
     pub messages: &'a Arc<Vec<Message>>,
     pub older: Option<&'a str>,
     pub stale: bool,
+    /// Committed messages not yet seen by a history read.
+    pub unconfirmed: Option<&'a HashSet<String>>,
 }
 
 pub(super) struct Restored {
     /// Oldest visited first, like the worker's in-memory history.
     pub histories: Vec<CachedHistory>,
     pub stale: Vec<String>,
+    pub unconfirmed: Vec<(String, HashSet<String>)>,
     pub chats: Vec<Chat>,
     pub events: Option<String>,
 }
@@ -45,6 +90,13 @@ struct Written {
     older: Option<String>,
     stale: bool,
     recency: usize,
+    unconfirmed: Vec<String>,
+}
+
+fn sorted(ids: Option<&HashSet<String>>) -> Vec<String> {
+    let mut ids: Vec<_> = ids.into_iter().flatten().cloned().collect();
+    ids.sort();
+    ids
 }
 
 struct Open {
@@ -97,7 +149,7 @@ impl Store {
                     });
                 }
                 Err(error) => {
-                    log::warn!("Conversation cache unavailable: {error:#}");
+                    log::warn!("Conversation cache unavailable ({})", describe(&error));
                     self.failed = Some(scope);
                     return None;
                 }
@@ -106,9 +158,19 @@ impl Store {
         self.open.as_mut()
     }
 
+    /// Damage discards the file so the next use starts from an empty copy;
+    /// anything else leaves the stored copy alone for the rest of the session.
     fn disable(&mut self, error: &anyhow::Error) {
-        log::warn!("Conversation cache disabled after error: {error:#}");
-        self.failed = self.open.take().map(|open| open.scope);
+        let Some(open) = self.open.take() else {
+            return;
+        };
+        if cache::damaged(error) {
+            log::warn!("Conversation cache damaged, rebuilding");
+            open.db.discard();
+        } else {
+            log::warn!("Conversation cache disabled ({})", describe(error));
+            self.failed = Some(open.scope);
+        }
     }
 
     /// Load what an earlier session stored for this profile. A record that no
@@ -135,8 +197,12 @@ impl Store {
                 );
                 Some(restored)
             }
+            Err(error) if cache::damaged(&error) => {
+                self.disable(&error);
+                None
+            }
             Err(error) => {
-                log::warn!("Discarding unreadable conversation cache: {error:#}");
+                log::warn!("Discarding conversation cache ({})", describe(&error));
                 if let Err(error) = clear(&mut open.db) {
                     self.disable(&error);
                 }
@@ -174,6 +240,7 @@ impl Store {
                         || w.older.as_deref() != e.older
                         || w.stale != e.stale
                         || w.recency != *recency
+                        || w.unconfirmed != sorted(e.unconfirmed)
                 })
             })
             .collect();
@@ -197,11 +264,21 @@ impl Store {
                 tx.execute("DELETE FROM threads WHERE id=?1", [thread])?;
             }
             for (recency, entry) in &changed {
+                let unconfirmed = sorted(entry.unconfirmed);
+                let unconfirmed = (!unconfirmed.is_empty())
+                    .then(|| serde_json::to_string(&unconfirmed))
+                    .transpose()?;
                 tx.execute(
-                    "INSERT INTO threads(id,older,stale,recency) VALUES(?1,?2,?3,?4)
-                     ON CONFLICT(id) DO UPDATE SET
-                     older=excluded.older,stale=excluded.stale,recency=excluded.recency",
-                    params![entry.thread, entry.older, entry.stale, *recency as i64],
+                    "INSERT INTO threads(id,older,stale,recency,unconfirmed) VALUES(?1,?2,?3,?4,?5)
+                     ON CONFLICT(id) DO UPDATE SET older=excluded.older,stale=excluded.stale,
+                     recency=excluded.recency,unconfirmed=excluded.unconfirmed",
+                    params![
+                        entry.thread,
+                        entry.older,
+                        entry.stale,
+                        *recency as i64,
+                        unconfirmed
+                    ],
                 )?;
                 if open
                     .written
@@ -214,10 +291,11 @@ impl Store {
             if chats_changed {
                 rows += write_chats(&tx, chats)?;
             }
-            tx.execute(
-                "INSERT OR REPLACE INTO stored(key,value) VALUES(?1,?2)",
-                params![EVENTS, events],
-            )?;
+            let mut stored =
+                tx.prepare_cached("INSERT OR REPLACE INTO stored(key,value) VALUES(?1,?2)")?;
+            stored.execute(params![EVENTS, events])?;
+            stored.execute(params![FORMAT, RECORD_FORMAT.as_str()])?;
+            drop(stored);
             tx.commit()?;
             Ok(rows)
         })();
@@ -234,6 +312,7 @@ impl Store {
                             older: entry.older.map(str::to_owned),
                             stale: entry.stale,
                             recency,
+                            unconfirmed: sorted(entry.unconfirmed),
                         },
                     );
                 }
@@ -254,6 +333,10 @@ impl Store {
         }
     }
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("stored record format changed")]
+struct FormatChanged;
 
 fn open(root: &Path, scope: &str, protection: Protection<'_>) -> anyhow::Result<Database> {
     Database::open(root, scope, Kind::Conversations, protection, SCHEMA)
@@ -342,21 +425,39 @@ fn write_chats(tx: &Transaction<'_>, chats: &[Chat]) -> anyhow::Result<usize> {
 
 fn read(db: &Database) -> anyhow::Result<(Restored, HashMap<String, Written>)> {
     let conn = &db.conn;
+    let format: Option<String> = conn
+        .query_row("SELECT value FROM stored WHERE key=?1", [FORMAT], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let records: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM threads) OR EXISTS(SELECT 1 FROM chats)",
+        [],
+        |r| r.get(0),
+    )?;
+    if records && format.as_deref() != Some(RECORD_FORMAT.as_str()) {
+        anyhow::bail!(FormatChanged);
+    }
     let events: Option<String> = conn
         .query_row("SELECT value FROM stored WHERE key=?1", [EVENTS], |r| {
             r.get(0)
         })
         .optional()?;
-    let threads: Vec<(String, Option<String>, bool)> = conn
-        .prepare("SELECT id,older,stale FROM threads ORDER BY recency")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+    let threads: Vec<(String, Option<String>, bool, Option<String>)> = conn
+        .prepare("SELECT id,older,stale,unconfirmed FROM threads ORDER BY recency")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let mut select =
         conn.prepare("SELECT payload FROM messages WHERE thread=?1 ORDER BY position")?;
     let mut histories = Vec::with_capacity(threads.len());
     let mut stale = Vec::new();
+    let mut unconfirmed = Vec::new();
     let mut written = HashMap::new();
-    for (recency, (thread, older, is_stale)) in threads.into_iter().enumerate() {
+    for (recency, (thread, older, is_stale, ids)) in threads.into_iter().enumerate() {
+        let ids: HashSet<String> = ids
+            .map(|ids| serde_json::from_str(&ids))
+            .transpose()?
+            .unwrap_or_default();
         let messages: Vec<Message> = select
             .query_map([&thread], |r| r.get::<_, Vec<u8>>(0))?
             .map(|payload| Ok(serde_json::from_slice(&payload?)?))
@@ -375,8 +476,12 @@ fn read(db: &Database) -> anyhow::Result<(Restored, HashMap<String, Written>)> {
                 older: older.clone(),
                 stale: is_stale,
                 recency,
+                unconfirmed: sorted(Some(&ids)),
             },
         );
+        if !ids.is_empty() {
+            unconfirmed.push((thread.clone(), ids));
+        }
         histories.push(CachedHistory {
             thread,
             messages,
@@ -392,6 +497,7 @@ fn read(db: &Database) -> anyhow::Result<(Restored, HashMap<String, Written>)> {
         Restored {
             histories,
             stale,
+            unconfirmed,
             chats,
             events,
         },
@@ -436,6 +542,7 @@ mod tests {
                 messages,
                 older: *older,
                 stale: *stale,
+                unconfirmed: None,
             })
             .collect();
         store.sync("server", account, &entries, chats, events)
@@ -557,6 +664,31 @@ mod tests {
         assert_eq!(order, ["b", "a"]);
         assert_eq!(restored.stale, ["b"]);
         assert_eq!(restored.histories[1].messages.len(), 1);
+    }
+
+    #[test]
+    fn a_changed_record_format_discards_the_copy_and_errors_never_log_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::new(Some(dir.path().into()));
+        let a = Arc::new(vec![message("a1", "secret body")]);
+        sync(&mut store, "me", &[("a", &a, None, false)], &[], "5").unwrap();
+        store
+            .open
+            .as_ref()
+            .unwrap()
+            .db
+            .conn
+            .execute("UPDATE stored SET value='older' WHERE key='format'", [])
+            .unwrap();
+        drop(store);
+        let mut store = Store::new(Some(dir.path().into()));
+        assert!(store.restore("server", "me").is_none());
+        assert!(store.restore("server", "me").unwrap().histories.is_empty());
+        let leak: anyhow::Error = serde_json::from_str::<i64>("\"secret body\"")
+            .unwrap_err()
+            .into();
+        assert!(format!("{leak:#}").contains("secret"));
+        assert_eq!(describe(&leak), "record format");
     }
 
     #[test]

@@ -360,6 +360,7 @@ pub fn start_with<G: Send + 'static>(
                 selection_due: None,
                 collection_loader: media::CollectionLoader::new(event_commands.clone()),
                 store: store::Store::new(crate::cache::root()),
+                unconfirmed: HashMap::new(),
             };
             log::debug!(
                 "Backend worker ready (elapsed_us={}, outbox={})",
@@ -582,6 +583,8 @@ struct Worker {
     selection_due: Option<Instant>,
     collection_loader: media::CollectionLoader,
     store: store::Store,
+    /// Commits seen per cached conversation since its last history read.
+    unconfirmed: HashMap<String, std::collections::HashSet<String>>,
 }
 const HISTORY_CONVERSATIONS: usize = 50;
 const HISTORY_MESSAGES: usize = 10_000;
@@ -769,6 +772,7 @@ impl Worker {
         }
         if initial && self.events.is_none() {
             self.restore_cache();
+            self.check_restored_cursor()?;
         }
         // Establish the baseline before any catalog reads. Changes committed
         // during startup are replayed below, including across multiple pages.
@@ -817,7 +821,13 @@ impl Worker {
                 let baseline = self.event_boundary(&account_id)?;
                 self.prefetch.reset();
                 self.history.clear();
+                self.unconfirmed.clear();
                 self.cancel_reads();
+                // The open stretch missed the same changes. Drop it now: a
+                // queued reset must not leave it to be saved or merged again.
+                self.view.messages = Arc::new(Vec::new());
+                self.cursor = None;
+                self.view.older = false;
                 self.chats()?;
                 if self.view.selected.is_some() {
                     self.latest(true)?;
@@ -981,6 +991,16 @@ impl Worker {
                     selected_changed = true;
                 }
             }
+            if kind == "message.committed"
+                && let (Some(thread), Some(id)) = (thread, id)
+                && (self.view.selected.as_deref() == Some(thread)
+                    || self.history.iter().any(|h| h.thread == thread))
+            {
+                self.unconfirmed
+                    .entry(thread.to_owned())
+                    .or_default()
+                    .insert(id.to_owned());
+            }
             let Some(id) = id else {
                 continue;
             };
@@ -1090,15 +1110,21 @@ impl Worker {
         let (Some(backend), Some(account)) = (&self.backend, &self.view.account) else {
             return;
         };
-        let Some(restored) = self.store.restore(backend.cache_namespace(), &account.id) else {
+        let Some(mut restored) = self.store.restore(backend.cache_namespace(), &account.id) else {
             return;
         };
         if restored.histories.is_empty() && restored.chats.is_empty() {
             return;
         }
+        // An already open conversation stays authoritative in the view.
+        let selected = self.view.selected.clone();
+        restored
+            .histories
+            .retain(|h| Some(&h.thread) != selected.as_ref());
         self.history = restored.histories.into();
         self.trim_history();
         self.dirty.extend(restored.stale);
+        self.unconfirmed.extend(restored.unconfirmed);
         if self.view.chats.is_empty() {
             self.view.chats = restored.chats;
         }
@@ -1108,6 +1134,37 @@ impl Worker {
             Some(events) => self.events = Some(events),
             None => self.invalidate_history(),
         }
+    }
+
+    /// A cursor beyond the backend's newest event would silently skip
+    /// everything up to it. Such a copy is not ours to trust.
+    fn check_restored_cursor(&mut self) -> Result<()> {
+        let Some(restored) = self.events.as_deref() else {
+            return Ok(());
+        };
+        let account = self
+            .view
+            .account
+            .as_ref()
+            .ok_or(Error::NoAccount)?
+            .id
+            .clone();
+        let boundary = self.event_boundary(&account)?;
+        let ahead = match (restored.parse::<u64>(), boundary.parse::<u64>()) {
+            (Ok(restored), Ok(boundary)) => restored > boundary,
+            _ => true,
+        };
+        if ahead {
+            log::warn!(
+                "Stored event cursor is ahead of the backend; discarding cached conversations"
+            );
+            self.history.clear();
+            self.dirty.clear();
+            self.unconfirmed.clear();
+            self.view.chats.clear();
+            self.events = Some(boundary);
+        }
+        Ok(())
     }
 
     fn persist(&mut self) {
@@ -1127,6 +1184,7 @@ impl Worker {
                 messages: &h.messages,
                 older: h.cursor.as_deref(),
                 stale: self.dirty.contains(&h.thread),
+                unconfirmed: self.unconfirmed.get(&h.thread),
             })
             .collect();
         if let Some(thread) = &self.view.selected {
@@ -1135,6 +1193,7 @@ impl Worker {
                 messages: &self.view.messages,
                 older: self.cursor.as_deref(),
                 stale: self.dirty.contains(thread),
+                unconfirmed: self.unconfirmed.get(thread),
             });
         }
         let _ = self.store.sync(
@@ -1144,6 +1203,17 @@ impl Worker {
             &self.view.chats,
             events,
         );
+    }
+
+    /// A finished history read placed every ID it was given: in the fresh
+    /// pages, in the kept stretch, or below a dropped prefix.
+    fn confirm(&mut self, thread: &str, ids: &std::collections::HashSet<String>) {
+        if let Some(pending) = self.unconfirmed.get_mut(thread) {
+            pending.retain(|id| !ids.contains(id));
+            if pending.is_empty() {
+                self.unconfirmed.remove(thread);
+            }
+        }
     }
 
     fn invalidate_history(&mut self) {
@@ -1207,6 +1277,8 @@ impl Worker {
         }
         self.dirty
             .retain(|id| history.iter().any(|h| h.thread == *id));
+        self.unconfirmed
+            .retain(|id, _| history.iter().any(|h| h.thread == *id));
         self.view.cached_history = Arc::new(history);
     }
     fn cache_current(&mut self) {
@@ -1290,6 +1362,7 @@ impl Worker {
             self.view.messages.as_slice()
         };
         let account = &self.view.account.as_ref().ok_or(Error::NoAccount)?.id;
+        let required = self.unconfirmed.get(thread).cloned().unwrap_or_default();
         let Some(history) = history::read(
             self.backend()?,
             account,
@@ -1297,12 +1370,16 @@ impl Worker {
             current,
             self.cursor.as_deref(),
             history::Read::Latest,
+            &required,
             || false,
         )?
         else {
             return Ok(());
         };
-        self.commit_latest(history, reset)
+        let thread = history.thread.clone();
+        self.commit_latest(history, reset)?;
+        self.confirm(&thread, &required);
+        Ok(())
     }
 
     fn commit_latest(&mut self, history: CachedHistory, reset: bool) -> Result<()> {
@@ -1613,6 +1690,7 @@ impl Worker {
                 &self.view.messages,
                 self.cursor.as_deref(),
                 history::Read::Older,
+                &Default::default(),
                 cancelled,
             )
         } else {

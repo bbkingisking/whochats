@@ -83,6 +83,7 @@ fn test_worker(backend: Backend, state_file: PathBuf) -> Worker {
         selection_due: None,
         collection_loader: media::CollectionLoader::new(mpsc::sync_channel(1).0),
         store: Default::default(),
+        unconfirmed: Default::default(),
     }
 }
 
@@ -3218,6 +3219,12 @@ fn restart_restores_cached_conversations_and_replays_changes_made_while_closed()
             200,
             json!({"items":[{"id":"test-account","authenticated":true,"connection":"online"}]}),
         ),
+        // The restored cursor is checked against the backend's newest event.
+        (
+            call!("events", {"after":null}),
+            200,
+            json!({"items":[],"nextCursor":"45"}),
+        ),
         (call!("catalog", {"kind":"threads"}), 200, chats.clone()),
         (
             call!("catalog", {"kind":"messages","subject":"test-chat","limit":50,"cursor":null}),
@@ -3271,4 +3278,139 @@ fn restart_restores_cached_conversations_and_replays_changes_made_while_closed()
         .unwrap();
     assert_eq!(inactive.messages[0].body, "edited");
     assert_eq!(restored.chats.len(), 2);
+}
+
+fn numbered(range: std::ops::RangeInclusive<usize>) -> Vec<Message> {
+    range.map(|n| cached_message(&format!("m{n}"))).collect()
+}
+
+#[test]
+fn a_late_commit_below_the_fresh_pages_drops_the_cached_prefix_instead_of_hiding_a_gap() {
+    let page = || {
+        let items: Vec<_> = (71..=120)
+            .rev()
+            .map(|n| json!({"id":format!("m{n}"),"body":format!("m{n}"),"type":1}))
+            .collect();
+        json!({"items":items,"nextCursor":"p2"})
+    };
+    let latest =
+        || call!("catalog", {"kind":"messages","subject":"test-chat","limit":50,"cursor":null});
+    let (backend, peer) = scripted_backend(vec![(latest(), 200, page()), (latest(), 200, page())]);
+    let directory = tempfile::tempdir().unwrap();
+    let mut worker = test_worker(backend, directory.path().join("client.json"));
+    worker.view.selected = Some("test-chat".into());
+    worker.view.messages = Arc::new(numbered(1..=120));
+    worker.cursor = Some("p0".into());
+    // A commit already in the cached stretch keeps the prefix.
+    worker
+        .unconfirmed
+        .insert("test-chat".into(), ["m40".to_owned()].into());
+    worker.latest(false).unwrap();
+    assert_eq!(worker.view.messages.len(), 120);
+    assert_eq!(worker.cursor.as_deref(), Some("p0"));
+    assert!(worker.unconfirmed.is_empty());
+    // A commit that is neither fetched nor cached sorts somewhere below the
+    // fresh pages: keep only those pages and page back from them.
+    worker
+        .unconfirmed
+        .insert("test-chat".into(), ["late".to_owned()].into());
+    worker.latest(false).unwrap();
+    assert_eq!(worker.view.messages.len(), 50);
+    assert_eq!(worker.view.messages[0].id, "m71");
+    assert_eq!(worker.cursor.as_deref(), Some("p2"));
+    assert!(worker.view.older);
+    assert!(worker.unconfirmed.is_empty());
+    peer.join().unwrap();
+}
+
+#[test]
+fn commits_for_cached_conversations_are_tracked_until_read_and_survive_restart() {
+    let cache = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let (backend, peer) = scripted_backend(vec![]);
+    let mut worker = test_worker(backend, directory.path().join("client.json"));
+    worker.store = store::Store::new(Some(cache.path().into()));
+    worker.initialized = true;
+    worker.history.push_back(CachedHistory {
+        thread: "inactive".into(),
+        messages: Arc::new(numbered(1..=3)),
+        cursor: None,
+    });
+    let commit = |thread: &str, id: &str, cursor: &str| {
+        json!({"cursor":cursor,"kind":"message.committed",
+            "data":{"threadId":thread,"messageId":id,"origin":"sync"}})
+    };
+    worker
+        .apply_events(
+            "test-account",
+            &[
+                commit("inactive", "late", "5"),
+                commit("uncached", "x", "6"),
+            ],
+            Some("6".into()),
+            true,
+        )
+        .unwrap();
+    assert_eq!(worker.unconfirmed.len(), 1);
+    assert!(worker.unconfirmed["inactive"].contains("late"));
+    assert!(worker.dirty.contains("inactive"));
+    worker.persist();
+    peer.join().unwrap();
+    let restored = store::Store::new(Some(cache.path().into()))
+        .restore(
+            Backend::stub(|_, _| unreachable!()).cache_namespace(),
+            "test-account",
+        )
+        .unwrap();
+    assert_eq!(restored.events.as_deref(), Some("6"));
+    assert_eq!(restored.stale, ["inactive"]);
+    assert_eq!(restored.unconfirmed.len(), 1);
+    assert!(restored.unconfirmed[0].1.contains("late"));
+}
+
+#[test]
+fn a_restored_cursor_ahead_of_the_backend_discards_the_cached_copy() {
+    let cache = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let state_file = directory.path().join("client.json");
+    let (backend, _) = scripted_backend(vec![]);
+    let mut first = test_worker(backend, state_file.clone());
+    first.store = store::Store::new(Some(cache.path().into()));
+    first.initialized = true;
+    first.events = Some("90".into());
+    first.history.push_back(CachedHistory {
+        thread: "inactive".into(),
+        messages: Arc::new(numbered(1..=2)),
+        cursor: None,
+    });
+    first.persist();
+    drop(first);
+    let (backend, peer) = scripted_backend(vec![
+        (
+            call!("accounts", {}),
+            200,
+            json!({"items":[{"id":"test-account","authenticated":true,"connection":"online"}]}),
+        ),
+        (
+            call!("events", {"after":null}),
+            200,
+            json!({"items":[],"nextCursor":"12"}),
+        ),
+        (
+            call!("catalog", {"kind":"threads"}),
+            200,
+            json!({"items":[]}),
+        ),
+        (
+            call!("events", {"after":"12"}),
+            200,
+            json!({"items":[],"nextCursor":"12"}),
+        ),
+    ]);
+    let mut second = test_worker(backend, state_file);
+    second.store = store::Store::new(Some(cache.path().into()));
+    second.poll().unwrap();
+    peer.join().unwrap();
+    assert!(second.history.is_empty());
+    assert_eq!(second.events.as_deref(), Some("12"));
 }

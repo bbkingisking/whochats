@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 struct Job {
     account: String,
     base: CachedHistory,
+    /// Unconfirmed commits at dispatch; all are placed once this succeeds.
+    required: std::collections::HashSet<String>,
     backend: Backend,
     request: Request,
     cancelled: Arc<AtomicBool>,
@@ -32,6 +34,11 @@ impl Job {
             Request::Latest { .. } => history::Read::Latest,
             Request::Older(_) => history::Read::Older,
         };
+        let none = Default::default();
+        let required = match self.request {
+            Request::Latest { .. } => &self.required,
+            Request::Older(_) => &none,
+        };
         let current = if matches!(self.request, Request::Latest { reset: true }) {
             &[][..]
         } else {
@@ -44,6 +51,7 @@ impl Job {
             current,
             self.base.cursor.as_deref(),
             mode,
+            required,
             || self.cancelled(),
         )
     }
@@ -201,6 +209,7 @@ impl Worker {
                     reader.error = None;
                     let pending = reader.latest.is_some();
                     self.commit_latest(history, reset)?;
+                    self.confirm(&job.base.thread, &job.required);
                     if pending {
                         self.dirty.insert(job.base.thread);
                     }
@@ -244,6 +253,7 @@ impl Worker {
             return Ok(());
         };
         let thread = self.view.selected.clone().ok_or(Error::NoChat)?;
+        let required = self.unconfirmed.get(&thread).cloned().unwrap_or_default();
         reader.invalidated = false;
         let cancelled = Arc::new(AtomicBool::new(false));
         let job = Job {
@@ -254,6 +264,7 @@ impl Worker {
                 messages: self.view.messages.clone(),
                 cursor: self.cursor.clone(),
             },
+            required,
             request,
             cancelled: cancelled.clone(),
         };

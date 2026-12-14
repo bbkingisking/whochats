@@ -16,7 +16,9 @@ CREATE TABLE IF NOT EXISTS refs(
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS aliases ON refs(object);";
 
-pub(super) struct Cache(Database);
+/// The flag records storage damage seen by any query; the owner then
+/// discards the file and reopens an empty copy.
+pub(super) struct Cache(Database, std::cell::Cell<bool>);
 
 #[derive(Default)]
 pub(crate) struct Local {
@@ -30,6 +32,13 @@ impl Local {
         account: &str,
     ) -> Option<&mut Cache> {
         let scope = cache::profile(backend.cache_namespace(), account);
+        if let Some((_, slot)) = &mut self.current
+            && slot.as_ref().is_some_and(|c| c.1.get())
+        {
+            log::warn!("Media cache damaged, rebuilding");
+            slot.take().unwrap().0.discard();
+            self.current = None;
+        }
         if self.current.as_ref().is_none_or(|(id, _)| id != &scope) {
             let opened = cache::root().and_then(|root| {
                 Cache::profile(&root, &scope, cache::PLAINTEXT)
@@ -52,13 +61,10 @@ impl Cache {
         self.0.conn.execute_batch("PRAGMA query_only=ON;").unwrap();
     }
     fn profile(root: &Path, scope: &str, protection: Protection<'_>) -> Result<Self> {
-        Ok(Self(Database::open(
-            root,
-            scope,
-            Kind::Media,
-            protection,
-            SCHEMA,
-        )?))
+        Ok(Self(
+            Database::open(root, scope, Kind::Media, protection, SCHEMA)?,
+            Default::default(),
+        ))
     }
     #[cfg(test)]
     pub(super) fn open(root: &Path) -> Result<Self> {
@@ -74,6 +80,22 @@ impl Cache {
     // Filter oversized records in SQLite, before allocating the Rust buffer.
     // Display records carry a fast checksum and can reuse the stored digest.
     pub(super) fn object(&self, key: &str, max_bytes: u64) -> Result<Option<(Vec<u8>, [u8; 32])>> {
+        self.watch(self.lookup(key, max_bytes))
+    }
+    pub(super) fn write(&mut self, key: &str, bytes: &[u8]) -> Result<[u8; 32]> {
+        let result = self.store(key, bytes);
+        self.watch(result)
+    }
+    fn watch<T>(&self, result: Result<T>) -> Result<T> {
+        if let Err(error) = &result
+            && cache::damaged(error)
+        {
+            self.1.set(true);
+        }
+        result
+    }
+
+    fn lookup(&self, key: &str, max_bytes: u64) -> Result<Option<(Vec<u8>, [u8; 32])>> {
         let hash: [u8; 32] = Sha256::digest(key).into();
         let mut stmt = self.0.conn.prepare_cached(
             "SELECT id,bytes,digest,touched < unixepoch()-300
@@ -100,7 +122,7 @@ impl Cache {
         }
         Ok(Some((bytes, digest)))
     }
-    pub(super) fn write(&mut self, key: &str, bytes: &[u8]) -> Result<[u8; 32]> {
+    fn store(&mut self, key: &str, bytes: &[u8]) -> Result<[u8; 32]> {
         let hash: [u8; 32] = Sha256::digest(key).into();
         let digest: [u8; 32] = Sha256::digest(bytes).into();
         let db = &mut self.0;
@@ -209,6 +231,29 @@ mod tests {
             open(mode).unwrap().read("route").unwrap().unwrap(),
             b"private payload"
         );
+    }
+
+    #[test]
+    fn damaged_plaintext_rebuilds_but_a_possibly_encrypted_file_is_never_wiped() {
+        let dir = tempdir().unwrap();
+        let scope = cache::profile("store", "a");
+        let file = dir.path().join(&scope).join("media.sqlite3");
+        let open = || Cache::profile(dir.path(), &scope, cache::PLAINTEXT);
+        open().unwrap().write("k", b"v").unwrap();
+        // Damaged plaintext: SQLite's header survives, the rest does not.
+        let mut bytes = b"SQLite format 3\0".to_vec();
+        bytes.resize(8192, 0xA5);
+        std::fs::write(&file, &bytes).unwrap();
+        std::fs::write(file.with_extension("sqlite3-wal"), b"stale journal").unwrap();
+        let mut rebuilt = open().unwrap();
+        assert!(rebuilt.read("k").unwrap().is_none());
+        rebuilt.write("k", b"fresh").unwrap();
+        assert_eq!(rebuilt.read("k").unwrap().unwrap(), b"fresh");
+        drop(rebuilt);
+        // No plaintext header: possibly another build's encrypted copy.
+        std::fs::write(&file, vec![0x5A; 8192]).unwrap();
+        assert!(open().is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), vec![0x5A; 8192]);
     }
 
     #[test]

@@ -1,5 +1,10 @@
 //! Catalog pages are newest first. Only a shared ID connects a fresh view
 //! to an older cached range. Timestamps need not uniquely order messages.
+//!
+//! A late message can sort inside the cached range, below the pages a
+//! refresh reads. Callers pass the IDs of commits seen since the last read;
+//! if one is in neither the fresh pages nor the cache, the cached prefix is
+//! dropped instead of kept, so the stretch never hides a gap.
 use super::*;
 use std::collections::HashSet;
 
@@ -14,6 +19,7 @@ pub(super) enum Read {
     Older,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn read(
     backend: &Backend,
     account: &str,
@@ -21,6 +27,7 @@ pub(super) fn read(
     current: &[Message],
     older: Option<&str>,
     mode: Read,
+    required: &HashSet<String>,
     cancelled: impl Fn() -> bool,
 ) -> Result<Option<CachedHistory>> {
     let start = Instant::now();
@@ -135,14 +142,21 @@ pub(super) fn read(
             && let Some(prefix) = overlap
             && prefix > 0
             && (!exhausted || partial)
+            && required
+                .iter()
+                .all(|id| seen.contains(id) || positions.contains_key(id.as_str()))
         {
             let mut merged: Vec<_> = current[..prefix].iter().filter(keep).cloned().collect();
             merged.extend(fresh);
             fresh = merged;
             cursor = older.map(str::to_owned);
         }
+        let unplaced = required
+            .iter()
+            .filter(|id| !seen.contains(*id) && !positions.contains_key(id.as_str()))
+            .count();
         log::debug!(
-            "history mode={mode:?} pages={pages} recovering={recovering} partial={partial} overlap={} loaded={} elapsed_us={}",
+            "history mode={mode:?} pages={pages} unplaced={unplaced} recovering={recovering} partial={partial} overlap={} loaded={} elapsed_us={}",
             overlap.is_some(),
             fresh.len(),
             start.elapsed().as_micros()

@@ -9,6 +9,7 @@ struct Job {
     account: String,
     backend: Backend,
     cached: Option<CachedHistory>,
+    required: std::collections::HashSet<String>,
     cancelled: Arc<AtomicBool>,
 }
 struct Finished {
@@ -124,6 +125,7 @@ fn fetch(job: &Job) -> Option<CachedHistory> {
         cached.map_or(&[], |h| h.messages.as_slice()),
         cached.and_then(|h| h.cursor.as_deref()),
         history::Read::Prefetch,
+        &job.required,
         || job.cancelled.load(Ordering::Acquire),
     ) {
         Ok(result) => result,
@@ -181,6 +183,7 @@ impl Worker {
             {
                 if let Some(history) = finished.history {
                     self.dirty.remove(&history.thread);
+                    self.confirm(&history.thread, &finished.job.required);
                     self.history.retain(|h| h.thread != history.thread);
                     self.history.push_back(history);
                     self.trim_history();
@@ -215,6 +218,7 @@ impl Worker {
             account: account.id.clone(),
             backend: backend.background(),
             cached: self.history.iter().find(|h| h.thread == thread).cloned(),
+            required: self.unconfirmed.get(&thread).cloned().unwrap_or_default(),
             cancelled: Arc::new(AtomicBool::new(false)),
         };
         let cancelled = job.cancelled.clone();
@@ -239,6 +243,7 @@ mod tests {
             cached,
             thread: "chat".into(),
             account: "account".into(),
+            required: Default::default(),
             cancelled: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -272,6 +277,7 @@ mod tests {
             selection_due: None,
             collection_loader: media::CollectionLoader::new(mpsc::sync_channel(1).0),
             store: Default::default(),
+            unconfirmed: Default::default(),
         }
     }
     fn completed(worker: &mut Worker, cancelled: Arc<AtomicBool>) {

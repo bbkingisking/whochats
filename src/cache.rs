@@ -20,13 +20,18 @@ pub(crate) enum Kind {
 impl Kind {
     fn settings(self) -> (&'static str, u64, i64) {
         match self {
-            Self::Conversations => ("conversations.sqlite3", HISTORY, 2),
+            Self::Conversations => ("conversations.sqlite3", HISTORY, 3),
             Self::Media => ("media.sqlite3", TOTAL - HISTORY, 1),
         }
     }
 }
 
 pub(crate) fn root() -> Option<PathBuf> {
+    // Tests that need a cache pass their own temporary root; nothing else
+    // may read or write the user's real cache.
+    if cfg!(test) {
+        return None;
+    }
     let absolute = |key| {
         std::env::var_os(key)
             .map(PathBuf::from)
@@ -55,6 +60,73 @@ pub(crate) struct Database {
     pub conn: Connection,
     pub limit: u64,
     pub page_size: u64,
+    path: PathBuf,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("cache needs rebuilding ({0})")]
+struct Rebuild(&'static str);
+
+fn sqlite_code(error: &anyhow::Error) -> Option<rusqlite::ErrorCode> {
+    error
+        .chain()
+        .find_map(|e| match e.downcast_ref::<rusqlite::Error>()? {
+            rusqlite::Error::SqliteFailure(failure, _) => Some(failure.code),
+            _ => None,
+        })
+}
+
+/// Storage damage seen on an open database whose key already worked.
+pub(crate) fn damaged(error: &anyhow::Error) -> bool {
+    matches!(
+        sqlite_code(error),
+        Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+    )
+}
+
+fn rebuildable(error: &anyhow::Error, plaintext: bool) -> bool {
+    error.downcast_ref::<Rebuild>().is_some()
+        || match sqlite_code(error) {
+            Some(rusqlite::ErrorCode::DatabaseCorrupt) => true,
+            Some(rusqlite::ErrorCode::NotADatabase) => plaintext,
+            _ => false,
+        }
+}
+
+fn plaintext_file(path: &Path) -> bool {
+    use std::io::Read;
+    let mut header = [0; 16];
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    match file.read(&mut header) {
+        Ok(0) => true,
+        Ok(16) => &header == b"SQLite format 3\0",
+        _ => false,
+    }
+}
+
+fn reason(error: &anyhow::Error) -> &'static str {
+    match error.downcast_ref::<Rebuild>() {
+        Some(Rebuild(reason)) => reason,
+        None => "damaged",
+    }
+}
+
+/// Journals first: a crash mid-removal must not leave an old WAL to be
+/// replayed into a new, empty database.
+fn remove(path: &Path) -> Result<()> {
+    let name = path
+        .file_name()
+        .context("Invalid cache path")?
+        .to_string_lossy();
+    for suffix in ["-wal", "-shm", ""] {
+        match fs::remove_file(path.with_file_name(format!("{name}{suffix}"))) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn private_dir(path: &Path) -> Result<()> {
@@ -103,61 +175,67 @@ impl Database {
         let dir = fs::canonicalize(root)?.join(scope);
         private_dir(&dir)?;
         let path = dir.join(name);
-        // A disposable cache with another schema version is rebuilt. A key
-        // that cannot read the file fails the version query and never wipes.
-        let mut wiped = false;
-        let (mut conn, existing) = loop {
-            let mut options = fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
+        // A disposable copy that is damaged, over budget or from another
+        // schema is rebuilt once. NOTADB is also what a missing or wrong key
+        // reports, so it counts as damage only for a plaintext open of a file
+        // that is empty or still carries SQLite's plaintext header. A file
+        // that may be encrypted is never wiped without a working key.
+        let attempt = || Self::attempt(&path, kind, key.as_ref(), limit, version, schema);
+        match attempt() {
+            Err(error) if rebuildable(&error, key.is_none() && plaintext_file(&path)) => {
+                log::info!("cache rebuilding kind={kind:?} reason={}", reason(&error));
+                remove(&path)?;
+                attempt()
             }
-            match options.open(&path) {
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let meta = fs::symlink_metadata(&path)?;
-                    ensure!(meta.is_file(), "Invalid cache file");
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                        ensure!(meta.nlink() == 1, "Unexpected cache hard link");
-                        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-                    }
-                }
-                Err(e) => return Err(e.into()),
-            }
-            let conn = Connection::open_with_flags(
-                &path,
-                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-            )?;
-            conn.busy_timeout(Duration::from_millis(250))?;
-            if let Some(key) = key {
-                let encoded: String = key.iter().map(|b| format!("{b:02x}")).collect();
-                conn.pragma_update(None, "key", format!("x'{encoded}'"))
-                    .map_err(|_| anyhow::anyhow!("Cache key rejected"))?;
-                conn.query_row("PRAGMA cipher_version", [], |row| row.get::<_, String>(0))
-                    .context("SQLCipher unavailable")?;
-            }
-            let existing: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            if existing == 0 || existing == version {
-                break (conn, existing);
-            }
-            ensure!(!wiped, "Unsupported cache version");
-            drop(conn);
-            log::info!(
-                "cache schema changed kind={kind:?} from={existing} to={version}, rebuilding"
-            );
-            for suffix in ["", "-wal", "-shm"] {
-                let file = dir.join(format!("{name}{suffix}"));
-                match fs::remove_file(&file) {
-                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-                    _ => {}
+            result => result,
+        }
+    }
+
+    fn attempt(
+        path: &Path,
+        kind: Kind,
+        key: Option<&[u8; 32]>,
+        limit: u64,
+        version: i64,
+        schema: &str,
+    ) -> Result<Self> {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let meta = fs::symlink_metadata(path)?;
+                ensure!(meta.is_file(), "Invalid cache file");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                    ensure!(meta.nlink() == 1, "Unexpected cache hard link");
+                    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
                 }
             }
-            wiped = true;
-        };
+            Err(e) => return Err(e.into()),
+        }
+        let mut conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        conn.busy_timeout(Duration::from_millis(250))?;
+        if let Some(key) = key {
+            let encoded: String = key.iter().map(|b| format!("{b:02x}")).collect();
+            conn.pragma_update(None, "key", format!("x'{encoded}'"))
+                .map_err(|_| anyhow::anyhow!("Cache key rejected"))?;
+            conn.query_row("PRAGMA cipher_version", [], |row| row.get::<_, String>(0))
+                .context("SQLCipher unavailable")?;
+        }
+        let existing: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if existing != 0 && existing != version {
+            return Err(Rebuild("schema").into());
+        }
         if existing == 0 {
             conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;")?;
         }
@@ -180,7 +258,9 @@ impl Database {
         let pages = limit / page_size;
         let actual: u64 =
             conn.query_row(&format!("PRAGMA max_page_count={pages}"), [], |r| r.get(0))?;
-        ensure!(actual <= pages, "Cache exceeds page budget");
+        if actual > pages {
+            return Err(Rebuild("over budget").into());
+        }
         if existing == 0 {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute_batch(schema)?;
@@ -191,12 +271,23 @@ impl Database {
             conn,
             limit,
             page_size,
+            path: path.to_owned(),
         };
         log::debug!(
             "cache opened kind={kind:?} used_bytes={} limit_bytes={limit}",
             db.used()?
         );
         Ok(db)
+    }
+
+    /// Close and delete a copy found damaged while in use. The next open
+    /// starts empty instead of failing on the same pages every launch.
+    pub fn discard(self) {
+        let Self { conn, path, .. } = self;
+        drop(conn);
+        if remove(&path).is_err() {
+            log::warn!("Could not remove damaged cache");
+        }
     }
     pub fn used(&self) -> Result<u64> {
         Self::usage(&self.conn, self.page_size)
