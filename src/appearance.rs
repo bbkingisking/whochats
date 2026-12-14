@@ -25,12 +25,28 @@ pub const PALETTE: Palette = Palette {
 
 pub(crate) fn init(cx: &mut gpui_kit::App) {
     use gpui_kit::{
-        component::{Theme, ThemeMode},
+        component::{Theme, ThemeMode, ThemeRegistry},
         rgb, rgba,
     };
     let colors = PALETTE;
+    // `fonts::init` creates the theme before GPUI Kit's `init`, so GPUI Kit
+    // never fills in its built-in light and dark themes. Install them before
+    // switching mode: switching applies the mode's theme, and the empty one
+    // in its place is a light theme that would switch the mode back.
+    let registry = ThemeRegistry::global(cx);
+    let (light, dark) = (
+        registry.default_light_theme().clone(),
+        registry.default_dark_theme().clone(),
+    );
+    // Their fonts would replace the ones `fonts::init` picked.
+    let fonts = Theme::update(cx, |theme| {
+        theme.light_theme = light;
+        theme.dark_theme = dark;
+        (theme.font_family.clone(), theme.mono_font_family.clone())
+    });
     Theme::change(ThemeMode::Dark, None, cx);
     Theme::update(cx, |theme| {
+        (theme.font_family, theme.mono_font_family) = fonts;
         theme.colors.background = rgb(BG).into();
         theme.colors.foreground = rgb(TEXT).into();
         theme.colors.border = rgb(BORDER).into();
@@ -51,4 +67,28 @@ pub(crate) fn init(cx: &mut gpui_kit::App) {
         theme.colors.scrollbar_thumb = rgb(0x4b4844).into();
         theme.colors.scrollbar_thumb_hover = rgb(0x716e61).into();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::component::Theme;
+
+    // `fonts::init` creates the theme before GPUI Kit's `init`. Without the
+    // built-in themes installed, the switch to dark flipped back to light,
+    // and widgets whochats doesn't colour itself drew dark text on its dark
+    // background (ghost buttons use `secondary_foreground`).
+    #[gpui_kit::test]
+    fn widgets_get_dark_theme_colors(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            crate::fonts::init(cx).unwrap();
+            gpui_kit::init(cx);
+            super::init(cx);
+            let theme = Theme::global(cx);
+            assert!(theme.mode.is_dark());
+            for color in [theme.secondary_foreground, theme.button_foreground] {
+                assert!(color.l > 0.8, "light text expected, got {color:?}");
+            }
+            assert!(theme.secondary.l < 0.3);
+        });
+    }
 }

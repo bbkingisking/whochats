@@ -13,7 +13,7 @@ mod stickers;
 mod window;
 use gpui_kit::{
     component::{
-        Disableable, ElementExt, Sizable,
+        Disableable, ElementExt, Icon, Selectable, Sizable,
         alert::Alert,
         attachment::{
             Attachment, AttachmentContent, AttachmentDescription, AttachmentMedia,
@@ -232,7 +232,8 @@ impl ChatWindow {
         });
         let contact_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search contacts…"));
-        let find_input = cx.new(|cx| InputState::new(window, cx).placeholder("Find text…"));
+        let find_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Find in loaded messages"));
         let find_events =
             cx.subscribe_in(&find_input, window, |this, _, event: &InputEvent, _, cx| {
                 if let InputEvent::Change = event {
@@ -1443,10 +1444,22 @@ impl ChatWindow {
                     .child(
                         Button::new("open-find")
                             .ghost()
-                            .label("Find")
-                            .tooltip("Find in loaded messages · Ctrl/Cmd+F")
+                            .icon(
+                                Icon::new(gpui_kit::assets::IconName::Search)
+                                    .text_color(rgb(MUTED)),
+                            )
+                            .selected(self.find.open)
+                            .tooltip(if cfg!(target_os = "macos") {
+                                "Find in loaded messages (⌘F)"
+                            } else {
+                                "Find in loaded messages (Ctrl+F)"
+                            })
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_find(&OpenFind, window, cx)
+                                if this.find.open {
+                                    this.close_find(&CloseFind, window, cx)
+                                } else {
+                                    this.open_find(&OpenFind, window, cx)
+                                }
                             })),
                     ),
             )

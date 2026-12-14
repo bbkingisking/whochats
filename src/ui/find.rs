@@ -212,52 +212,24 @@ impl ChatWindow {
             }))
             .px_6()
             .py_2()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child("Loaded message text")
+            .border_b_1()
+            .border_color(rgb(BORDER))
             .child(
-                div()
-                    .flex_1()
-                    .min_w(px(100.))
-                    .child(Input::new(&self.find_input)),
-            )
-            .child(format!(
-                "{} / {}",
-                if self.find.hits.is_empty() {
-                    0
-                } else {
-                    self.find.current + 1
-                },
-                self.find.hits.len()
-            ))
-            .child(
-                Button::new("find-previous")
-                    .ghost()
-                    .label("Previous")
-                    .disabled(self.find.hits.is_empty())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.find.step(true);
-                        this.reveal_find(cx);
-                    })),
-            )
-            .child(
-                Button::new("find-next")
-                    .ghost()
-                    .label("Next")
-                    .disabled(self.find.hits.is_empty())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.find.step(false);
-                        this.reveal_find(cx);
-                    })),
-            )
-            .child(
-                Button::new("find-close")
-                    .ghost()
-                    .label("Close · Escape")
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.close_find(&CloseFind, window, cx)),
+                Input::new(&self.find_input)
+                    .small()
+                    .prefix(Icon::new(gpui_kit::assets::IconName::Search).text_color(rgb(MUTED)))
+                    .suffix(
+                        div()
+                            .text_xs()
+                            .whitespace_nowrap()
+                            .text_color(rgb(MUTED))
+                            .when(!self.find.query.is_empty(), |count| {
+                                count.child(if self.find.hits.is_empty() {
+                                    "No matches".to_string()
+                                } else {
+                                    format!("{} of {}", self.find.current + 1, self.find.hits.len())
+                                })
+                            }),
                     ),
             )
             .into_any_element()
