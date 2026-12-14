@@ -13,10 +13,13 @@ impl ChatWindow {
         let owner = cx.entity().downgrade();
         let account = self.view.account.as_ref().map(|account| account.id.clone());
         let thread = self.view.selected.clone();
+        let geometry = quote_navigation::RowGeometry::row(&self.row_geometry, id.clone());
         div()
             .id(SharedString::from(format!("message-actions-{id}")))
+            .relative()
             .w_full()
             .min_w_0()
+            .child(geometry)
             .when(selected, |row| row.bg(rgb(self.colors.selected_message)))
             .when(self.quote_navigation.is_highlighted(&id), |row| {
                 row.bg(rgb(self.colors.selected_message))

@@ -39,16 +39,12 @@ ksni = { version = "0.3.6", features = ["blocking"] }
 resvg = { version = "0.46", default-features = false }
 
 [patch.crates-io]
-# GPUI Kit v0.13.0: base enforces the composer's UTF-8 byte limit. Component
-# exposes full row visibility for quote jumps. Remove assets with component
-# once upstream supports those jumps. See the fork's root Cargo.toml on
-# fix/input-byte-limit for removal checks (added after this source pin).
-gpui-kit-assets = { git = "https://github.com/bbkingisking/gpui-kit", rev = "c130e9c673b3a4ffa859679d9d9f9976b2985ae1" }
-gpui-component = { git = "https://github.com/bbkingisking/gpui-kit", rev = "c130e9c673b3a4ffa859679d9d9f9976b2985ae1" }
+# GPUI Kit v0.13.0 base: the composer's hard UTF-8 byte limit (with_max_bytes).
 gpui-base = { git = "https://github.com/bbkingisking/gpui-kit", rev = "c130e9c673b3a4ffa859679d9d9f9976b2985ae1" }
+# gpui-pre 0.3.16 with two fixes: hover styles that follow content moving under
+# a still pointer (gpui), and fallback fonts without a Latin `m`, such as color
+# emoji, kept usable on Linux (wgpu). gpui-pre-linux needs no patch.
 gpui-pre = { git = "https://github.com/bbkingisking/gpui-pre", rev = "44c63a31658e7e0999edeb0132c2340c32eab85b" }
-# Match rockchat's 0.3.16 patches, including Wayland and font fallback fixes.
-gpui-pre-linux = { git = "https://github.com/bbkingisking/gpui-pre", rev = "c1188638d07d15d9742cd671fe9a71477a2c94b3" }
 gpui-pre-wgpu = { git = "https://github.com/bbkingisking/gpui-pre", rev = "c1188638d07d15d9742cd671fe9a71477a2c94b3" }
 
 [dev-dependencies]

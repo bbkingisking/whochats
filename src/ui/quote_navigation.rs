@@ -55,6 +55,65 @@ impl Navigation {
     }
 }
 
+/// Where message rows and the history viewport were last painted. Each
+/// viewport prepaint starts a frame; rows painted before it are stale. This
+/// keeps quote jumps from scrolling a fully visible original without asking
+/// the scroller for its private list state.
+#[derive(Default)]
+pub(super) struct RowGeometry {
+    frame: u64,
+    viewport: Option<Bounds<Pixels>>,
+    rows: HashMap<String, (u64, Bounds<Pixels>)>,
+}
+
+pub(super) type SharedGeometry = std::rc::Rc<std::cell::RefCell<RowGeometry>>;
+
+impl RowGeometry {
+    /// Record the viewport; it must be prepainted before the rows.
+    pub(super) fn viewport(geometry: &SharedGeometry) -> impl IntoElement {
+        let geometry = geometry.clone();
+        canvas(
+            move |bounds, _, _| {
+                let mut geometry = geometry.borrow_mut();
+                geometry.frame += 1;
+                geometry.viewport = Some(bounds);
+                let frame = geometry.frame;
+                geometry
+                    .rows
+                    .retain(|_, (painted, _)| *painted + 1 >= frame);
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full()
+    }
+
+    pub(super) fn row(geometry: &SharedGeometry, id: String) -> impl IntoElement {
+        let geometry = geometry.clone();
+        canvas(
+            move |bounds, _, _| {
+                let mut geometry = geometry.borrow_mut();
+                let frame = geometry.frame;
+                geometry.rows.insert(id, (frame, bounds));
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full()
+    }
+
+    /// None when the row was not painted in the latest frame.
+    pub(super) fn is_fully_visible(&self, id: &str) -> Option<bool> {
+        let viewport = self.viewport?;
+        let (frame, bounds) = self.rows.get(id)?;
+        (*frame == self.frame).then(|| {
+            viewport.size.height > px(0.)
+                && bounds.top() >= viewport.top()
+                && bounds.bottom() <= viewport.bottom()
+        })
+    }
+}
+
 enum Resolution<'a> {
     Found(&'a Message),
     Unavailable,
@@ -265,11 +324,11 @@ impl ChatWindow {
                     .iter()
                     .position(|row| matches!(row, Row::Message(message) if message.id == id))
                 {
-                    self.scroller.update(cx, |scroller, cx| {
-                        if scroller.is_item_fully_visible(index) != Some(true) {
+                    if self.row_geometry.borrow().is_fully_visible(&id) != Some(true) {
+                        self.scroller.update(cx, |scroller, cx| {
                             scroller.scroll_to_item(index, cx);
-                        }
-                    });
+                        });
+                    }
                     let flash = (id, Instant::now());
                     self.quote_navigation.flash = Some(flash.clone());
                     self.quote_navigation.flash_timer = Some(cx.spawn(async move |this, cx| {

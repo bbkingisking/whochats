@@ -2793,7 +2793,8 @@ dependencies = [
 [[package]]
 name = "gpui-component"
 version = "0.13.0"
-source = "git+https://github.com/bbkingisking/gpui-kit?rev=c130e9c673b3a4ffa859679d9d9f9976b2985ae1#c130e9c673b3a4ffa859679d9d9f9976b2985ae1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e2e4f712c3556b092e2865b46ad21f24f991161420ecdba3ca86ad065c3e9406"
 dependencies = [
  "anyhow",
  "core-text",
@@ -2840,7 +2841,8 @@ dependencies = [
 [[package]]
 name = "gpui-component-macros"
 version = "0.13.0"
-source = "git+https://github.com/bbkingisking/gpui-kit?rev=c130e9c673b3a4ffa859679d9d9f9976b2985ae1#c130e9c673b3a4ffa859679d9d9f9976b2985ae1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "886eb4629450a3c18d212e78fe642bbe2f846f9399b6e0443ec62e7de43b3eb5"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -3215,7 +3217,8 @@ dependencies = [
 [[package]]
 name = "gpui-kit-assets"
 version = "0.13.0"
-source = "git+https://github.com/bbkingisking/gpui-kit?rev=c130e9c673b3a4ffa859679d9d9f9976b2985ae1#c130e9c673b3a4ffa859679d9d9f9976b2985ae1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "74055c3cbad7e5a496ba680d688854d63684bda070af782ebeeba655b3259eb1"
 dependencies = [
  "anyhow",
  "gpui-pre",
@@ -3420,7 +3423,8 @@ dependencies = [
 [[package]]
 name = "gpui-pre-linux"
 version = "0.3.16"
-source = "git+https://github.com/bbkingisking/gpui-pre?rev=c1188638d07d15d9742cd671fe9a71477a2c94b3#c1188638d07d15d9742cd671fe9a71477a2c94b3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "19d6edadbc622a7421c08ba17b2b75a6dcc8a31947f9ec34dca5aeb96ce8d662"
 dependencies = [
  "accesskit 0.25.2",
  "accesskit_unix 0.24.2",

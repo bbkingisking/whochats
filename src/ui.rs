@@ -130,6 +130,7 @@ pub struct ChatWindow {
     scroller: Entity<MessageScrollerState>,
     new_messages: activity::NewMessages,
     quote_navigation: quote_navigation::Navigation,
+    row_geometry: quote_navigation::SharedGeometry,
     quote_focus: FocusHandle,
     quote_return_focus: Option<FocusHandle>,
     _scroll_events: Subscription,
@@ -384,6 +385,7 @@ impl ChatWindow {
             scroller,
             new_messages: activity::NewMessages::default(),
             quote_navigation: quote_navigation::Navigation::default(),
+            row_geometry: Default::default(),
             quote_focus: root_focus,
             quote_return_focus: None,
             _scroll_events: scroll_events,
@@ -1388,7 +1390,7 @@ impl ChatWindow {
             "Jump to present".into()
         };
         let history = if ready {
-            MessageScroller::new("history", self.scroller.clone(), {
+            let history = MessageScroller::new("history", self.scroller.clone(), {
                 let view = cx.entity().downgrade();
                 move |index, _, cx| {
                     view.update(cx, |this, cx| match rows.get(index) {
@@ -1422,8 +1424,17 @@ impl ChatWindow {
             .with_jump_button_renderer(move |button| button.label(jump_label.clone()))
             .with_row_style(StyleRefinement::default().pb(px(0.)).px(px(0.)))
             .flex_1()
-            .min_h_0()
-            .into_any_element()
+            .min_h_0();
+            // The viewport recorder comes first so it prepaints before rows.
+            div()
+                .relative()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .child(quote_navigation::RowGeometry::viewport(&self.row_geometry))
+                .child(history)
+                .into_any_element()
         } else {
             div()
                 .flex_1()
