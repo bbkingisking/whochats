@@ -23,12 +23,29 @@ enum Panel {
         collection: String,
     },
 }
+// Keep one GPUI representation per decoded allocation across message aliases.
+#[derive(Clone)]
+struct PixelRef(Arc<whochats::stickers::Pixels>);
+impl PartialEq for PixelRef {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for PixelRef {}
+impl std::hash::Hash for PixelRef {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::ptr::hash(Arc::as_ptr(&self.0), state)
+    }
+}
+enum Visual {
+    Still(Arc<RenderImage>),
+    Animation(Arc<StickerAnimation>),
+}
 #[derive(Default)]
 pub(super) struct StickerUi {
     panel: Panel,
     scroll: UniformListScrollHandle,
-    pub(super) rendered: HashMap<ImageKey, Arc<RenderImage>>,
-    animations: HashMap<ImageKey, Arc<StickerAnimation>>,
+    visuals: HashMap<PixelRef, Visual>,
     requested: Mutex<HashSet<ImageKey>>,
     hovered: Option<(whochats::stickers::StickerSource, Instant)>,
     pub(super) pane_bounds: Option<Bounds<Pixels>>,
@@ -76,42 +93,51 @@ impl StickerUi {
         self.hovered = None;
     }
     pub fn update_images(&mut self, snapshot: &Snapshot) {
-        self.rendered
-            .retain(|key, _| snapshot.sticker_images.contains_key(key));
-        self.animations
-            .retain(|key, _| snapshot.sticker_images.contains_key(key));
         if let Ok(mut requested) = self.requested.lock() {
             requested.retain(|key| snapshot.sticker_images.contains_key(key));
         }
-        for (key, image) in snapshot.sticker_images.iter() {
-            if let ImageLoad::Ready(image) = image {
+        let mut current = HashSet::new();
+        for load in snapshot.sticker_images.values() {
+            let ImageLoad::Ready(image) = load else {
+                continue;
+            };
+            let source = PixelRef(image.pixels.clone());
+            current.insert(source.clone());
+            self.visuals.entry(source).or_insert_with(|| {
                 if image.frames.len() > 1 {
-                    self.animations.entry(key.clone()).or_insert_with(|| {
-                        Arc::new(StickerAnimation {
-                            timeline: whochats::animation::Timeline::new(
-                                image
-                                    .frames
-                                    .iter()
-                                    .map(|frame| Duration::from(frame.delay())),
-                            ),
-                            frames: image
+                    Visual::Animation(Arc::new(StickerAnimation {
+                        timeline: whochats::animation::Timeline::new(
+                            image
                                 .frames
                                 .iter()
-                                .map(|frame| Arc::new(RenderImage::new(vec![frame.clone()])))
-                                .collect(),
-                            started: Instant::now(),
-                        })
-                    });
+                                .map(|frame| Duration::from(frame.delay(0))),
+                        ),
+                        frames: image.frames.clone(),
+                        started: Instant::now(),
+                    }))
                 } else {
-                    self.rendered
-                        .entry(key.clone())
-                        .or_insert_with(|| Arc::new(RenderImage::new(image.frames.clone())));
+                    Visual::Still(image.frames[0].clone())
                 }
-            }
+            });
         }
+        self.visuals.retain(|source, _| current.contains(source));
     }
 }
 impl ChatWindow {
+    fn visual(&self, key: &ImageKey) -> Option<&Visual> {
+        let ImageLoad::Ready(image) = self.view.sticker_images.get(key)? else {
+            return None;
+        };
+        image.touch();
+        self.stickers.visuals.get(&PixelRef(image.pixels.clone()))
+    }
+    pub(super) fn rendered_still(&self, key: &ImageKey) -> Option<Arc<RenderImage>> {
+        match self.visual(key)? {
+            Visual::Still(image) => Some(image.clone()),
+            Visual::Animation(animation) => Some(animation.frames[0].clone()),
+        }
+    }
+
     pub(super) fn image_key(&self, target: ImageTarget, animated: bool) -> Option<ImageKey> {
         Some(ImageKey {
             account: self.view.account.as_ref()?.id.clone(),
@@ -142,22 +168,9 @@ impl ChatWindow {
         edge: f32,
         started: Option<Instant>,
     ) -> AnyElement {
-        // A decoded animation also supplies its still tile without another load.
-        if !key.animated
-            && let Some(animation) = self.stickers.animations.get(&ImageKey {
-                animated: true,
-                ..key.clone()
-            })
-        {
-            return img(animation.frames[0].clone())
-                .w(px(edge))
-                .max_w_full()
-                .h(px(edge))
-                .object_fit(ObjectFit::Contain)
-                .into_any_element();
-        }
         self.request_sticker_image(key);
-        if let Some(animation) = self.stickers.animations.get(key) {
+        let visual = self.visual(key);
+        if let Some(Visual::Animation(animation)) = visual {
             AnimatedSticker {
                 animation: animation.clone(),
                 id: SharedString::from(format!("sticker-image-{key:?}")),
@@ -165,7 +178,7 @@ impl ChatWindow {
                 started: started.map_or(animation.started, |start| start.max(animation.started)),
             }
             .into_any_element()
-        } else if let Some(image) = self.stickers.rendered.get(key) {
+        } else if let Some(Visual::Still(image)) = visual {
             img(image.clone())
                 .id(SharedString::from(format!("sticker-image-{key:?}")))
                 .w(px(edge))
@@ -174,7 +187,7 @@ impl ChatWindow {
                 .object_fit(ObjectFit::Contain)
                 .into_any_element()
         } else if key.animated
-            && let Some(image) = self.stickers.rendered.get(&ImageKey {
+            && let Some(image) = self.rendered_still(&ImageKey {
                 animated: false,
                 ..key.clone()
             })
@@ -535,10 +548,13 @@ impl ChatWindow {
                             && (matches!(
                                 self.view.sticker_images.get(&key),
                                 Some(ImageLoad::Ready(_))
-                            ) || self.stickers.animations.contains_key(&ImageKey {
-                                animated: true,
-                                ..key.clone()
-                            }));
+                            ) || matches!(
+                                self.view.sticker_images.get(&ImageKey {
+                                    animated: true,
+                                    ..key.clone()
+                                }),
+                                Some(ImageLoad::Ready(_))
+                            ));
                         self.sticker_visual_started(&key, 68., hovered)
                     })
                     .unwrap_or_else(|| div().into_any_element());
@@ -597,7 +613,7 @@ impl ChatWindow {
             }))
     }
     pub(super) fn pending_sticker(&self, draft: &StickerDraft) -> AnyElement {
-        match self.image_key(ImageTarget::Sticker(draft.source.clone()), true) {
+        match self.image_key(ImageTarget::ConversationSticker(draft.source.clone()), true) {
             Some(key) => self.sticker_visual(&key, 160.),
             None => div().child(draft.label.clone()).into_any_element(),
         }
@@ -617,7 +633,7 @@ impl ChatWindow {
             })
             .and_then(|send| send.content.sticker())
             .cloned()
-            .map(ImageTarget::Sticker)
+            .map(ImageTarget::ConversationSticker)
             .unwrap_or_else(|| ImageTarget::Message(message.id.clone()));
         let Some(key) = self.image_key(target, true) else {
             return self.message_shell(message, div().text_sm().child(message.display_body()));
@@ -677,6 +693,138 @@ mod tests {
     use gpui_kit::component::Root;
     use std::{cell::RefCell, rc::Rc, sync::mpsc};
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "run alone to measure process RSS with synthetic media"]
+    fn media_residency() {
+        use whochats::stickers::{Pixels as MediaPixels, StickerSource};
+        fn sample(stage: &str, view: &Snapshot, ui: &StickerUi) {
+            let stats = std::fs::read_to_string("/proc/self/smaps_rollup").unwrap();
+            let kib = |name: &str| {
+                stats
+                    .lines()
+                    .find(|line| line.starts_with(name))
+                    .unwrap()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap()
+            };
+            let bytes: usize = ui.visuals.keys().map(|p| p.0.bytes).sum();
+            eprintln!(
+                "media RSS {stage} rss_kib={} pss_kib={} anon_kib={} pixels_kib={} entries={}",
+                kib("Rss:"),
+                kib("Pss:"),
+                kib("Anonymous:"),
+                bytes / 1024,
+                view.sticker_images.len()
+            );
+        }
+        fn insert(
+            view: &mut Snapshot,
+            target: ImageTarget,
+            animated: bool,
+            w: u32,
+            h: u32,
+            count: usize,
+        ) {
+            let frames = (0..count)
+                .map(|i| {
+                    let data = vec![1 + i as u8; (w * h * 4) as usize];
+                    image::Frame::new(image::RgbaImage::from_raw(w, h, data).unwrap())
+                })
+                .collect();
+            let pixels = MediaPixels::from_frames(frames, false);
+            Arc::make_mut(&mut view.sticker_images).insert(
+                ImageKey {
+                    account: "probe".into(),
+                    target,
+                    animated,
+                },
+                ImageLoad::Ready(Arc::new(pixels).into()),
+            );
+        }
+        let mut ui = StickerUi::default();
+        let mut view = Snapshot::default();
+        sample("idle", &view, &ui);
+        for id in 0..4 {
+            insert(
+                &mut view,
+                ImageTarget::Avatar(id.to_string()),
+                false,
+                96,
+                96,
+                1,
+            );
+            insert(
+                &mut view,
+                ImageTarget::Message(id.to_string()),
+                true,
+                192,
+                192,
+                64,
+            );
+        }
+        ui.update_images(&view);
+        sample("conversation", &view, &ui);
+        let sticker = |id: usize| {
+            ImageTarget::Sticker(StickerSource::Saved {
+                sticker_id: id.to_string(),
+            })
+        };
+        ui.panel = Panel::Open {
+            collection: "saved".into(),
+        };
+        for id in 0..156 {
+            insert(&mut view, sticker(id), false, 112, 100, 1);
+        }
+        ui.update_images(&view);
+        sample("tiles", &view, &ui);
+        for id in 0..3 {
+            insert(&mut view, sticker(id), true, 192, 192, 64);
+        }
+        ui.update_images(&view);
+        sample("previews", &view, &ui);
+        ui.close();
+        sample("closed", &view, &ui);
+        Arc::make_mut(&mut view.sticker_images).clear();
+        ui.update_images(&view);
+        assert!(ui.visuals.is_empty());
+        sample("cleared", &view, &ui);
+    }
+
+    #[test]
+    fn aliases_share_rendered_animation_until_last_eviction() {
+        let mut ui = StickerUi::default();
+        let mut view = Snapshot::default();
+        let pixels = Arc::new(whochats::stickers::Pixels::from_frames(
+            vec![image::Frame::new(image::RgbaImage::new(2, 2)); 2],
+            false,
+        ));
+        for i in 0..3 {
+            Arc::make_mut(&mut view.sticker_images).insert(
+                ImageKey {
+                    account: "test".into(),
+                    target: ImageTarget::Message(i.to_string()),
+                    animated: true,
+                },
+                ImageLoad::Ready(pixels.clone().into()),
+            );
+        }
+        ui.update_images(&view);
+        assert_eq!(ui.visuals.len(), 1);
+        let Some(Visual::Animation(animation)) = ui.visuals.values().next() else {
+            panic!("missing animation")
+        };
+        assert_eq!(animation.frames.len(), pixels.frames.len());
+        for (frame, source) in animation.frames.iter().zip(&pixels.frames) {
+            assert!(Arc::ptr_eq(frame, source));
+        }
+        Arc::make_mut(&mut view.sticker_images).clear();
+        ui.update_images(&view);
+        assert!(ui.visuals.is_empty());
+    }
     #[gpui::test]
     fn picker_is_anchored_dismisses_outside_and_loads_animation_only_on_hover(
         cx: &mut TestAppContext,
@@ -741,11 +889,13 @@ mod tests {
                 };
                 chat.view.sticker_images = Arc::new(HashMap::from([(
                     still,
-                    ImageLoad::Ready(Arc::new(whochats::stickers::Pixels {
-                        frames: vec![image::Frame::new(image::RgbaImage::new(16, 16))],
-                        bytes: 1024,
-                        still_only: false,
-                    })),
+                    ImageLoad::Ready(
+                        Arc::new(whochats::stickers::Pixels::from_frames(
+                            vec![image::Frame::new(image::RgbaImage::new(16, 16))],
+                            false,
+                        ))
+                        .into(),
+                    ),
                 )]));
                 chat.stickers.update_images(&chat.view);
                 chat

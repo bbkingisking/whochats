@@ -82,7 +82,7 @@ impl ChatWindow {
             .image_key(ImageTarget::LinkThumbnail(message.id.clone()), false)
             .and_then(|key| {
                 self.request_sticker_image(&key);
-                self.stickers.rendered.get(&key).cloned()
+                self.rendered_still(&key)
             });
         self.message_row_with_thumbnail(message, self.colors, thumbnail, cx)
     }
@@ -98,7 +98,7 @@ impl ChatWindow {
             self.view.sticker_images.get(&key),
             Some(ImageLoad::Failed(_))
         );
-        let image = self.stickers.rendered.get(&key).cloned();
+        let image = self.rendered_still(&key);
         let status = if failed {
             AttachmentStatus::Failed
         } else if image.is_some() {
@@ -164,9 +164,9 @@ impl ChatWindow {
             self.view.sticker_images.get(&key),
             Some(ImageLoad::Failed(_))
         );
-        let image = self.stickers.rendered.get(&key).cloned();
+        let image = self.rendered_still(&key);
         let dimensions = match self.view.sticker_images.get(&key) {
-            Some(ImageLoad::Ready(p)) => p.frames[0].buffer().dimensions(),
+            Some(ImageLoad::Ready(p)) => p.dimensions(),
             _ => (240, 160),
         };
         let scale = (280. / dimensions.0 as f32)
@@ -244,8 +244,10 @@ impl ChatWindow {
             return;
         }
         match self.view.sticker_images.get(&key) {
-            Some(ImageLoad::Ready(pixels)) => {
-                let image = std::sync::Arc::new(RenderImage::new(pixels.frames.clone()));
+            Some(ImageLoad::Ready(_)) => {
+                let Some(image) = self.rendered_still(&key) else {
+                    return;
+                };
                 self.pending_photo = None;
                 let owner = cx.entity().downgrade();
                 let save_key = key.clone();

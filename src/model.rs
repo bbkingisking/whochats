@@ -263,19 +263,50 @@ pub struct Page<T> {
     pub next_cursor: Option<String>,
 }
 
-/// The backend returns newest-first pages; display oldest-first and deduplicate
-/// overlapping pages without assuming WeChat message IDs are sortable numbers.
-pub fn merge_messages(current: &[Message], newest_first: Vec<Message>) -> Vec<Message> {
-    let mut result = current.to_vec();
-    for message in newest_first {
-        if let Some(old) = result.iter_mut().find(|old| old.id == message.id) {
-            *old = message;
-        } else {
-            result.push(message);
-        }
+/// Catalog pagination retains a list of IDs. A resource can disappear
+/// between pages, even though its position in that list is still occupied.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogPage<T> {
+    pub items: Vec<CatalogItem<T>>,
+    pub next_cursor: Option<String>,
+    pub as_of_event_cursor: Option<String>,
+    pub view_expires_at: Option<i64>,
+    pub source_generation: Option<String>,
+    pub coverage: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum CatalogItem<T> {
+    Removed {
+        id: String,
+        #[serde(deserialize_with = "deleted_marker")]
+        deleted: bool,
+        version: String,
+    },
+    Resource(T),
+}
+
+fn deleted_marker<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    if bool::deserialize(deserializer)? {
+        Ok(true)
+    } else {
+        Err(serde::de::Error::custom("resource is not deleted"))
     }
-    result.sort_by(|a, b| a.created_at.cmp(&b.created_at));
-    result
+}
+
+impl<T> CatalogPage<T> {
+    pub fn partial(&self) -> bool {
+        self.coverage.as_ref().and_then(|c| c["partial"].as_bool()) == Some(true)
+    }
+}
+
+/// A point lookup updates fields, never the position of a message.
+pub fn update_message(current: &mut [Message], message: Message) {
+    if let Some(old) = current.iter_mut().find(|old| old.id == message.id) {
+        *old = message;
+    }
 }
 
 pub fn send_outcome(value: &Value) -> Option<&str> {
@@ -344,18 +375,11 @@ mod tests {
         }
     }
     #[test]
-    fn overlapping_pages_update_recalls_and_keep_chronological_order() {
-        let old = vec![message("b", "2026-12-01T10:01:00Z", "old")];
-        let merged = merge_messages(
-            &old,
-            vec![
-                message("b", "2026-12-01T10:01:00Z", "recalled"),
-                message("a", "2026-12-01T10:00:00Z", "first"),
-            ],
-        );
-        assert_eq!(merged.len(), 2);
-        assert_eq!(merged[0].id, "a");
-        assert_eq!(merged[1].body, "recalled");
+    fn point_update_keeps_position() {
+        let mut old = vec![message("b", "", "old"), message("a", "", "first")];
+        update_message(&mut old, message("b", "", "recalled"));
+        assert_eq!(old[0].body, "recalled");
+        assert_eq!(old[1].id, "a");
     }
     #[test]
     fn quote_contract_uses_embedded_text_and_never_resurrects_recalled_content() {

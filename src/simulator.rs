@@ -305,6 +305,20 @@ impl Engine {
 }
 
 #[cfg(test)]
+impl Engine {
+    pub(crate) fn inbound_preview(&self, peer: &str, body: String) {
+        let control = &self.preview.as_ref().unwrap().control;
+        Backend::discard(
+            control
+                .request(reqwest::Method::POST, &["control"])
+                .unwrap()
+                .json(&json!({"op":"inbound","account":"preview","peer":peer,"body":body})),
+        )
+        .unwrap();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

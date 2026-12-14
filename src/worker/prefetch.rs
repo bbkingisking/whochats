@@ -3,7 +3,7 @@ use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const QUEUE: usize = 16;
-const PAGES: usize = 3;
+
 struct Job {
     thread: String,
     account: String,
@@ -92,7 +92,7 @@ impl Prefetch {
                                 animated: false,
                             };
                             if let Ok(pixels) = stickers::prefetch_thumbnail(&job.backend, &key) {
-                                images.push((key, Arc::new(pixels)));
+                                images.push((key, pixels));
                             }
                         }
                     }
@@ -113,60 +113,22 @@ impl Prefetch {
     }
 }
 fn fetch(job: &Job) -> Option<CachedHistory> {
-    log::debug!("Background conversation prefetch started");
-    let mut messages = Vec::new();
-    let mut cursor = None;
-    for _ in 0..PAGES {
-        if job.cancelled.load(Ordering::Acquire) {
-            return None;
-        }
-        let page: Page<Message> = job
-            .backend
-            .catalog(
-                &job.account,
-                "messages",
-                Some(&job.thread),
-                CatalogQuery {
-                    limit: Some(50),
-                    cursor,
-                },
-            )
-            .ok()?;
-        cursor = page.next_cursor;
-        messages = merge_messages(&messages, page.items);
-        let overlap = job.cached.as_ref().is_some_and(|cached| {
-            messages
-                .iter()
-                .any(|message| cached.messages.iter().any(|old| old.id == message.id))
-        });
-        if job
-            .cached
-            .as_ref()
-            .is_none_or(|cached| cached.messages.is_empty())
-            || overlap
-        {
-            if let Some(cached) = &job.cached
-                && overlap
-            {
-                messages = merge_messages(&cached.messages, messages);
-                cursor = cached.cursor.clone();
-            }
-            log::debug!(
-                "Background conversation prefetch loaded {} messages",
-                messages.len()
-            );
-            return Some(CachedHistory {
-                thread: job.thread.clone(),
-                messages: Arc::new(messages),
-                cursor,
-            });
-        }
-        // No overlap is not proof of continuity, even at the end of pagination.
-        if cursor.is_none() {
-            break;
+    let cached = job.cached.as_ref();
+    match history::read(
+        &job.backend,
+        &job.account,
+        &job.thread,
+        cached.map_or(&[], |h| h.messages.as_slice()),
+        cached.and_then(|h| h.cursor.as_deref()),
+        history::Read::Prefetch,
+        || job.cancelled.load(Ordering::Acquire),
+    ) {
+        Ok(result) => result,
+        Err(error) => {
+            log::debug!("prefetch failed ({})", error.kind());
+            None
         }
     }
-    None
 }
 impl Worker {
     pub(super) fn observe_prefetch(&mut self, events: &[Value]) {
@@ -215,27 +177,12 @@ impl Worker {
                 && self.view.selected.as_deref() != Some(&finished.job.thread)
             {
                 if let Some(history) = finished.history {
+                    self.dirty.remove(&history.thread);
                     self.history.retain(|h| h.thread != history.thread);
                     self.history.push_back(history);
                     self.trim_history();
                     for (key, pixels) in finished.images {
-                        // Foreground requests own Loading/Ready entries.
-                        if !self.view.sticker_images.contains_key(&key)
-                            && self.view.sticker_images.len() < 128
-                            && self
-                                .view
-                                .sticker_images
-                                .values()
-                                .filter_map(|image| match image {
-                                    ImageLoad::Ready(pixels) => Some(pixels.bytes),
-                                    _ => None,
-                                })
-                                .sum::<usize>()
-                                + pixels.bytes
-                                <= 96 * 1024 * 1024
-                        {
-                            self.sticker_image_finished(key, Ok(pixels));
-                        }
+                        self.admit_thumbnail(key, pixels);
                     }
                 }
             }
@@ -311,14 +258,16 @@ mod tests {
             cursor: None,
             events: None,
             media: None,
-            image_order: VecDeque::new(),
             initialized: false,
             automatic_login_started: false,
             history: VecDeque::new(),
-            refresh_selected: false,
+            acks: ack::Acks::start(mpsc::sync_channel(1).0).unwrap(),
+            reader: None,
+            dirty: Default::default(),
             notification_events: notifications::Events::default(),
             prefetch: Prefetch::default(),
-            collection_loader: media::CollectionLoader::default(),
+            selection_due: None,
+            collection_loader: media::CollectionLoader::new(mpsc::sync_channel(1).0),
         }
     }
     fn completed(worker: &mut Worker, cancelled: Arc<AtomicBool>) {
@@ -481,7 +430,7 @@ mod tests {
             cursor: Some("older-cursor".into()),
         };
         assert!(fetch(&job(backend, Some(cached))).is_none());
-        assert_eq!(count.load(Ordering::Acquire), PAGES);
+        assert_eq!(count.load(Ordering::Acquire), history::PREFETCH_PAGES);
     }
     #[test]
     fn cancelled_job_never_reads_backend() {

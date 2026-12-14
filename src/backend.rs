@@ -63,6 +63,8 @@ pub struct Backend {
     background: bool,
 }
 struct Connection {
+    #[cfg(all(feature = "simulator", test))]
+    requests: std::sync::atomic::AtomicUsize,
     client: Client,
     endpoint: url::Url,
     token: String,
@@ -71,6 +73,8 @@ struct Connection {
 }
 impl Connection {
     fn request(&self, method: Method, parts: &[&str]) -> RequestBuilder {
+        #[cfg(all(feature = "simulator", test))]
+        self.requests.fetch_add(1, Ordering::Relaxed);
         let mut url = self.endpoint.clone();
         url.path_segments_mut()
             .expect("HTTP base URL")
@@ -81,7 +85,7 @@ impl Connection {
 }
 impl Engine {
     pub fn open(path: &Path) -> Result<Self> {
-        log::debug!("Opening embedded backend");
+        let started = Instant::now();
         let runtime = Self::runtime()?;
         let hub = runtime.block_on(wechat_hub::start(wechat_hub::Options::new(path)))?;
         let backend =
@@ -96,7 +100,10 @@ impl Engine {
                     return Err(error);
                 }
             };
-        log::debug!("Embedded backend ready");
+        log::debug!(
+            "Embedded backend ready elapsed_us={}",
+            started.elapsed().as_micros()
+        );
         Ok(Self {
             runtime,
             hub: Some(hub),
@@ -211,6 +218,8 @@ impl Backend {
             stub: None,
             background: false,
             connection: Arc::new(Connection {
+                #[cfg(all(feature = "simulator", test))]
+                requests: Default::default(),
                 client,
                 endpoint: url::Url::parse(&format!("http://{address}/"))
                     .expect("socket address URL"),
@@ -240,6 +249,11 @@ impl Backend {
         }
         Ok(bytes)
     }
+    #[cfg(all(feature = "simulator", test))]
+    pub(crate) fn request_count(&self) -> usize {
+        self.connection.requests.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn cache_namespace(&self) -> &str {
         &self.connection.server_id
     }
@@ -362,11 +376,26 @@ impl Backend {
             ("messages", None) => vec!["messages"],
             _ => return Err(Error::InvalidCatalog),
         };
-        Self::json(self.account(Method::GET, account, &path)?.query(&query))
+        let started = Instant::now();
+        let result = Self::json(self.account(Method::GET, account, &path)?.query(&query));
+        log::debug!(
+            "catalog kind={kind} continuation={} ok={} elapsed_us={}",
+            query.cursor.is_some(),
+            result.is_ok(),
+            started.elapsed().as_micros()
+        );
+        result
     }
     pub fn message<T: DeserializeOwned>(&self, account: &str, id: &str) -> Result<T> {
         test_reply!(self, "message", json!({"account":account,"id":id}));
-        Self::json(self.account(Method::GET, account, &["messages", id])?)
+        let started = Instant::now();
+        let result = Self::json(self.account(Method::GET, account, &["messages", id])?);
+        log::debug!(
+            "message lookup ok={} elapsed_us={}",
+            result.is_ok(),
+            started.elapsed().as_micros()
+        );
+        result
     }
     pub fn events<T: DeserializeOwned>(
         &self,

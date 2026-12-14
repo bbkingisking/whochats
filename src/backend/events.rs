@@ -161,7 +161,21 @@ async fn read(
         .await
         .map_err(reqwest::Error::without_url)?
     {
-        for batch in frames.push(&chunk)?.chunks(100) {
+        let mut events = frames.push(&chunk)?;
+        if events.is_empty() {
+            continue;
+        }
+        // Transport chunk boundaries need not match a burst of related
+        // changes. Bound the wait from the first event, even on a busy stream.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(15);
+        while events.len() < 100 && tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout_at(deadline, response.chunk()).await {
+                Ok(Ok(Some(bytes))) => events.extend(frames.push(&bytes)?),
+                Ok(Err(error)) => return Err(error.without_url().into()),
+                Ok(Ok(None)) | Err(_) => break,
+            }
+        }
+        for batch in events.chunks(100) {
             let (applied, completed) = tokio::sync::oneshot::channel();
             let mut command = Command::BackendEvents {
                 account: account.into(),
@@ -287,6 +301,61 @@ mod tests {
                 .push(&vec![b'a'; 1024 * 1024 + 1])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn related_events_across_http_chunks_are_acknowledged_together() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let backend = Backend::connect(
+            listener.local_addr().unwrap(),
+            "secret".into(),
+            "server".into(),
+        )
+        .unwrap();
+        let (release, released) = std::sync::mpsc::channel();
+        let peer = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&socket);
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut response = String::from(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+            );
+            for cursor in 43..=45 {
+                let data = format!(
+                    "id: {cursor}\ndata: {}\n\n",
+                    json!({"kind":"thread.updated","data":{"threadId":"chat"}})
+                );
+                response.push_str(&format!("{:x}\r\n{}\r\n", data.len(), data));
+            }
+            socket.write_all(response.as_bytes()).unwrap();
+            released.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        let (commands, rx) = std::sync::mpsc::sync_channel(8);
+        let stream = backend
+            .watch("account".into(), Some("42".into()), commands)
+            .unwrap();
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Command::BackendStream { error: None, .. }
+        ));
+        let Command::BackendEvents {
+            events, applied, ..
+        } = rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("expected a batch")
+        };
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[2]["cursor"], "45");
+        applied.send(true).unwrap();
+        drop(stream);
+        release.send(()).unwrap();
+        peer.join().unwrap();
     }
 
     #[test]

@@ -2,6 +2,10 @@
 //! decoded off the UI thread.
 use crate::backend::Backend;
 mod cache;
+mod decoded;
+pub use decoded::CachedImage;
+#[cfg(test)]
+use decoded::decode_for_key;
 pub mod save;
 mod video;
 use anyhow::{Context, Result, bail};
@@ -91,6 +95,7 @@ pub struct Asset {
 pub enum ImageTarget {
     Avatar(String),
     Sticker(StickerSource),
+    ConversationSticker(StickerSource),
     Message(String),
     LinkThumbnail(String),
     VideoThumbnail(String),
@@ -103,14 +108,34 @@ pub struct ImageKey {
     pub animated: bool,
 }
 pub struct Pixels {
-    pub frames: Vec<Frame>,
+    // GPUI owns the decoded buffers. Every snapshot and visual shares
+    // these handles, including the individual frames of timed animations.
+    pub frames: Vec<Arc<gpui_kit::RenderImage>>,
     pub bytes: usize,
     pub still_only: bool,
+}
+impl Pixels {
+    pub fn from_frames(frames: Vec<Frame>, still_only: bool) -> Self {
+        let bytes = frames.iter().map(|frame| frame.buffer().len()).sum();
+        let frames = frames
+            .into_iter()
+            .map(|frame| Arc::new(gpui_kit::RenderImage::new(vec![frame])))
+            .collect();
+        Self {
+            frames,
+            bytes,
+            still_only,
+        }
+    }
+    pub fn dimensions(&self) -> (u32, u32) {
+        let size = self.frames[0].size(0);
+        (size.width.into(), size.height.into())
+    }
 }
 #[derive(Clone)]
 pub enum ImageLoad {
     Loading,
-    Ready(Arc<Pixels>),
+    Ready(CachedImage),
     Failed(String),
 }
 #[derive(Clone, Default)]
@@ -240,7 +265,6 @@ impl Pool {
                                         &stopped,
                                         cache.as_mut(),
                                     )
-                                    .map(Arc::new)
                                     .map_err(|e| e.to_string());
                                     crate::worker::Command::StickerImageFinished {
                                         key: request.key,
@@ -464,7 +488,7 @@ fn load(
     backend: &Backend,
     key: &ImageKey,
     stopped: &std::sync::atomic::AtomicBool,
-) -> Result<Pixels> {
+) -> Result<Arc<Pixels>> {
     load_cached(backend, key, stopped, None)
 }
 fn load_cached(
@@ -472,20 +496,26 @@ fn load_cached(
     key: &ImageKey,
     stopped: &std::sync::atomic::AtomicBool,
     mut cache: Option<&mut cache::Cache>,
-) -> Result<Pixels> {
+) -> Result<Arc<Pixels>> {
     // Avatars can change: read the backend's current copy instead of persisting
     // an unversioned contact ID in the frontend's immutable media cache.
     if let ImageTarget::Avatar(id) = &key.target {
-        return decode_for_key(&backend.avatar(&key.account, id)?, key);
+        return decoded::shared(backend, key, &backend.avatar(&key.account, id)?);
     }
     // Account and message IDs can recur in other stores, especially simulator
     // workspaces. Scope references to the store's persistent identity.
-    let identity = serde_json::to_string(&(backend.cache_namespace(), &key.account, &key.target))?;
+    // A sent sticker and its picker tile share the original, but belong
+    // to separate residency budgets.
+    let target = match &key.target {
+        ImageTarget::ConversationSticker(source) => &ImageTarget::Sticker(source.clone()),
+        target => target,
+    };
+    let identity = serde_json::to_string(&(backend.cache_namespace(), &key.account, target))?;
     if let Some(bytes) = cache
         .as_mut()
         .and_then(|cache| cache.read(&identity).ok().flatten())
     {
-        if let Ok(pixels) = decode_for_key(&bytes, key) {
+        if let Ok(pixels) = decoded::shared(backend, key, &bytes) {
             log::debug!("Image original cache hit (animated={})", key.animated);
             return Ok(pixels);
         }
@@ -493,7 +523,9 @@ fn load_cached(
     log::debug!("Image original cache miss (animated={})", key.animated);
     let asset = match &key.target {
         ImageTarget::Avatar(_) => unreachable!(),
-        ImageTarget::Sticker(source) => sticker_asset(backend, key, source, stopped)?,
+        ImageTarget::Sticker(source) | ImageTarget::ConversationSticker(source) => {
+            sticker_asset(backend, key, source, stopped)?
+        }
         ImageTarget::LinkThumbnail(id) | ImageTarget::VideoThumbnail(id) => {
             message_asset(backend, key, id, "thumbnail", stopped)?
         }
@@ -517,11 +549,15 @@ fn load_cached(
     let cached = cache
         .as_mut()
         .and_then(|cache| cache.read(&asset_identity).ok().flatten());
-    let bytes = match cached {
-        Some(bytes) if decode_for_key(&bytes, key).is_ok() => bytes,
-        _ => backend.media_content(&key.account, &asset.id, preview)?,
+    let (bytes, pixels) = if let Some(bytes) = cached
+        && let Ok(pixels) = decoded::shared(backend, key, &bytes)
+    {
+        (bytes, pixels)
+    } else {
+        let bytes = backend.media_content(&key.account, &asset.id, preview)?;
+        let pixels = decoded::shared(backend, key, &bytes)?;
+        (bytes, pixels)
     };
-    let pixels = decode_for_key(&bytes, key)?;
     if let Some(cache) = cache {
         if let Err(error) = cache
             .write(&identity, &bytes)
@@ -533,7 +569,7 @@ fn load_cached(
     Ok(pixels)
 }
 /// Opportunistically decode an already available thumbnail; never start a download job.
-pub(crate) fn prefetch_thumbnail(backend: &Backend, key: &ImageKey) -> Result<Pixels> {
+pub(crate) fn prefetch_thumbnail(backend: &Backend, key: &ImageKey) -> Result<Arc<Pixels>> {
     let id = match &key.target {
         ImageTarget::VideoThumbnail(id) | ImageTarget::LinkThumbnail(id) => id,
         _ => bail!("Not a thumbnail"),
@@ -545,17 +581,7 @@ pub(crate) fn prefetch_thumbnail(backend: &Backend, key: &ImageKey) -> Result<Pi
     let assets: Assets = backend.message_media(&key.account, id)?;
     let asset = available_asset(&assets.items, "thumbnail").context("Thumbnail not available")?;
     let bytes = backend.thumbnail_bytes(&key.account, &asset.id)?;
-    decode_for_key(&bytes, key)
-}
-fn decode_for_key(bytes: &[u8], key: &ImageKey) -> Result<Pixels> {
-    match key.target {
-        ImageTarget::Avatar(_) => decode_bounded(bytes, false, 96),
-        ImageTarget::Photo { expanded, .. } => decode_photo(bytes, expanded),
-        ImageTarget::LinkThumbnail(_) | ImageTarget::VideoThumbnail(_) => {
-            decode_bounded(bytes, false, 320)
-        }
-        _ => decode(bytes, key.animated),
-    }
+    decoded::shared(backend, key, &bytes)
 }
 fn decode_photo(bytes: &[u8], expanded: bool) -> Result<Pixels> {
     decode_with_limits(
@@ -586,6 +612,7 @@ fn decode_with_limits(
     max_dimension: u32,
     max_alloc: u64,
 ) -> Result<Pixels> {
+    let started = std::time::Instant::now();
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(max_dimension);
     limits.max_image_height = Some(max_dimension);
@@ -639,11 +666,13 @@ fn decode_with_limits(
     if frames.is_empty() {
         bail!("Sticker image could not be decoded");
     }
-    Ok(Pixels {
-        bytes: frames.iter().map(|f| f.buffer().len()).sum(),
-        frames,
-        still_only,
-    })
+    log::debug!(
+        "image decode bytes={} frames={} edge={edge} elapsed_us={}",
+        bytes.len(),
+        frames.len(),
+        started.elapsed().as_micros()
+    );
+    Ok(Pixels::from_frames(frames, still_only))
 }
 
 #[cfg(test)]
@@ -668,17 +697,152 @@ mod tests {
         bytes
     }
     #[test]
+    fn concurrent_message_decodes_share_only_matching_content_scope_and_profile() {
+        let backend = Backend::stub(|_, _| panic!());
+        let bytes = gif();
+        let key = ImageKey {
+            account: "decode-test".into(),
+            target: ImageTarget::Message("first".into()),
+            animated: true,
+        };
+        let barrier = std::sync::Barrier::new(4);
+        let results = thread::scope(|scope| {
+            let jobs: Vec<_> = (0..4)
+                .map(|id| {
+                    let mut alias = key.clone();
+                    alias.target = ImageTarget::Message(id.to_string());
+                    let (backend, bytes, barrier) = (&backend, &bytes, &barrier);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        decoded::shared(backend, &alias, bytes).unwrap()
+                    })
+                })
+                .collect();
+            jobs.into_iter()
+                .map(|j| j.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert!(results.iter().all(|p| Arc::ptr_eq(p, &results[0])));
+        let mut picker = key.clone();
+        picker.target = ImageTarget::Sticker(StickerSource::Saved {
+            sticker_id: "saved".into(),
+        });
+        assert!(Arc::ptr_eq(
+            &decoded::shared(&backend, &picker, &bytes).unwrap(),
+            &results[0]
+        ));
+        picker.animated = false;
+        let still = decoded::shared(&backend, &picker, &bytes).unwrap();
+        assert_eq!(still.frames.len(), 1);
+        assert_eq!(results[0].frames.len(), 2);
+        let other = ImageKey {
+            account: "other".into(),
+            ..key.clone()
+        };
+        assert!(!Arc::ptr_eq(
+            &decoded::shared(&backend, &other, &bytes).unwrap(),
+            &results[0]
+        ));
+        let weak = Arc::downgrade(&results[0]);
+        drop(results);
+        assert!(weak.upgrade().is_none());
+        assert!(decoded::shared(&backend, &key, b"bad").is_err());
+    }
+    #[test]
+    #[ignore = "release-mode SQLite and decode timing probe"]
+    fn display_size_workload() {
+        fn sample<T>(name: &str, mut work: impl FnMut() -> T) {
+            let mut timings = Vec::new();
+            for _ in 0..31 {
+                let started = Instant::now();
+                std::hint::black_box(work());
+                timings.push(started.elapsed());
+            }
+            timings.sort();
+            eprintln!(
+                "media probe {name} median={:?} p95={:?}",
+                timings[15], timings[29]
+            );
+        }
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
+            let mut state = 123u32;
+            for _ in 0..64 {
+                let image = image::RgbaImage::from_fn(256, 224, |_, _| {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    image::Rgba([((state >> 28) * 17) as u8, 80, 100, 255])
+                });
+                encoder.encode_frame(Frame::new(image)).unwrap();
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("probe.sqlite3");
+        let mut cache = cache::Cache::open(&path).unwrap();
+        cache.write("original", &bytes).unwrap();
+        for animated in [false, true] {
+            let name = if animated { "animation" } else { "tile" };
+            let pixels = Arc::new(decode(&bytes, animated).unwrap());
+            let frame_len = pixels.frames[0].as_bytes(0).unwrap().len();
+            let raw: Vec<u8> = pixels
+                .frames
+                .iter()
+                .flat_map(|frame| frame.as_bytes(0).unwrap().iter().copied())
+                .collect();
+            cache.write(name, &raw).unwrap();
+            eprintln!(
+                "media probe {name} original={} raw={} frames={}",
+                bytes.len(),
+                raw.len(),
+                pixels.frames.len()
+            );
+            // Warm OS caches. Exclude GPUI upload from all three paths.
+            let memory = std::collections::HashMap::from([(name, pixels.clone())]);
+            sample(&format!("{name} RAM lookup"), || {
+                memory[std::hint::black_box(name)].clone()
+            });
+            sample(&format!("{name} SQLite original + decode"), || {
+                decode(&cache.read("original").unwrap().unwrap(), animated).unwrap()
+            });
+            sample(&format!("{name} SQLite raw + frame copies"), || {
+                let data = cache.read(name).unwrap().unwrap();
+                data.chunks_exact(frame_len)
+                    .zip(&pixels.frames)
+                    .map(|(chunk, frame)| {
+                        let (w, h) = pixels.dimensions();
+                        Frame::from_parts(
+                            image::RgbaImage::from_raw(w, h, chunk.to_vec()).unwrap(),
+                            0,
+                            0,
+                            frame.delay(0),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            });
+        }
+    }
+
+    #[test]
+    fn render_handles_take_ownership_of_decoded_buffers() {
+        let frame = Frame::new(image::RgbaImage::new(32, 16));
+        let buffer = frame.buffer().as_ptr();
+        let pixels = Pixels::from_frames(vec![frame], false);
+        assert_eq!(pixels.frames[0].as_bytes(0).unwrap().as_ptr(), buffer);
+        assert_eq!(pixels.bytes, 32 * 16 * 4);
+    }
+
+    #[test]
     fn tile_is_one_small_frame_and_preview_preserves_animation_timing() {
         let bytes = gif();
         let tile = decode(&bytes, false).unwrap();
         let preview = decode(&bytes, true).unwrap();
         assert_eq!(tile.frames.len(), 1);
-        assert_eq!(tile.frames[0].buffer().dimensions(), (112, 56));
+        assert_eq!(tile.dimensions(), (112, 56));
         assert_eq!(preview.frames.len(), 2);
-        assert_eq!(preview.frames[0].buffer().dimensions(), (192, 96));
-        assert_eq!(preview.frames[0].delay().numer_denom_ms(), (90, 1));
+        assert_eq!(preview.dimensions(), (192, 96));
+        assert_eq!(preview.frames[0].delay(0).numer_denom_ms(), (90, 1));
         assert_eq!(
-            preview.frames[0].buffer().get_pixel(0, 0).0,
+            preview.frames[0].as_bytes(0).unwrap()[..4],
             [0, 0, 255, 255]
         );
     }
@@ -705,10 +869,10 @@ mod tests {
         assert!(decode(bytes.get_ref(), false).is_err());
         let inline = decode_photo(bytes.get_ref(), false).unwrap();
         let expanded = decode_photo(bytes.get_ref(), true).unwrap();
-        assert_eq!(inline.frames[0].buffer().dimensions(), (640, 320));
-        assert_eq!(expanded.frames[0].buffer().dimensions(), (2048, 1024));
+        assert_eq!(inline.dimensions(), (640, 320));
+        assert_eq!(expanded.dimensions(), (2048, 1024));
         assert_eq!(
-            inline.frames[0].buffer().get_pixel(0, 0).0,
+            inline.frames[0].as_bytes(0).unwrap()[..4],
             [30, 100, 240, 255]
         );
         assert!(expanded.bytes <= 2048 * 2048 * 4);
@@ -745,7 +909,7 @@ mod tests {
         let stopped = std::sync::atomic::AtomicBool::new(false);
         let pixels = load(&backend, &key, &stopped).unwrap();
         assert_eq!(pixels.frames.len(), 1);
-        assert_eq!(pixels.frames[0].buffer().dimensions(), (96, 96));
+        assert_eq!(pixels.dimensions(), (96, 96));
         let missing = Backend::stub(|_, _| bail!("media_not_cached"));
         assert!(load(&missing, &key, &stopped).is_err());
     }
@@ -814,7 +978,7 @@ mod tests {
         let mut cache = cache::Cache::open(&directory.path().join("images.sqlite3")).unwrap();
         let stopped = std::sync::atomic::AtomicBool::new(false);
         let pixels = load_cached(&backend, &key, &stopped, Some(&mut cache)).unwrap();
-        assert_eq!(pixels.frames[0].buffer().dimensions(), (320, 200));
+        assert_eq!(pixels.dimensions(), (320, 200));
         assert!(downloaded.load(std::sync::atomic::Ordering::Acquire));
         let offline = Backend::stub(|name, _| panic!("Cached thumbnail requested backend: {name}"));
         assert!(load_cached(&offline, &key, &stopped, Some(&mut cache)).is_ok());
@@ -853,7 +1017,10 @@ mod tests {
         let stopped = std::sync::atomic::AtomicBool::new(false);
         let actual = load_cached(&backend, &key, &stopped, Some(&mut cache)).unwrap();
         let expected = decode_for_key(&thumbnail, &key).unwrap();
-        assert_eq!(actual.frames[0].buffer(), expected.frames[0].buffer());
+        assert_eq!(
+            actual.frames[0].as_bytes(0).unwrap(),
+            expected.frames[0].as_bytes(0).unwrap()
+        );
         let identity =
             serde_json::to_string(&(backend.cache_namespace(), &key.account, &key.target)).unwrap();
         assert_eq!(cache.read(&identity).unwrap().unwrap(), thumbnail);
@@ -903,7 +1070,7 @@ mod tests {
             animated: false,
         };
         let pixels = load(&backend, &key, &std::sync::atomic::AtomicBool::new(false)).unwrap();
-        assert_eq!(pixels.frames[0].buffer().dimensions(), (32, 32));
+        assert_eq!(pixels.dimensions(), (32, 32));
     }
     #[test]
     fn video_preview_downloads_only_the_thumbnail_and_reuses_cached_bytes() {
@@ -938,7 +1105,7 @@ mod tests {
         let mut cache = cache::Cache::open(&directory.path().join("images.sqlite3")).unwrap();
         let stopped = std::sync::atomic::AtomicBool::new(false);
         let pixels = load_cached(&backend, &key, &stopped, Some(&mut cache)).unwrap();
-        assert_eq!(pixels.frames[0].buffer().dimensions(), (320, 200));
+        assert_eq!(pixels.dimensions(), (320, 200));
         assert!(downloaded.load(std::sync::atomic::Ordering::Acquire));
         let offline = Backend::stub(|name, _| panic!("Cached thumbnail requested backend: {name}"));
         assert!(load_cached(&offline, &key, &stopped, Some(&mut cache)).is_ok());
@@ -1003,7 +1170,10 @@ mod persistent_sticker_tests {
         };
         let pixels = load_cached(&offline, &animated, &stopped, Some(&mut cache)).unwrap();
         assert_eq!(pixels.frames.len(), 2);
-        assert_ne!(pixels.frames[0].buffer(), pixels.frames[1].buffer());
+        assert_ne!(
+            pixels.frames[0].as_bytes(0).unwrap(),
+            pixels.frames[1].as_bytes(0).unwrap()
+        );
         assert_eq!(
             load_cached(&offline, &key, &stopped, Some(&mut cache))
                 .unwrap()

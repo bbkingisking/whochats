@@ -26,6 +26,10 @@ pub enum Error {
     JournalAccountMismatch,
     #[error("Too many chats to load in one refresh")]
     TooManyChats,
+    #[error("Could not verify the loaded history range. Please retry.")]
+    HistoryBoundary,
+    #[error("The backend did not return a usable event cursor")]
+    EventBoundary,
     #[error("Only failed sends can be retried")]
     SendNotRetryable,
     #[error("WeChat is disconnected; retry when connected")]
@@ -86,6 +90,8 @@ impl Error {
             Self::LoginIdentity => "LoginIdentity",
             Self::MultipleAccounts => "MultipleAccounts",
             Self::JournalAccountMismatch => "JournalAccountMismatch",
+            Self::EventBoundary => "EventBoundary",
+            Self::HistoryBoundary => "HistoryBoundary",
             Self::TooManyChats => "TooManyChats",
             Self::SendNotRetryable => "SendNotRetryable",
             Self::RetryDisconnected => "RetryDisconnected",

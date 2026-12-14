@@ -290,7 +290,7 @@ impl ChatWindow {
             )
             .and_then(|key| {
                 self.request_sticker_image(&key);
-                self.stickers.rendered.get(&key).cloned()
+                self.rendered_still(&key)
             });
         Avatar::new()
             .name(name.to_owned())

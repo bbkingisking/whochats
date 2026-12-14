@@ -54,6 +54,37 @@ fn scripted_backend(script: Vec<(Expected, u16, Value)>) -> (Backend, Script) {
     (backend, Script(script))
 }
 
+fn test_worker(backend: Backend, state_file: PathBuf) -> Worker {
+    Worker {
+        settings: Settings {
+            backend: backend.clone(),
+            state_file,
+        },
+        backend: Some(backend),
+        view: Snapshot {
+            account: Some(Account {
+                id: "test-account".into(),
+                authenticated: true,
+                connection: "online".into(),
+            }),
+            ..Snapshot::default()
+        },
+        cursor: None,
+        events: None,
+        media: None,
+        initialized: false,
+        automatic_login_started: true,
+        history: VecDeque::new(),
+        acks: ack::Acks::start(mpsc::sync_channel(1).0).unwrap(),
+        reader: None,
+        dirty: Default::default(),
+        notification_events: notifications::Events::default(),
+        prefetch: prefetch::Prefetch::default(),
+        selection_due: None,
+        collection_loader: media::CollectionLoader::new(mpsc::sync_channel(1).0),
+    }
+}
+
 fn submission(response: Option<&'static str>) -> (Worker, PathBuf) {
     submission_content(
         response,
@@ -85,32 +116,7 @@ fn submission_content(response: Option<&'static str>, content: SendContent) -> (
             .map(|text| serde_json::from_str(text).unwrap())
             .context("Simulated interrupted admission")
     });
-    let mut worker = Worker {
-        settings: Settings {
-            backend: backend.clone(),
-            state_file,
-        },
-        backend: Some(backend),
-        view: Snapshot {
-            account: Some(Account {
-                id: "test-account".into(),
-                authenticated: true,
-                connection: "online".into(),
-            }),
-            ..Snapshot::default()
-        },
-        cursor: None,
-        events: None,
-        media: None,
-        image_order: VecDeque::new(),
-        initialized: false,
-        automatic_login_started: true,
-        history: VecDeque::new(),
-        refresh_selected: false,
-        notification_events: notifications::Events::default(),
-        prefetch: prefetch::Prefetch::default(),
-        collection_loader: media::CollectionLoader::default(),
-    };
+    let mut worker = test_worker(backend, state_file);
     worker
         .view
         .local
@@ -485,14 +491,29 @@ fn expired_event_cursor_reloads_history_without_leaving_recovery_stuck() {
             json!({"error":{"code":"event_cursor_expired"}}),
         ),
         (
+            call!("events", {"after":null}),
+            200,
+            json!({"items":[],"nextCursor":"81"}),
+        ),
+        (
+            call!("catalog", {"kind":"threads"}),
+            200,
+            json!({"items":[]}),
+        ),
+        (
             call!("catalog", {"kind":"messages","subject":"test-chat","limit":50,"cursor":null}),
             200,
             history_page(),
         ),
+        (
+            call!("events", {"after":"81"}),
+            200,
+            json!({"items":[],"nextCursor":"82"}),
+        ),
     ]);
     worker.backend = Some(backend);
     worker.poll().unwrap();
-    assert!(worker.events.is_none());
+    assert_eq!(worker.events.as_deref(), Some("82"));
     assert!(worker.history.is_empty());
     assert!(!worker.view.local.outbox[0].awaiting_history);
     assert_eq!(worker.view.messages[0].id, "fresh");
@@ -1067,11 +1088,13 @@ fn switching_back_restores_loaded_history_and_cursor_before_refresh() {
     )]);
     worker.backend = Some(backend);
     worker.select("second".into()).unwrap();
+    let (wake, _rx) = mpsc::sync_channel(2);
+    worker.reader = Some(foreground::Reader::start(wake).unwrap());
     worker.select("first".into()).unwrap();
     assert!(Arc::ptr_eq(&loaded, &worker.view.messages));
     assert_eq!(worker.cursor.as_deref(), Some("older-first"));
     assert!(worker.view.older);
-    assert!(worker.refresh_selected);
+    assert!(worker.dirty.contains("first"));
     // Selecting the active conversation is a no-op, without another fetch.
     worker.select("first".into()).unwrap();
     assert_eq!(worker.history.len(), 1);
@@ -1091,6 +1114,8 @@ fn history_cache_evicts_least_recently_visited_and_obeys_message_budget() {
     assert_eq!(worker.history.front().unwrap().thread, "10");
     worker.view.selected = Some("59".into());
     // Restoring an entry promotes it; the former active entry becomes newest.
+    let (wake, _rx) = mpsc::sync_channel(2);
+    worker.reader = Some(foreground::Reader::start(wake).unwrap());
     worker.select("10".into()).unwrap();
     assert_eq!(worker.history.front().unwrap().thread, "11");
     assert_eq!(worker.history.back().unwrap().thread, "59");
@@ -1117,7 +1142,7 @@ fn refreshing_cached_history_bridges_new_pages_and_preserves_older_pagination() 
         (
             call!("catalog", {"kind":"messages","subject":"test-chat","cursor":"gap"}),
             200,
-            json!({"items":[{"id":"b","body":"updated","type":1},{"id":"c","type":1}],"nextCursor":"unused"}),
+            json!({"items":[{"id":"c","type":1},{"id":"b","body":"updated","type":1}],"nextCursor":"unused"}),
         ),
     ]);
     worker.backend = Some(backend);
@@ -1877,6 +1902,8 @@ fn sticker_tabs_survive_loading_and_only_latest_selection_is_loaded() {
         }
         Ok(json!({"items": []}))
     }));
+    let (wake, ready) = mpsc::sync_channel(2);
+    worker.collection_loader = media::CollectionLoader::new(wake);
     worker.sticker_collection("other".into()).unwrap();
     starts.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(worker.view.stickers.collections().len(), 2);
@@ -1884,15 +1911,14 @@ fn sticker_tabs_survive_loading_and_only_latest_selection_is_loaded() {
     worker.sticker_collection("saved".into()).unwrap();
     assert_eq!(worker.view.stickers.collections().len(), 2);
     release.send(()).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while worker.view.stickers.collection() != Some("saved") {
-        assert!(
-            Instant::now() < deadline,
-            "latest collection never completed"
-        );
+    for _ in 0..2 {
+        assert!(matches!(
+            ready.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Command::CollectionReady
+        ));
         worker.finish_collection();
-        thread::yield_now();
     }
+    assert_eq!(worker.view.stickers.collection(), Some("saved"));
     assert!(matches!(worker.view.stickers, Library::Ready { .. }));
     assert_eq!(
         calls.lock().unwrap().len(),
@@ -2207,4 +2233,945 @@ fn failed_stream_application_keeps_checkpoint_for_replay() {
     assert_eq!(worker.events.as_deref(), Some("43"));
     peer.join().unwrap();
     fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(feature = "simulator")]
+mod cache_probe {
+    use super::*;
+    use crate::backend::Engine;
+
+    fn sample<T>(name: &str, mut read: impl FnMut() -> T) {
+        let mut times = Vec::new();
+        for _ in 0..31 {
+            let start = Instant::now();
+            std::hint::black_box(read());
+            times.push(start.elapsed());
+        }
+        times.sort();
+        eprintln!(
+            "{name} (31 samples) median={:?} p95={:?}",
+            times[15], times[29]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires wx-dev v4.6.1 and loopback sockets"]
+    fn switch_workload() {
+        let engine = Engine::preview(None).unwrap();
+        let backend = engine.backend();
+        let dir = tempfile::tempdir().unwrap();
+        let mut worker = test_worker(backend.clone(), dir.path().join("client.json"));
+        worker.view = Snapshot::default();
+        let ready = with_reader(&mut worker);
+        engine.inbound_preview("sim_daniel", "second conversation".into());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            worker.poll().unwrap();
+            if worker
+                .view
+                .chats
+                .iter()
+                .any(|c| c.id == "sim_daniel" && c.last_message.is_some())
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(100));
+        }
+        let wait = |worker: &mut Worker| {
+            worker.drive_history().unwrap();
+            finish_read(worker, &ready);
+            assert!(worker.reader.as_ref().unwrap().error.is_none());
+        };
+        for thread in ["sim_mei", "sim_daniel"] {
+            let start = Instant::now();
+            let requests = backend.request_count();
+            worker.select(thread.into()).unwrap();
+            wait(&mut worker);
+            assert!(!worker.view.messages.is_empty());
+            assert!(worker.history_current(thread));
+            eprintln!(
+                "cold selection {:?}, requests={}",
+                start.elapsed(),
+                backend.request_count() - requests
+            );
+            assert_eq!(backend.request_count() - requests, 1);
+        }
+        let requests = backend.request_count();
+        let account = worker.view.account.as_ref().unwrap().id.clone();
+        for n in 0..100 {
+            let thread = if n % 2 == 0 { "sim_mei" } else { "sim_daniel" };
+            let mut send = crate::state::PendingSend::new(
+                &account,
+                thread,
+                SendContent::Text {
+                    text: "prior".into(),
+                },
+                format!("prior-{n}"),
+            );
+            send.stage = SendStage::Accepted;
+            send.message_id = Some(format!("older-{n}"));
+            worker.view.local.outbox.push(send);
+        }
+        sample(
+            "warm switch with snapshot and 100 retained sends, deferred save",
+            || {
+                let target = if worker.view.selected.as_deref() == Some("sim_mei") {
+                    "sim_daniel"
+                } else {
+                    "sim_mei"
+                };
+                worker.command(Command::Select(target.into())).unwrap();
+                worker.drive_history().unwrap();
+                worker.snapshot_history();
+                assert!(worker.history_current(target));
+            },
+        );
+        eprintln!(
+            "31 warm switches, backend requests={}",
+            backend.request_count() - requests
+        );
+        assert_eq!(backend.request_count(), requests);
+        assert!(worker.selection_due.is_some());
+        worker.save().unwrap();
+        assert!(worker.selection_due.is_none());
+        assert_eq!(
+            ClientState::load(&worker.settings.state_file)
+                .unwrap()
+                .selected,
+            worker.view.selected
+        );
+        worker.invalidate_history();
+        worker.select("sim_daniel".into()).unwrap();
+        assert!(!worker.view.messages.is_empty());
+        wait(&mut worker);
+        assert_eq!(backend.request_count() - requests, 1);
+    }
+
+    #[test]
+    #[ignore = "requires wx-dev v4.6.1 and loopback sockets"]
+    fn cache_workload() {
+        let start = Instant::now();
+        let engine = Engine::preview(None).unwrap();
+        eprintln!("simulator start including login {:?}", start.elapsed());
+        let backend = engine.backend();
+        let dir = tempfile::tempdir().unwrap();
+        let mut worker = test_worker(backend.clone(), dir.path().join("client.json"));
+        worker.view = Snapshot::default();
+        worker.view.local.selected = Some("sim_mei".into());
+        let ready = with_reader(&mut worker);
+        let wait = |worker: &mut Worker| {
+            worker.drive_history().unwrap();
+            finish_read(worker, &ready);
+            assert!(worker.reader.as_ref().unwrap().error.is_none());
+        };
+        let messages = |cursor| -> Page<Message> {
+            backend
+                .catalog(
+                    "preview",
+                    "messages",
+                    Some("sim_mei"),
+                    CatalogQuery {
+                        limit: Some(50),
+                        cursor,
+                    },
+                )
+                .unwrap()
+        };
+        let start = Instant::now();
+        let first = messages(None);
+        eprintln!(
+            "first messages {:?}, count={}",
+            start.elapsed(),
+            first.items.len()
+        );
+        sample("small history", || messages(None));
+        let start = Instant::now();
+        worker.poll().unwrap();
+        wait(&mut worker);
+        eprintln!("initial worker poll {:?}", start.elapsed());
+        assert_eq!(worker.view.messages.len(), first.items.len());
+        let original = worker.view.messages.clone();
+        let after = worker.events.clone().unwrap();
+        for n in 0..205 {
+            engine.inbound_preview("sim_mei", format!("probe {n}"));
+        }
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let mut page = loop {
+            let p = messages(None);
+            if p.items.iter().any(|m| m.body == "probe 204") {
+                break p;
+            }
+            assert!(Instant::now() < deadline, "burst did not sync");
+            std::thread::sleep(Duration::from_millis(200));
+        };
+        let mut ids = std::collections::HashSet::new();
+        let mut pages = 0;
+        loop {
+            pages += 1;
+            for m in page.items {
+                assert!(ids.insert(m.id));
+            }
+            let Some(cursor) = page.next_cursor else {
+                break;
+            };
+            page = messages(Some(cursor));
+        }
+        eprintln!("history pages={pages} distinct={}", ids.len());
+        assert_eq!(ids.len(), first.items.len() + 205);
+        let start = Instant::now();
+        worker.poll_mode(false).unwrap();
+        eprintln!("burst event drain before history {:?}", start.elapsed());
+        wait(&mut worker);
+        eprintln!(
+            "burst event drain and history reconciliation {:?}",
+            start.elapsed()
+        );
+        assert_eq!(worker.view.messages.len(), ids.len());
+        assert!(worker.view.messages.iter().all(|m| ids.remove(&m.id)));
+        assert!(ids.is_empty());
+        let expected = worker.view.messages.clone();
+        worker.latest(true).unwrap();
+        wait(&mut worker);
+        let start = Instant::now();
+        while worker.view.older {
+            worker
+                .older(
+                    "preview".into(),
+                    "sim_mei".into(),
+                    worker.view.messages[0].id.clone(),
+                    None,
+                )
+                .unwrap();
+            wait(&mut worker);
+        }
+        eprintln!("scroll through remaining pages {:?}", start.elapsed());
+        assert_eq!(worker.view.messages, expected);
+        worker.snapshot_history();
+        let mut snapshot = worker.view.clone();
+        sample("memory restore", || {
+            snapshot.selected = None;
+            assert!(snapshot.select_cached("sim_mei"));
+        });
+        sample("warm worker refresh", || {
+            worker.latest(false).unwrap();
+            wait(&mut worker);
+        });
+        sample("threads", || {
+            backend
+                .catalog::<Page<Chat>>(
+                    "preview",
+                    "threads",
+                    None,
+                    CatalogQuery {
+                        limit: Some(200),
+                        cursor: None,
+                    },
+                )
+                .unwrap()
+        });
+        sample("burst history", || messages(None));
+        sample("individual message", || {
+            backend
+                .message::<Message>("preview", &first.items[0].id)
+                .unwrap()
+        });
+        sample("event replay page", || {
+            backend
+                .events::<Page<Value>>("preview", Some(&after), 100)
+                .unwrap()
+        });
+        let avatar = backend.avatar("preview", "sim_mei").unwrap();
+        sample("warm avatar read", || {
+            backend.avatar("preview", "sim_mei").unwrap()
+        });
+        sample("avatar decode", || {
+            crate::stickers::decode(&avatar, false).unwrap()
+        });
+
+        // Simulate reopening the original one-message snapshot after more
+        // changes than the foreground bridge can cover.
+        for n in 205..315 {
+            engine.inbound_preview("sim_mei", format!("probe {n}"));
+        }
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while !messages(None).items.iter().any(|m| m.body == "probe 314") {
+            assert!(Instant::now() < deadline, "second burst did not sync");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        worker.view.messages = original;
+        worker.cursor = None;
+        let start = Instant::now();
+        worker.latest(false).unwrap();
+        eprintln!("capped foreground dispatch {:?}", start.elapsed());
+        wait(&mut worker);
+        eprintln!(
+            "capped foreground refresh {:?}, loaded={}",
+            start.elapsed(),
+            worker.view.messages.len()
+        );
+        assert_eq!(worker.view.messages.len(), 300);
+        assert!(worker.view.older);
+        assert!(
+            !worker
+                .view
+                .messages
+                .iter()
+                .any(|m| m.id == first.items[0].id)
+        );
+        worker
+            .older(
+                "preview".into(),
+                "sim_mei".into(),
+                worker.view.messages[0].id.clone(),
+                None,
+            )
+            .unwrap();
+        wait(&mut worker);
+        assert_eq!(worker.view.messages.len(), 316);
+        assert!(!worker.view.older);
+        assert_eq!(&worker.view.messages[..expected.len()], expected.as_slice());
+    }
+}
+
+#[test]
+fn startup_replays_events_from_before_catalog_and_ignores_deleted_threads() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, script) = scripted_backend(vec![
+        (
+            call!("accounts", {}),
+            200,
+            json!({"items":[{"id":"test-account","authenticated":true,"connection":"online"}]}),
+        ),
+        (
+            call!("events",{"after":null}),
+            200,
+            json!({"items":[],"nextCursor":"10"}),
+        ),
+        (
+            call!("catalog",{"kind":"threads"}),
+            200,
+            json!({"items":[],"asOfEventCursor":"11"}),
+        ),
+        (
+            call!("events",{"after":"10"}),
+            200,
+            json!({"items":[{"kind":"thread.updated","cursor":"11"}],"nextCursor":"11"}),
+        ),
+        (
+            call!("catalog",{"kind":"threads"}),
+            200,
+            json!({"items":[{"id":"gone","deleted":true,"version":"2"},{"id":"new"}]}),
+        ),
+    ]);
+    let mut worker = test_worker(backend, dir.path().join("client.json"));
+    worker.poll().unwrap();
+    assert_eq!(worker.events.as_deref(), Some("11"));
+    assert_eq!(worker.view.chats.len(), 1);
+    assert_eq!(worker.view.chats[0].id, "new");
+    script.join().unwrap();
+}
+
+#[test]
+fn disjoint_history_replaces_both_range_and_cursor_unless_read_is_partial() {
+    for partial in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Backend::stub(move |_, _| {
+            Ok(json!({"items":[{"id":"fresh","type":1}],"coverage":{"partial":partial}}))
+        });
+        let mut worker = test_worker(backend, dir.path().join("client.json"));
+        worker.view.selected = Some("test-chat".into());
+        worker.view.messages = Arc::new(vec![cached_message("old")]);
+        worker.cursor = Some("old-view".into());
+        assert_eq!(worker.latest(false).is_err(), partial);
+        assert_eq!(worker.view.messages.len(), 1);
+        assert_eq!(
+            worker.view.messages[0].id,
+            if partial { "old" } else { "fresh" }
+        );
+        assert_eq!(worker.cursor.as_deref(), partial.then_some("old-view"));
+    }
+}
+
+#[test]
+fn expired_view_walks_past_anchor_and_preserves_catalog_order_across_ties() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, script) = scripted_backend(vec![
+        (
+            call!("catalog",{"cursor":"expired"}),
+            409,
+            json!({"error":{"code":"pagination_cursor_expired"}}),
+        ),
+        (
+            call!("catalog",{"cursor":null}),
+            200,
+            json!({"items":[{"id":"z","type":1},{"id":"a","type":1}],"nextCursor":"second"}),
+        ),
+        (
+            call!("catalog",{"cursor":"second"}),
+            200,
+            json!({"items":[{"id":"removed","deleted":true,"version":"2"},{"id":"x","type":1}],"nextCursor":"third"}),
+        ),
+        (
+            call!("catalog",{"cursor":"third"}),
+            200,
+            json!({"items":[{"id":"d","type":1},{"id":"b","type":1}],"nextCursor":"fourth"}),
+        ),
+    ]);
+    let mut worker = test_worker(backend, dir.path().join("client.json"));
+    worker.view.selected = Some("test-chat".into());
+    worker.view.messages = Arc::new(vec![
+        cached_message("x"),
+        cached_message("removed"),
+        cached_message("a"),
+    ]);
+    worker.cursor = Some("expired".into());
+    worker
+        .older("test-account".into(), "test-chat".into(), "x".into(), None)
+        .unwrap();
+    assert_eq!(
+        worker
+            .view
+            .messages
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        ["b", "d", "x", "a", "z"]
+    );
+    assert_eq!(worker.cursor.as_deref(), Some("fourth"));
+    script.join().unwrap();
+}
+
+#[test]
+fn catalog_metadata_and_tombstones_survive_deserialization() {
+    let page: CatalogPage<Chat> = serde_json::from_value(json!({
+        "items":[{"id":"live","deleted":false,"version":"1"},{"id":"gone","deleted":true,"version":"2"}],
+        "asOfEventCursor":"37","viewExpiresAt":1234567890,"sourceGeneration":"p2",
+        "coverage":{"partial":true},"nextCursor":"older"
+    })).unwrap();
+    assert!(matches!(&page.items[0],CatalogItem::Resource(chat) if chat.id=="live"));
+    assert!(matches!(&page.items[1],CatalogItem::Removed{id,..} if id=="gone"));
+    assert!(page.partial());
+    assert_eq!(page.as_of_event_cursor.as_deref(), Some("37"));
+    assert_eq!(page.view_expires_at, Some(1234567890));
+    assert_eq!(page.source_generation.as_deref(), Some("p2"));
+    assert_eq!(page.next_cursor.as_deref(), Some("older"));
+}
+
+#[test]
+fn foreground_bridge_has_a_limit_and_resumes_from_its_own_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = calls.clone();
+    let backend = Backend::stub(move |_, args| {
+        let n = count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        assert!(n < 6);
+        if n > 0 {
+            assert_eq!(args["cursor"], n.to_string());
+        }
+        Ok(json!({"items":[{"id":n.to_string(),"type":1}],"nextCursor":(n+1).to_string()}))
+    });
+    let mut worker = test_worker(backend, dir.path().join("client.json"));
+    worker.view.selected = Some("test-chat".into());
+    worker.view.messages = Arc::new(vec![cached_message("stale")]);
+    worker.cursor = Some("stale-view".into());
+    worker.latest(false).unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 6);
+    assert_eq!(worker.view.messages.len(), 6);
+    assert_eq!(worker.view.messages[0].id, "5");
+    assert_eq!(worker.cursor.as_deref(), Some("6"));
+}
+
+fn with_reader(worker: &mut Worker) -> Receiver<Command> {
+    let (wake, ready) = mpsc::sync_channel(4);
+    worker.reader = Some(foreground::Reader::start(wake).unwrap());
+    ready
+}
+fn finish_read(worker: &mut Worker, ready: &Receiver<Command>) {
+    assert!(matches!(
+        ready.recv_timeout(Duration::from_secs(5)).unwrap(),
+        Command::HistoryReady
+    ));
+    worker.drive_history().unwrap();
+}
+
+#[test]
+fn slow_history_does_not_block_selection_or_cross_conversations() {
+    let dir = tempfile::tempdir().unwrap();
+    let (started, waiting) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    let paused = std::sync::Mutex::new(paused);
+    let backend = Backend::stub(move |name, args| {
+        assert_eq!(name, "catalog");
+        assert_eq!(args["kind"], "messages");
+        if args["subject"] == "slow" {
+            started.send(()).unwrap();
+            paused
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+        }
+        Ok(json!({"items":[{"id":args["subject"],"type":1}]}))
+    });
+    let mut worker = test_worker(backend, dir.path().join("client.json"));
+    let ready = with_reader(&mut worker);
+    worker.select("slow".into()).unwrap();
+    worker.drive_history().unwrap();
+    waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+    worker.select("other".into()).unwrap();
+    worker.drive_history().unwrap();
+    assert_eq!(worker.view.selected.as_deref(), Some("other"));
+    resume.send(()).unwrap();
+    finish_read(&mut worker, &ready);
+    assert!(worker.view.messages.is_empty());
+    finish_read(&mut worker, &ready);
+    assert_eq!(worker.view.messages[0].id, "other");
+    assert!(worker.dirty.contains("slow"));
+    assert!(!worker.dirty.contains("other"));
+}
+
+#[test]
+fn warm_switch_requires_matching_preview_and_no_intervening_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, script) = scripted_backend(vec![
+        (
+            call!("catalog",{"kind":"threads"}),
+            200,
+            json!({"items":[{"id":"a","lastMessage":{"id":"last"}},{"id":"b","lastMessage":{"id":"b1"}}]}),
+        ),
+        (
+            call!("catalog",{"kind":"messages","subject":"a"}),
+            200,
+            json!({"items":[{"id":"last","type":1},{"id":"late","type":1}]}),
+        ),
+    ]);
+    let mut worker = test_worker(backend, dir.path().join("client.json"));
+    worker.initialized = true;
+    worker.events = Some("10".into());
+    worker.view.selected = Some("a".into());
+    worker.view.messages = Arc::new(vec![cached_message("last")]);
+    worker.history.push_back(CachedHistory {
+        thread: "b".into(),
+        messages: Arc::new(vec![cached_message("b1")]),
+        cursor: None,
+    });
+    worker.view.chats = serde_json::from_value(
+        json!([{"id":"a","lastMessage":{"id":"last"}},{"id":"b","lastMessage":{"id":"b1"}}]),
+    )
+    .unwrap();
+    let ready = with_reader(&mut worker);
+    worker.select("b".into()).unwrap();
+    worker.drive_history().unwrap();
+    assert!(worker.history_current("b"));
+    worker.consume_stream(vec![json!({"cursor":"11","kind":"message.committed","data":{"threadId":"a","messageId":"late","origin":"history"}})]).unwrap();
+    worker.select("a".into()).unwrap();
+    assert_eq!(worker.view.messages.len(), 1);
+    worker.drive_history().unwrap();
+    finish_read(&mut worker, &ready);
+    assert_eq!(worker.view.messages[0].id, "late");
+    assert!(worker.history_current("a"));
+    worker.view.chats[0].last_message.as_mut().unwrap().id = Some("new".into());
+    assert!(!worker.history_current("a"));
+    script.join().unwrap();
+}
+
+#[test]
+fn edit_burst_refreshes_summary_and_message_once_without_reloading_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, script) = scripted_backend(vec![
+        (
+            call!("catalog",{"kind":"threads"}),
+            200,
+            json!({"items":[]}),
+        ),
+        (
+            call!("message",{"id":"m"}),
+            200,
+            json!({"id":"m","type":1,"body":"edited"}),
+        ),
+    ]);
+    let mut worker = test_worker(backend, dir.path().join("client.json"));
+    worker.initialized = true;
+    worker.events = Some("42".into());
+    worker.view.selected = Some("a".into());
+    worker.view.messages = Arc::new(vec![cached_message("m")]);
+    worker.consume_stream((43..=92).map(|id|json!({"cursor":id.to_string(),"kind":"message.updated","data":{"threadId":"a","messageId":"m"}})).collect()).unwrap();
+    assert_eq!(worker.events.as_deref(), Some("92"));
+    assert_eq!(worker.view.messages[0].body, "edited");
+    script.join().unwrap();
+}
+
+#[test]
+fn recall_during_history_read_discards_stale_result_and_coalesces_followups() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, script) = scripted_backend(vec![
+        (
+            call!("catalog",{"kind":"messages"}),
+            200,
+            json!({"items":[{"id":"gone","type":1},{"id":"kept","type":1}]}),
+        ),
+        (
+            call!("catalog",{"kind":"threads"}),
+            200,
+            json!({"items":[]}),
+        ),
+        (
+            call!("catalog",{"kind":"messages"}),
+            200,
+            json!({"items":[{"id":"kept","type":1}]}),
+        ),
+    ]);
+    let mut worker = test_worker(backend, dir.path().join("client.json"));
+    worker.initialized = true;
+    worker.events = Some("10".into());
+    worker.view.selected = Some("a".into());
+    worker.view.messages = Arc::new(vec![cached_message("kept"), cached_message("gone")]);
+    let ready = with_reader(&mut worker);
+    worker.latest(false).unwrap();
+    worker.drive_history().unwrap();
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    worker.consume_stream(vec![json!({"cursor":"11","kind":"message.recalled","data":{"threadId":"a","messageId":"gone","removed":true}})]).unwrap();
+    for _ in 0..10 {
+        worker.latest(false).unwrap();
+    }
+    worker.drive_history().unwrap();
+    assert_eq!(worker.view.messages.len(), 1);
+    finish_read(&mut worker, &ready);
+    assert_eq!(worker.view.messages.len(), 1);
+    assert_eq!(worker.view.messages[0].id, "kept");
+    assert!(!worker.dirty.contains("a"));
+    script.join().unwrap();
+}
+
+#[test]
+fn failed_history_retries_in_isolation_and_keeps_displayed_messages() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, script) = scripted_backend(vec![
+        (
+            call!("catalog",{"kind":"messages"}),
+            503,
+            json!({"error":{"code":"unavailable"}}),
+        ),
+        (
+            call!("catalog",{"kind":"messages"}),
+            200,
+            json!({"items":[{"id":"new","type":1},{"id":"old","type":1}]}),
+        ),
+    ]);
+    let mut worker = test_worker(backend, dir.path().join("client.json"));
+    let ready = with_reader(&mut worker);
+    worker.view.selected = Some("a".into());
+    worker.view.messages = Arc::new(vec![cached_message("old")]);
+    worker.latest(false).unwrap();
+    worker.drive_history().unwrap();
+    finish_read(&mut worker, &ready);
+    let reader = worker.reader.as_mut().unwrap();
+    assert!(reader.deadline().is_some());
+    assert!(reader.error.is_some());
+    assert!(worker.dirty.contains("a"));
+    assert_eq!(worker.view.messages[0].id, "old");
+    reader.retry = Some(Instant::now());
+    worker.drive_history().unwrap();
+    finish_read(&mut worker, &ready);
+    assert_eq!(worker.view.messages.len(), 2);
+    assert!(!worker.dirty.contains("a"));
+    assert!(worker.reader.as_ref().unwrap().error.is_none());
+    script.join().unwrap();
+}
+
+#[test]
+fn local_read_and_following_summary_events_share_one_list_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, script) = scripted_backend(vec![
+        (
+            call!("mark_read",{"thread":"a","version":"v"}),
+            200,
+            Value::Null,
+        ),
+        (
+            call!("catalog",{"kind":"threads"}),
+            200,
+            json!({"items":[{"id":"a","unreadCount":0}]}),
+        ),
+    ]);
+    let mut worker = test_worker(backend, dir.path().join("client.json"));
+    let (wake, ready) = mpsc::sync_channel(1);
+    worker.acks = ack::Acks::start(wake).unwrap();
+    worker.initialized = true;
+    worker.events = Some("42".into());
+    worker
+        .command(Command::MarkRead {
+            account: "test-account".into(),
+            thread: "a".into(),
+            version: "v".into(),
+        })
+        .unwrap();
+    worker.drive_acks().unwrap();
+    assert!(matches!(
+        ready.recv_timeout(Duration::from_secs(5)).unwrap(),
+        Command::ReadAckReady
+    ));
+    worker.drive_acks().unwrap();
+    assert!(worker.view.chats.is_empty());
+    worker
+        .consume_stream(vec![
+            json!({"cursor":"43","kind":"thread.read-state","data":{"threadId":"a"}}),
+            json!({"cursor":"44","kind":"thread.updated","data":{"threadId":"a"}}),
+        ])
+        .unwrap();
+    assert_eq!(worker.view.chats[0].unread_count, 0);
+    script.join().unwrap();
+}
+
+#[test]
+fn retained_sends_do_not_force_reads_and_switches_defer_persistence() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, script) = scripted_backend(vec![]);
+    let path = dir.path().join("client.json");
+    let mut worker = test_worker(backend, path.clone());
+    worker.initialized = true;
+    worker.events = Some("20".into());
+    worker.view.selected = Some("a".into());
+    worker.view.local.selected = Some("a".into());
+    worker.view.messages = Arc::new(vec![cached_message("a1")]);
+    worker.view.chats = serde_json::from_value(
+        json!([{"id":"a","lastMessage":{"id":"a1"}},{"id":"b","lastMessage":{"id":"b1"}}]),
+    )
+    .unwrap();
+    worker.history.push_back(CachedHistory {
+        thread: "b".into(),
+        messages: Arc::new(vec![cached_message("b1")]),
+        cursor: None,
+    });
+    let mut send = crate::state::PendingSend::new(
+        "test-account",
+        "b",
+        SendContent::Text {
+            text: "prior".into(),
+        },
+        "old".into(),
+    );
+    send.stage = SendStage::Accepted;
+    worker.view.local.outbox.push(send);
+    worker.save().unwrap();
+    worker.select("b".into()).unwrap();
+    assert_eq!(
+        ClientState::load(&path).unwrap().selected.as_deref(),
+        Some("a")
+    );
+    assert!(worker.selection_due.is_some());
+    worker
+        .consume_stream(vec![
+            json!({"cursor":"21","kind":"job.updated","data":{"id":"download","assetId":"asset"}}),
+        ])
+        .unwrap();
+    for stage in [
+        SendStage::Failed("failed".into()),
+        SendStage::Uncertain("unknown".into()),
+    ] {
+        worker.view.local.outbox[0].stage = stage;
+        assert!(worker.history_current("b"));
+    }
+    worker.view.local.outbox[0].stage = SendStage::Pending("receipt".into());
+    assert_eq!(worker.history_refresh_reason("b"), Some("send_in_progress"));
+    worker
+        .consume_stream(vec![
+            json!({"cursor":"22","kind":"send.updated","data":{"id":"other","destination":"b"}}),
+        ])
+        .unwrap();
+    worker.save().unwrap();
+    assert!(worker.selection_due.is_none());
+    assert_eq!(
+        ClientState::load(&path).unwrap().selected.as_deref(),
+        Some("b")
+    );
+    script.join().unwrap();
+}
+
+#[test]
+fn browsing_stickers_isolated_from_avatars_and_conversations() {
+    use stickers::{ImageTarget::*, StickerSource};
+    let dir = tempfile::tempdir().unwrap();
+    let mut w = test_worker(
+        Backend::stub(|_, _| panic!()),
+        dir.path().join("client.json"),
+    );
+    let key = |target, animated| ImageKey {
+        account: "test-account".into(),
+        target,
+        animated,
+    };
+    let tile = |i, animated| {
+        key(
+            Sticker(StickerSource::Saved {
+                sticker_id: format!("{i}"),
+            }),
+            animated,
+        )
+    };
+    let insert = |w: &mut Worker, k, bytes| {
+        w.sticker_image_finished(
+            k,
+            Ok(Arc::new(Pixels {
+                frames: vec![],
+                bytes,
+                still_only: false,
+            })),
+        )
+    };
+    for i in 0..4 {
+        insert(&mut w, key(Avatar(i.to_string()), false), 96 * 96 * 4);
+    }
+    let message = key(Message("chat".into()), true);
+    insert(&mut w, message.clone(), 20 << 20);
+    for i in 0..156 {
+        insert(&mut w, tile(i, false), 112 * 112 * 4);
+        insert(&mut w, tile(i, true), 9 << 20);
+    }
+    let images = &w.view.sticker_images;
+    assert_eq!(images.len(), 4 + 1 + 156 + 3);
+    assert!(images.contains_key(&message));
+    for i in 0..4 {
+        assert!(images.contains_key(&key(Avatar(i.to_string()), false)));
+    }
+    for i in 0..156 {
+        assert!(images.contains_key(&tile(i, false)));
+    }
+    assert!(!images.contains_key(&tile(152, true)));
+    assert!(images.contains_key(&tile(153, true)));
+    // A render via an older snapshot promotes the reference without a command.
+    let snapshot = w.view.clone();
+    let Some(ImageLoad::Ready(image)) = snapshot.sticker_images.get(&tile(153, true)) else {
+        panic!()
+    };
+    image.touch();
+    insert(&mut w, tile(156, true), 9 << 20);
+    assert!(w.view.sticker_images.contains_key(&tile(153, true)));
+    assert!(!w.view.sticker_images.contains_key(&tile(154, true)));
+}
+
+#[test]
+fn aliases_share_pixel_budget_and_pending_loads_do_not_evict() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut w = test_worker(
+        Backend::stub(|_, _| panic!()),
+        dir.path().join("client.json"),
+    );
+    let key = |i: usize| ImageKey {
+        account: "test-account".into(),
+        target: stickers::ImageTarget::Message(i.to_string()),
+        animated: true,
+    };
+    let shared = Arc::new(Pixels {
+        frames: vec![],
+        bytes: 30 << 20,
+        still_only: false,
+    });
+    for i in 0..128 {
+        w.sticker_image_finished(key(i), Ok(shared.clone()));
+    }
+    assert_eq!(w.view.sticker_images.len(), 128);
+    Arc::make_mut(&mut w.view.sticker_images).insert(key(129), ImageLoad::Loading);
+    w.sticker_image(key(0)).unwrap();
+    w.sticker_image_finished(key(128), Ok(shared));
+    assert_eq!(w.view.sticker_images.len(), 129);
+    assert!(w.view.sticker_images.contains_key(&key(0)));
+    assert!(!w.view.sticker_images.contains_key(&key(1)));
+    assert!(matches!(
+        w.view.sticker_images.get(&key(129)),
+        Some(ImageLoad::Loading)
+    ));
+}
+
+#[test]
+fn stalled_read_ack_allows_cached_selection_and_preserves_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    let (release, blocked) = mpsc::sync_channel(1);
+    let blocked = std::sync::Mutex::new(blocked);
+    let (seen, calls) = mpsc::channel();
+    let backend = Backend::stub(move |name, args| {
+        assert_eq!(name, "mark_read");
+        assert_eq!(args["thread"], "a");
+        seen.send(args["version"].clone()).unwrap();
+        if args["version"] == "v1" {
+            blocked
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+        }
+        Ok(Value::Null)
+    });
+    let mut worker = test_worker(backend, dir.path().join("client.json"));
+    let (wake, ready) = mpsc::sync_channel(2);
+    worker.acks = ack::Acks::start(wake).unwrap();
+    worker.initialized = true;
+    worker.events = Some("10".into());
+    worker.view.selected = Some("a".into());
+    worker.view.chats =
+        serde_json::from_value(json!([{"id":"b","lastMessage":{"id":"b1"}}])).unwrap();
+    worker.history.push_back(CachedHistory {
+        thread: "b".into(),
+        messages: Arc::new(vec![cached_message("b1")]),
+        cursor: None,
+    });
+    let timeout = Duration::from_secs(5);
+    for version in ["v1", "v1", "v2"] {
+        worker
+            .command(Command::MarkRead {
+                account: "test-account".into(),
+                thread: "a".into(),
+                version: version.into(),
+            })
+            .unwrap();
+        worker.drive_acks().unwrap();
+    }
+    assert_eq!(calls.recv_timeout(timeout).unwrap(), "v1");
+    worker.command(Command::Select("b".into())).unwrap();
+    assert_eq!(worker.view.messages[0].id, "b1");
+    assert!(calls.try_recv().is_err());
+    release.send(()).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            ready.recv_timeout(timeout).unwrap(),
+            Command::ReadAckReady
+        ));
+        worker.drive_acks().unwrap();
+    }
+    assert_eq!(calls.recv_timeout(timeout).unwrap(), "v2");
+    assert!(calls.try_recv().is_err());
+}
+
+#[test]
+fn read_ack_failure_reconciles_summary_and_reports_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, script) = scripted_backend(vec![
+        (
+            call!("mark_read",{"thread":"a","version":"stale"}),
+            409,
+            json!({"error":{"code":"conflict"}}),
+        ),
+        (
+            call!("catalog",{"kind":"threads"}),
+            200,
+            json!({"items":[{"id":"a","unreadCount":2}]}),
+        ),
+    ]);
+    let mut worker = test_worker(backend, dir.path().join("client.json"));
+    let (wake, ready) = mpsc::sync_channel(1);
+    worker.acks = ack::Acks::start(wake).unwrap();
+    worker.events = Some("10".into());
+    worker
+        .command(Command::MarkRead {
+            account: "test-account".into(),
+            thread: "a".into(),
+            version: "stale".into(),
+        })
+        .unwrap();
+    worker.drive_acks().unwrap();
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(worker.drive_acks().is_err());
+    assert_eq!(worker.view.chats[0].unread_count, 2);
+    script.join().unwrap();
 }

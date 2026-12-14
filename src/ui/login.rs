@@ -86,18 +86,11 @@ impl LoginWindow {
             waiting_for_sign_in(&snapshot) && !waiting_for_sign_in(&self.view),
         );
         self.fallback_image = if snapshot.login.qr_matrix.is_none() {
-            snapshot.login.qr.as_ref().map(|pixels| {
-                self.fallback_image
-                    .clone()
-                    .filter(|_| {
-                        self.view
-                            .login
-                            .qr
-                            .as_ref()
-                            .is_some_and(|old| std::sync::Arc::ptr_eq(old, pixels))
-                    })
-                    .unwrap_or_else(|| std::sync::Arc::new(RenderImage::new(pixels.frames.clone())))
-            })
+            snapshot
+                .login
+                .qr
+                .as_ref()
+                .and_then(|pixels| pixels.frames.first().cloned())
         } else {
             None
         };

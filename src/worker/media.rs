@@ -1,5 +1,49 @@
 use super::*;
 use crate::stickers::ImageTarget;
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum Bucket {
+    Avatar,
+    Tile,
+    Preview,
+    Conversation,
+}
+impl Bucket {
+    fn of(key: &ImageKey) -> Self {
+        match key.target {
+            ImageTarget::Avatar(_) => Self::Avatar,
+            ImageTarget::Sticker(_) if key.animated => Self::Preview,
+            ImageTarget::Sticker(_) => Self::Tile,
+            _ => Self::Conversation,
+        }
+    }
+    fn limits(self) -> (usize, usize) {
+        const MIB: usize = 1024 * 1024;
+        match self {
+            Self::Avatar => (96, 4 * MIB),
+            Self::Tile => (224, 12 * MIB),
+            Self::Preview => (16, 32 * MIB),
+            Self::Conversation => (128, 48 * MIB),
+        }
+    }
+    fn usage(self, images: &HashMap<ImageKey, ImageLoad>) -> (usize, usize) {
+        let mut unique = std::collections::HashSet::new();
+        let mut count = 0;
+        let mut bytes = 0;
+        for (key, image) in images {
+            if Self::of(key) != self || matches!(image, ImageLoad::Loading) {
+                continue;
+            }
+            count += 1;
+            if let ImageLoad::Ready(p) = image
+                && unique.insert(Arc::as_ptr(&p.pixels))
+            {
+                bytes += p.bytes;
+            }
+        }
+        (count, bytes)
+    }
+}
+
 impl Worker {
     pub(super) fn sticker_collection(&mut self, collection: String) -> Result<()> {
         log::debug!(
@@ -83,11 +127,17 @@ impl Worker {
         {
             return Ok(());
         }
-        if matches!(
-            self.view.sticker_images.get(&key),
-            Some(ImageLoad::Loading | ImageLoad::Ready(_))
-        ) {
-            return Ok(());
+        match self.view.sticker_images.get(&key) {
+            Some(ImageLoad::Loading) => {
+                log::debug!("image request already pending");
+                return Ok(());
+            }
+            Some(ImageLoad::Ready(image)) => {
+                image.touch();
+                log::debug!("image memory hit");
+                return Ok(());
+            }
+            _ => log::debug!("image memory miss"),
         }
         let request = stickers::MediaRequest {
             backend: self
@@ -104,8 +154,7 @@ impl Worker {
             .ok_or(Error::MediaUnavailable)?
             .request(request)
         {
-            Arc::make_mut(&mut self.view.sticker_images)
-                .insert(key, ImageLoad::Failed(error.to_string()));
+            self.sticker_image_finished(key, Err(error.to_string()));
         }
         Ok(())
     }
@@ -122,30 +171,54 @@ impl Worker {
         {
             return;
         }
+        let bucket = Bucket::of(&key);
         let images = Arc::make_mut(&mut self.view.sticker_images);
-        self.image_order.retain(|old| old != &key);
-        self.image_order.push_back(key.clone());
         images.insert(
             key,
             match result {
-                Ok(image) => ImageLoad::Ready(image),
+                Ok(image) => ImageLoad::Ready(image.into()),
                 Err(error) => ImageLoad::Failed(error),
             },
         );
-        while images.len() > 128
-            || images
-                .values()
-                .filter_map(|s| match s {
-                    ImageLoad::Ready(p) => Some(p.bytes),
-                    _ => None,
-                })
-                .sum::<usize>()
-                > 96 * 1024 * 1024
-        {
-            let Some(old) = self.image_order.pop_front() else {
+        let (max_count, max_bytes) = bucket.limits();
+        loop {
+            let (entries, bytes) = bucket.usage(images);
+            if entries <= max_count && bytes <= max_bytes {
+                log::debug!("image resident bucket={bucket:?} entries={entries} bytes={bytes}");
                 break;
+            }
+            let victim = images
+                .iter()
+                .filter(|(k, _)| Bucket::of(k) == bucket)
+                .filter_map(|(k, image)| match image {
+                    ImageLoad::Ready(image) => Some((image.last_use(), k)),
+                    ImageLoad::Failed(_) => Some((0, k)),
+                    ImageLoad::Loading => None,
+                })
+                .min_by_key(|(stamp, _)| *stamp)
+                .map(|(_, key)| key.clone());
+            let Some(victim) = victim else { break };
+            let reason = if bytes > max_bytes {
+                "bytes"
+            } else {
+                "entries"
             };
-            images.remove(&old);
+            log::debug!(
+                "image memory eviction bucket={bucket:?} reason={reason} entries={entries} bytes={bytes}"
+            );
+            images.remove(&victim);
+        }
+    }
+    pub(super) fn admit_thumbnail(&mut self, key: ImageKey, pixels: Arc<Pixels>) {
+        let images = &self.view.sticker_images;
+        if images.contains_key(&key) {
+            return;
+        }
+        let bucket = Bucket::of(&key);
+        let (count, bytes) = bucket.usage(images);
+        let (max_count, max_bytes) = bucket.limits();
+        if count < max_count && bytes + pixels.bytes <= max_bytes {
+            self.sticker_image_finished(key, Ok(pixels));
         }
     }
 }
@@ -408,8 +481,8 @@ struct CollectionJob {
     collection: String,
     collections: Arc<Vec<stickers::Collection>>,
 }
-#[derive(Default)]
 pub(super) struct CollectionLoader {
+    wake: SyncSender<Command>,
     running: Option<(
         Receiver<(String, Library)>,
         Arc<std::sync::atomic::AtomicBool>,
@@ -417,8 +490,12 @@ pub(super) struct CollectionLoader {
     pending: Option<CollectionJob>,
 }
 impl CollectionLoader {
-    pub(super) fn busy(&self) -> bool {
-        self.running.is_some()
+    pub(super) fn new(wake: SyncSender<Command>) -> Self {
+        Self {
+            wake,
+            running: None,
+            pending: None,
+        }
     }
     fn request(&mut self, job: CollectionJob) {
         if let Some((_, cancelled)) = &self.running {
@@ -446,6 +523,7 @@ impl CollectionLoader {
             let (tx, rx) = mpsc::sync_channel(1);
             let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let stop = cancelled.clone();
+            let wake = self.wake.clone();
             self.running = Some((rx, cancelled));
             thread::spawn(move || {
                 let started = Instant::now();
@@ -490,7 +568,11 @@ impl CollectionLoader {
                     started.elapsed().as_millis(),
                     stop.load(std::sync::atomic::Ordering::Acquire)
                 );
-                let _ = tx.send((job.account, library));
+                if tx.send((job.account, library)).is_ok() {
+                    // A full queue already guarantees the worker will drain
+                    // completions. Superseded jobs also wake the next tab.
+                    let _ = wake.try_send(Command::CollectionReady);
+                }
             });
         }
         result

@@ -521,6 +521,13 @@ fn worker_with_stale_login_and_retained_sends_stays_idle_on_connected_stream() {
     while summary_reads < 2 {
         let route = received.recv_timeout(Duration::from_secs(5)).unwrap();
         if route.starts_with("/v1/accounts/account/events?") {
+            if event_reads == 0 {
+                assert!(route.contains("newest=true"));
+                assert_eq!(summary_reads, 0);
+            } else {
+                assert!(route.contains("after=42"));
+                assert_eq!(summary_reads, 1);
+            }
             event_reads += 1;
         }
         if route.starts_with("/v1/accounts/account/threads?") {
@@ -528,8 +535,8 @@ fn worker_with_stale_login_and_retained_sends_stays_idle_on_connected_stream() {
         }
     }
     assert_eq!(
-        event_reads, 1,
-        "only startup establishes a REST event boundary"
+        event_reads, 2,
+        "startup establishes a boundary and replays changes once"
     );
     // Observe the actual worker across two former one-second polling intervals.
     assert!(matches!(
