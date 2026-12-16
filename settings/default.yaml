@@ -1,6 +1,13 @@
-# Closing the main window: keep_running or quit.
+# What happens when you close the main window.
+#   keep_running: stay in the background when the app can be reopened
+#   quit: quit the application
 closing: keep_running
-# Base text size in pixels, from 11 through 20.
+
+# The base text size in pixels, from 11 to 20.
 font_size: 14
-# Follow the operating system, reduce motion, or allow motion: system/on/off.
+
+# Whether to reduce motion.
+#   system: follow the operating system
+#   on: reduce motion
+#   off: allow motion
 reduce_motion: system

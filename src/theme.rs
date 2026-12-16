@@ -218,6 +218,11 @@ pub fn install(cx: &mut App) {
         // GPUI Kit draws a theme file's list highlight at 20% at most;
         // whochats' is solid.
         theme.colors.list_active = colors().selected_chat;
+        theme.colors.sidebar = colors().panel;
+        theme.colors.sidebar_accent = colors().selected_chat;
+        theme.colors.sidebar_foreground = colors().text;
+        theme.colors.sidebar_accent_foreground = colors().text;
+        theme.colors.sidebar_border = theme.colors.border;
     });
 }
 

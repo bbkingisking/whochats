@@ -742,13 +742,11 @@ mod tests {
                     cx.update(|cx| cx.quit());
                 })
                 .detach();
-                let opening = super::super::window::open(connection, cx);
+                let preferences = crate::settings::Preferences::open(settings_path).unwrap();
+                let opening = super::super::window::open(connection, preferences, cx);
                 cx.spawn(async move |cx| {
                     opening.await.unwrap();
-                    let available = cx.update(|cx| {
-                        cx.set_global(crate::settings::Preferences::for_test(settings_path));
-                        crate::tray::install_test_bridge(cx)
-                    });
+                    let available = cx.update(crate::tray::install_test_bridge);
                     let mut snapshot = Snapshot::default();
                     snapshot.account = Some(whochats::model::Account {
                         id: "synthetic".into(),

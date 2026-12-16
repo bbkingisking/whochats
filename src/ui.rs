@@ -189,15 +189,18 @@ impl ChatWindow {
         let quote_focus = cx.focus_handle();
         let mut font_size = crate::settings::Settings::get(cx).font_size;
         let preferences = vec![
-            cx.observe_global::<crate::settings::Preferences>(move |this, cx| {
-                let updated = crate::settings::Settings::get(cx).font_size;
-                if updated != font_size {
-                    font_size = updated;
-                    this.scroller
-                        .update(cx, |scroller, cx| scroller.remeasure(cx));
-                }
-                cx.notify();
-            }),
+            cx.observe(
+                &crate::settings::store(cx).clone(),
+                move |this, store, cx| {
+                    let updated = store.read(cx).get().font_size;
+                    if updated != font_size {
+                        font_size = updated;
+                        this.scroller
+                            .update(cx, |scroller, cx| scroller.remeasure(cx));
+                    }
+                    cx.notify();
+                },
+            ),
             cx.on_focus_in(&quote_focus, window, |this, window, cx| {
                 this.view_activity(window, cx);
             }),

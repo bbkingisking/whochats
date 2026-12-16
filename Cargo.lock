@@ -4819,6 +4819,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "lucille-settings"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde-saphyr 3.0.0",
+ "serde_json",
+ "serde_path_to_error",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "lucille-settings-gpui"
+version = "0.1.0"
+dependencies = [
+ "gpui-kit",
+ "lucille-settings",
+]
+
+[[package]]
 name = "lyon_geom"
 version = "1.0.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9651,6 +9671,8 @@ dependencies = [
  "jiff 1.0.3",
  "ksni",
  "log",
+ "lucille-settings",
+ "lucille-settings-gpui",
  "lz4_flex",
  "qoi",
  "qrcodegen",
@@ -9659,7 +9681,6 @@ dependencies = [
  "rqrr",
  "rusqlite",
  "serde",
- "serde-saphyr 3.0.0",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",

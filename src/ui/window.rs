@@ -14,7 +14,11 @@ pub(crate) enum Error {
     Window(#[source] anyhow::Error),
 }
 
-pub(crate) fn open(connection: Connection, cx: &mut gpui_kit::App) -> Task<Result<(), Error>> {
+pub(crate) fn open(
+    connection: Connection,
+    preferences: crate::settings::Preferences,
+    cx: &mut gpui_kit::App,
+) -> Task<Result<(), Error>> {
     log::debug!("Initializing fonts and UI components");
     if let Err(error) = crate::fonts::init(cx) {
         return Task::ready(Err(Error::Fonts(error)));
@@ -72,7 +76,7 @@ pub(crate) fn open(connection: Connection, cx: &mut gpui_kit::App) -> Task<Resul
     ]);
     cx.set_app_identity(crate::app::ID, crate::app::NAME);
     whochats::theme::install(cx);
-    crate::settings::init(cx);
+    crate::settings::install(preferences, cx);
     crate::settings_window::init(cx);
     super::lifecycle::init(connection.updates.listener(), cx);
     crate::notifications::init(cx);
@@ -228,6 +232,9 @@ mod tests {
     #[::core::prelude::v1::test]
     #[ignore = "requires a desktop session; uses synthetic snapshots only"]
     fn sign_in_hands_off_and_reauthentication_preserves_the_main_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let preferences =
+            crate::settings::Preferences::open(dir.path().join("settings.yaml")).unwrap();
         let completed = Arc::new(AtomicBool::new(false));
         let done = completed.clone();
         let (updates, receiver) = whochats::worker::updates::channel(8);
@@ -240,7 +247,7 @@ mod tests {
         gpui_kit::application()
             .with_assets(crate::assets::Assets)
             .run(move |cx| {
-                let opening = open(connection, cx);
+                let opening = open(connection, preferences, cx);
                 cx.spawn(async move |cx| {
                     opening.await.unwrap();
                     cx.background_executor()

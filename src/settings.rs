@@ -1,120 +1,39 @@
-use gpui_kit::{App, BorrowAppContext, Global, SharedString, component::Theme, px};
+use gpui_kit::{App, AppContext, Entity, Global, component::Theme, px};
+use lucille_settings::Store;
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsStr,
-    io::Write,
     path::{Path, PathBuf},
 };
 
 pub const FONT_SIZES: std::ops::RangeInclusive<u8> = 11..=20;
-pub const DEFAULT_FILE: &str = include_str!("../settings/default.yaml");
-const HEADER: &str = "# Whochats preferences. Changes apply when a window is activated.\n";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Closing {
-    #[default]
     KeepRunning,
     Quit,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReduceMotion {
-    #[default]
     System,
     On,
     Off,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct Settings {
     pub closing: Closing,
     pub font_size: u8,
     pub reduce_motion: ReduceMotion,
 }
 
-const DEFAULTS: Settings = Settings {
-    closing: Closing::KeepRunning,
-    font_size: 14,
-    reduce_motion: ReduceMotion::System,
-};
-
-impl Default for Settings {
-    fn default() -> Self {
-        DEFAULTS.clone()
-    }
-}
-
-/// File errors never replace a usable in-memory configuration.
-pub struct Preferences {
-    settings: Settings,
-    path: Option<PathBuf>,
-    pub problem: Option<SharedString>,
-}
-impl Global for Preferences {}
-
-impl Preferences {
-    #[cfg(test)]
-    pub(crate) fn for_test(path: PathBuf) -> Self {
-        Self::read(path)
-    }
-
-    fn read(path: PathBuf) -> Self {
-        let mut preferences = Self {
-            settings: Settings::default(),
-            path: Some(path),
-            problem: None,
-        };
-        preferences.reload();
-        preferences
-    }
-
-    fn reload(&mut self) {
-        let Some(path) = self.path.as_ref() else {
-            return;
-        };
-        match read(path) {
-            Ok(settings) => {
-                self.settings = settings;
-                self.problem = None;
-            }
-            Err(error) => self.problem = Some(error.into()),
-        }
-    }
-
-    fn change(&mut self, change: impl FnOnce(&mut Settings)) -> Result<(), String> {
-        // Check the disk again: a hand edit since activation must not be lost.
-        self.reload();
-        if let Some(problem) = &self.problem {
-            return Err(problem.to_string());
-        }
-        let mut next = self.settings.clone();
-        change(&mut next);
-        next.validate()?;
-        let path = self
-            .path
-            .as_ref()
-            .ok_or("Could not resolve the settings directory")?;
-        if next != self.settings {
-            save(path, &next)?;
-        }
-        self.settings = next;
-        Ok(())
-    }
-}
-
-impl Settings {
-    pub fn get(cx: &App) -> &Self {
-        cx.try_global::<Preferences>()
-            .map(|preferences| &preferences.settings)
-            .unwrap_or(&DEFAULTS)
-    }
-
-    pub fn defaults() -> &'static Self {
-        &DEFAULTS
-    }
+impl lucille_settings::Settings for Settings {
+    const DEFAULTS: &'static str = include_str!("../settings/default.yaml");
+    const HEADER: &'static str = include_str!("../settings/initial.yaml");
 
     fn validate(&self) -> Result<(), String> {
         if !FONT_SIZES.contains(&self.font_size) {
@@ -122,61 +41,21 @@ impl Settings {
         }
         Ok(())
     }
+}
 
-    pub fn update(cx: &mut App, change: impl FnOnce(&mut Self)) {
-        cx.update_global::<Preferences, _>(|preferences, _| {
-            if let Err(error) = preferences.change(change) {
-                preferences.problem = Some(error.into());
-            }
-        });
-        apply(cx);
+pub type Preferences = Store<Settings>;
+
+struct GlobalPreferences(Entity<Preferences>);
+impl Global for GlobalPreferences {}
+
+pub fn store(cx: &App) -> &Entity<Preferences> {
+    &cx.global::<GlobalPreferences>().0
+}
+
+impl Settings {
+    pub fn get(cx: &App) -> &Self {
+        store(cx).read(cx).get()
     }
-}
-
-fn parse(text: &str) -> Result<Settings, String> {
-    let blank = text
-        .lines()
-        .all(|line| line.trim().is_empty() || line.trim_start().starts_with('#'));
-    let settings = if blank {
-        Settings::default()
-    } else {
-        serde_saphyr::from_str::<Settings>(text).map_err(|error| error.to_string())?
-    };
-    settings.validate()?;
-    Ok(settings)
-}
-
-fn read(path: &Path) -> Result<Settings, String> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => parse(&text),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
-        Err(error) => Err(format!("Could not read settings.yaml: {error}")),
-    }
-}
-
-fn save(path: &Path, settings: &Settings) -> Result<(), String> {
-    let yaml = serde_saphyr::to_string(settings).map_err(|error| error.to_string())?;
-    write_file(path, &format!("{HEADER}\n{yaml}"), false)
-}
-
-fn write_file(path: &Path, text: &str, readonly: bool) -> Result<(), String> {
-    let written = (|| -> anyhow::Result<()> {
-        let directory = path
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("Settings file needs a directory"))?;
-        std::fs::create_dir_all(directory)?;
-        let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
-        temporary.write_all(text.as_bytes())?;
-        temporary.as_file().sync_all()?;
-        if readonly {
-            let mut permissions = temporary.as_file().metadata()?.permissions();
-            permissions.set_readonly(true);
-            temporary.as_file().set_permissions(permissions)?;
-        }
-        temporary.persist(path)?;
-        Ok(())
-    })();
-    written.map_err(|error| format!("Could not save {}: {error}", path.display()))
 }
 
 fn config_path(xdg: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
@@ -191,42 +70,31 @@ fn config_path(xdg: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
         .map(|directory| directory.join("whochats/settings.yaml"))
 }
 
-pub fn path(cx: &App) -> Option<&Path> {
-    cx.try_global::<Preferences>()?.path.as_deref()
-}
-
-pub fn init(cx: &mut App) {
-    log::debug!("Loading application preferences");
-    let preferences = match config_path(
+pub fn path() -> Option<PathBuf> {
+    config_path(
         std::env::var_os("XDG_CONFIG_HOME").as_deref(),
         std::env::var_os("HOME").as_deref(),
-    ) {
-        Some(path) => Preferences::read(path),
-        None => Preferences {
-            settings: Settings::default(),
-            path: None,
-            problem: Some(
-                "An absolute XDG_CONFIG_HOME or HOME is required to save preferences".into(),
-            ),
-        },
-    };
-    log::debug!(
-        "Preferences loaded (using_defaults_or_retained_values={})",
-        preferences.problem.is_some()
-    );
-    cx.set_global(preferences);
+    )
+}
+
+pub fn install(preferences: Preferences, cx: &mut App) {
+    let store = cx.new(|_| preferences);
+    cx.observe(&store, |_, cx| apply(cx)).detach();
+    cx.set_global(GlobalPreferences(store));
     apply(cx);
 }
 
 pub fn reload(cx: &mut App) {
-    log::debug!("Reloading application preferences");
-    cx.update_global::<Preferences, _>(|preferences, _| preferences.reload());
-    apply(cx);
+    let _ = lucille_settings_gpui::edit(&store(cx).clone(), cx, Store::reload);
 }
 
 fn apply(cx: &mut App) {
     use gpui_kit::base::{ReduceMotionPreference, set_reduce_motion_preference};
-    let settings = Settings::get(cx).clone();
+    let preferences = store(cx).read(cx);
+    if let Some(problem) = preferences.problem() {
+        log::warn!("Preferences: {problem}");
+    }
+    let settings = preferences.get().clone();
     Theme::update(cx, |theme| theme.font_size = px(settings.font_size.into()));
     set_reduce_motion_preference(
         match settings.reduce_motion {
@@ -239,93 +107,42 @@ fn apply(cx: &mut App) {
     cx.refresh_windows();
 }
 
-pub fn edit_file(cx: &mut App) {
-    let Some(path) = path(cx).map(Path::to_owned) else {
-        return;
-    };
-    if !path.exists() {
-        if let Err(error) = save(&path, Settings::get(cx)) {
-            cx.update_global::<Preferences, _>(|preferences, _| {
-                preferences.problem = Some(error.into())
-            });
-            return;
-        }
-    }
-    cx.open_url(
-        &url::Url::from_file_path(path)
-            .expect("absolute settings path")
-            .to_string(),
-    );
-}
-
-pub fn open_defaults(cx: &mut App) {
-    let Some(path) = path(cx)
-        .and_then(Path::parent)
-        .map(|directory| directory.join("default-settings.yaml"))
-    else {
-        return;
-    };
-    match write_file(&path, DEFAULT_FILE, true) {
-        Ok(()) => cx.open_url(
-            &url::Url::from_file_path(path)
-                .expect("absolute settings path")
-                .to_string(),
-        ),
-        Err(error) => cx.update_global::<Preferences, _>(|preferences, _| {
-            preferences.problem = Some(error.into())
-        }),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn defaults_yaml_and_partial_edits_are_validated() {
-        assert_eq!(parse(DEFAULT_FILE).unwrap(), Settings::default());
-        assert_eq!(parse("# preferences\n").unwrap(), Settings::default());
+    fn legacy_yaml_and_manual_edits_use_the_whochats_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.yaml");
+        std::fs::write(&path, "closing: quit\nfont_size: 18\nreduce_motion: on\n").unwrap();
+        let mut store = Store::<Settings>::open(&path).unwrap();
+        assert_eq!(store.problem(), None);
         assert_eq!(
-            parse("reduce_motion: on\n").unwrap().reduce_motion,
-            ReduceMotion::On
+            store.get(),
+            &Settings {
+                closing: Closing::Quit,
+                font_size: 18,
+                reduce_motion: ReduceMotion::On
+            }
         );
         for invalid in [
-            "font_size: 99",
-            "font_size: -1",
+            "font_size: 10",
+            "font_size: 21",
             "closing: hide_forever",
-            "unknown: true",
-            "font_size: [",
+            "reduce_motion: true",
         ] {
-            assert!(parse(invalid).is_err(), "{invalid}");
+            std::fs::write(&path, invalid).unwrap();
+            assert!(store.reload().is_err());
+            assert!(store.reset().is_err());
+            assert_eq!(store.get().font_size, 18);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
         }
-    }
-
-    #[test]
-    fn malformed_edits_keep_last_good_settings_and_are_never_overwritten() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("settings.yaml");
-        std::fs::write(&path, "font_size: 18\n").unwrap();
-        let mut preferences = Preferences::read(path.clone());
-        assert_eq!(preferences.settings.font_size, 18);
-        let malformed = "font_size: [broken\n";
-        std::fs::write(&path, malformed).unwrap();
-        preferences.reload();
-        assert_eq!(preferences.settings.font_size, 18);
-        assert!(preferences.problem.is_some());
-        assert!(
-            preferences
-                .change(|settings| settings.closing = Closing::Quit)
-                .is_err()
-        );
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), malformed);
-        std::fs::write(&path, "font_size: 16\n").unwrap();
-        preferences
-            .change(|settings| settings.closing = Closing::Quit)
-            .unwrap();
-        assert_eq!(read(&path).unwrap().closing, Closing::Quit);
-        assert_eq!(read(&path).unwrap().font_size, 16);
-        assert!(preferences.problem.is_none());
-        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+        std::fs::write(&path, "reduce_motion: off").unwrap();
+        store.reload().unwrap();
+        assert_eq!(store.get().reduce_motion, ReduceMotion::Off);
+        assert_eq!(store.get().closing, Closing::KeepRunning);
+        assert_eq!(store.get().font_size, 14);
     }
 
     #[test]

@@ -460,9 +460,10 @@ mod tests {
             whochats::theme::install(cx);
             crate::notifications::init(cx);
             super::super::lifecycle::init(updates.listener(), cx);
-            cx.set_global(crate::settings::Preferences::for_test(
-                directory.path().join("settings.yaml"),
-            ));
+            crate::settings::install(
+                crate::settings::Preferences::open(directory.path().join("settings.yaml")).unwrap(),
+                cx,
+            );
         });
         let (commands, _requests) = mpsc::sync_channel(64);
         let created = Rc::new(RefCell::new(None));

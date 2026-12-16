@@ -14,6 +14,10 @@ pub(crate) const NAME: &str = "Whochats";
 pub(crate) enum Error {
     #[error("Whochats does not accept command-line arguments")]
     Arguments,
+    #[error("An absolute XDG_CONFIG_HOME or HOME is required to locate settings.yaml")]
+    ConfigDirectory,
+    #[error("Could not initialize Whochats preferences")]
+    Preferences(#[from] lucille_settings::Error),
     #[cfg(target_os = "linux")]
     #[error("Could not coordinate with the running Whochats instance")]
     Instance(#[from] std::io::Error),
@@ -46,6 +50,7 @@ pub(crate) fn run() -> Result<()> {
     if std::env::args_os().len() != 1 {
         return Err(Error::Arguments);
     }
+    let settings_path = crate::settings::path().ok_or(Error::ConfigDirectory)?;
     #[cfg(target_os = "linux")]
     let instance = match crate::instance::start()? {
         crate::instance::Start::Primary(instance) => {
@@ -57,11 +62,12 @@ pub(crate) fn run() -> Result<()> {
             return Ok(());
         }
     };
+    let preferences = crate::settings::Preferences::open(settings_path)?;
     let (app, connection) = App::open(
         #[cfg(target_os = "linux")]
         instance,
     )?;
-    app.run(connection)
+    app.run(connection, preferences)
 }
 
 pub(crate) struct App {
@@ -99,7 +105,7 @@ impl App {
         ))
     }
 
-    fn run(self, connection: Connection) -> Result<()> {
+    fn run(self, connection: Connection, preferences: crate::settings::Preferences) -> Result<()> {
         let error = Rc::new(RefCell::new(None));
         let startup_error = error.clone();
         #[cfg(target_os = "linux")]
@@ -116,7 +122,7 @@ impl App {
             .run(move |cx| {
                 #[cfg(target_os = "linux")]
                 crate::tray::install(unread, cx);
-                let opening = crate::ui::open(connection, cx);
+                let opening = crate::ui::open(connection, preferences, cx);
                 #[cfg(target_os = "linux")]
                 if let Some(listener) = listener {
                     crate::instance::install(listener, cx);
