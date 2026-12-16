@@ -2257,7 +2257,7 @@ mod cache_probe {
     }
 
     #[test]
-    #[ignore = "requires wx-dev v4.6.1 and loopback sockets"]
+    #[ignore = "requires wx-dev v4.9.0 and loopback sockets"]
     fn switch_workload() {
         let engine = Engine::preview(None).unwrap();
         let backend = engine.backend();
@@ -2351,7 +2351,7 @@ mod cache_probe {
     }
 
     #[test]
-    #[ignore = "requires wx-dev v4.6.1 and loopback sockets"]
+    #[ignore = "requires wx-dev v4.9.0 and loopback sockets"]
     fn cache_workload() {
         let start = Instant::now();
         let engine = Engine::preview(None).unwrap();

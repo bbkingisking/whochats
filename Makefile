@@ -5,7 +5,7 @@ install:
 	install -Dm755 target/release/whochats "$(HOME)/bin/whochats"
 
 simulator-tools:
-	cargo install --locked --git https://github.com/thisnick/agent-wechat --tag v4.6.1 --no-default-features --bin wx-dev --root "$(CURDIR)/target/simulator-tools" --target-dir "$(CURDIR)/target/simulator-build" wechat-simulator
+	cargo install --locked --git https://github.com/thisnick/agent-wechat --tag v4.9.0 --no-default-features --bin wx-dev --root "$(CURDIR)/target/simulator-tools" --target-dir "$(CURDIR)/target/simulator-build" wechat-simulator
 
 simulator: simulator-tools
 	test ! -L ./simulator

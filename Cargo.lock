@@ -9199,8 +9199,8 @@ dependencies = [
 
 [[package]]
 name = "wechat-api"
-version = "4.6.1"
-source = "git+https://github.com/thisnick/agent-wechat?tag=v4.6.1#4de85f848b8517f50849e2fc4416160bbb44a9d7"
+version = "4.9.0"
+source = "git+https://github.com/thisnick/agent-wechat?tag=v4.9.0#0c398ff1d90cc8e487faa466f3fb1b7254c72680"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -9226,8 +9226,8 @@ dependencies = [
 
 [[package]]
 name = "wechat-call-contracts"
-version = "4.6.1"
-source = "git+https://github.com/thisnick/agent-wechat?tag=v4.6.1#4de85f848b8517f50849e2fc4416160bbb44a9d7"
+version = "4.9.0"
+source = "git+https://github.com/thisnick/agent-wechat?tag=v4.9.0#0c398ff1d90cc8e487faa466f3fb1b7254c72680"
 dependencies = [
  "schemars",
  "serde",
@@ -9237,8 +9237,8 @@ dependencies = [
 
 [[package]]
 name = "wechat-calls"
-version = "4.6.1"
-source = "git+https://github.com/thisnick/agent-wechat?tag=v4.6.1#4de85f848b8517f50849e2fc4416160bbb44a9d7"
+version = "4.9.0"
+source = "git+https://github.com/thisnick/agent-wechat?tag=v4.9.0#0c398ff1d90cc8e487faa466f3fb1b7254c72680"
 dependencies = [
  "anyhow",
  "opusic-c",
@@ -9249,8 +9249,8 @@ dependencies = [
 
 [[package]]
 name = "wechat-core"
-version = "4.6.1"
-source = "git+https://github.com/thisnick/agent-wechat?tag=v4.6.1#4de85f848b8517f50849e2fc4416160bbb44a9d7"
+version = "4.9.0"
+source = "git+https://github.com/thisnick/agent-wechat?tag=v4.9.0#0c398ff1d90cc8e487faa466f3fb1b7254c72680"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -9289,16 +9289,16 @@ dependencies = [
 
 [[package]]
 name = "wechat-error"
-version = "4.6.1"
-source = "git+https://github.com/thisnick/agent-wechat?tag=v4.6.1#4de85f848b8517f50849e2fc4416160bbb44a9d7"
+version = "4.9.0"
+source = "git+https://github.com/thisnick/agent-wechat?tag=v4.9.0#0c398ff1d90cc8e487faa466f3fb1b7254c72680"
 dependencies = [
  "anyhow",
 ]
 
 [[package]]
 name = "wechat-hub"
-version = "4.6.1"
-source = "git+https://github.com/thisnick/agent-wechat?tag=v4.6.1#4de85f848b8517f50849e2fc4416160bbb44a9d7"
+version = "4.9.0"
+source = "git+https://github.com/thisnick/agent-wechat?tag=v4.9.0#0c398ff1d90cc8e487faa466f3fb1b7254c72680"
 dependencies = [
  "anyhow",
  "axum",
@@ -9313,8 +9313,8 @@ dependencies = [
 
 [[package]]
 name = "wechat-media"
-version = "4.6.1"
-source = "git+https://github.com/thisnick/agent-wechat?tag=v4.6.1#4de85f848b8517f50849e2fc4416160bbb44a9d7"
+version = "4.9.0"
+source = "git+https://github.com/thisnick/agent-wechat?tag=v4.9.0#0c398ff1d90cc8e487faa466f3fb1b7254c72680"
 dependencies = [
  "anyhow",
  "gif",
@@ -9332,8 +9332,8 @@ dependencies = [
 
 [[package]]
 name = "wechat-platform"
-version = "4.6.1"
-source = "git+https://github.com/thisnick/agent-wechat?tag=v4.6.1#4de85f848b8517f50849e2fc4416160bbb44a9d7"
+version = "4.9.0"
+source = "git+https://github.com/thisnick/agent-wechat?tag=v4.9.0#0c398ff1d90cc8e487faa466f3fb1b7254c72680"
 dependencies = [
  "libc",
  "tempfile",
@@ -9342,8 +9342,8 @@ dependencies = [
 
 [[package]]
 name = "wechat-profile"
-version = "4.6.1"
-source = "git+https://github.com/thisnick/agent-wechat?tag=v4.6.1#4de85f848b8517f50849e2fc4416160bbb44a9d7"
+version = "4.9.0"
+source = "git+https://github.com/thisnick/agent-wechat?tag=v4.9.0#0c398ff1d90cc8e487faa466f3fb1b7254c72680"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -9373,8 +9373,8 @@ dependencies = [
 
 [[package]]
 name = "wechat-protocol"
-version = "4.6.1"
-source = "git+https://github.com/thisnick/agent-wechat?tag=v4.6.1#4de85f848b8517f50849e2fc4416160bbb44a9d7"
+version = "4.9.0"
+source = "git+https://github.com/thisnick/agent-wechat?tag=v4.9.0#0c398ff1d90cc8e487faa466f3fb1b7254c72680"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -9408,6 +9408,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "url",
+ "uuid",
  "webpki-roots",
  "wechat-media",
  "wechat-platform",
@@ -9416,8 +9417,8 @@ dependencies = [
 
 [[package]]
 name = "wechat-store"
-version = "4.6.1"
-source = "git+https://github.com/thisnick/agent-wechat?tag=v4.6.1#4de85f848b8517f50849e2fc4416160bbb44a9d7"
+version = "4.9.0"
+source = "git+https://github.com/thisnick/agent-wechat?tag=v4.9.0#0c398ff1d90cc8e487faa466f3fb1b7254c72680"
 dependencies = [
  "anyhow",
  "chrono",
