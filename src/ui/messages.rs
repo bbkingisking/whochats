@@ -314,7 +314,25 @@ impl ChatWindow {
         self.contact_avatar(id, name, 32.)
     }
 
-    pub(super) fn message_shell(&self, message: &Message, content: impl IntoElement) -> AnyElement {
+    pub(super) fn message_shell(
+        &self,
+        message: &Message,
+        cx: &Context<Self>,
+        content: impl IntoElement,
+    ) -> AnyElement {
+        if let Some(quote) = message.quote.as_ref().filter(|_| message.recall.is_none()) {
+            return self.message_component(
+                message,
+                div()
+                    .min_w_0()
+                    .max_w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(self.quoted_preview(message, quote, cx))
+                    .child(content),
+            );
+        }
         self.message_component(message, content)
     }
 
@@ -474,7 +492,7 @@ impl ChatWindow {
                     cx.open_url(&url);
                 });
             }
-            return self.message_shell(message, tile);
+            return self.message_shell(message, cx, tile);
         }
         self.message_component(
             message,

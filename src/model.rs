@@ -125,7 +125,12 @@ pub struct Quote {
 }
 impl Quote {
     pub fn navigation_id(&self) -> Option<u64> {
-        if matches!(self.state.as_deref(), Some("missing" | "recalled")) {
+        // Media replies carry a server ID and attribution but no embedded excerpt.
+        // The hub labels these "missing" even when it resolved the original.
+        if self.state.as_deref() == Some("recalled")
+            || (self.state.as_deref() == Some("missing")
+                && (self.embedded_text.is_some() || self.direction.is_none()))
+        {
             return None;
         }
         self.server_id

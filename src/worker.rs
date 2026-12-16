@@ -52,6 +52,7 @@ pub enum Command {
         created_at: Option<String>,
     },
     SendVideo {
+        reply: Option<crate::replies::Draft>,
         thread: String,
         path: PathBuf,
         quality: crate::model::VideoSendQuality,
@@ -59,12 +60,14 @@ pub enum Command {
         created_at: Option<String>,
     },
     SendImage {
+        reply: Option<crate::replies::Draft>,
         thread: String,
         path: PathBuf,
         key: String,
         created_at: Option<String>,
     },
     SendClipboardImage {
+        reply: Option<crate::replies::Draft>,
         thread: String,
         image: crate::attachments::StagedImage,
         key: String,
@@ -110,6 +113,7 @@ pub enum Command {
         draft: Option<StickerDraft>,
     },
     SendSticker {
+        reply: Option<crate::replies::Draft>,
         thread: String,
         draft: StickerDraft,
         key: String,
@@ -1501,27 +1505,30 @@ impl Worker {
                 Ok(())
             }
             Command::SendVideo {
+                reply,
                 thread,
                 path,
                 quality,
                 key,
                 created_at,
-            } => self.send_video(thread, path, quality, key, created_at),
+            } => self.send_video(thread, path, quality, reply, key, created_at),
             Command::SendClipboardImage {
+                reply,
                 thread,
                 image,
                 key,
                 created_at,
             } => {
                 let path = image.path().to_owned();
-                self.send_image_owned(thread, path, key, created_at, Some(image))
+                self.send_image_owned(thread, path, reply, key, created_at, Some(image))
             }
             Command::SendImage {
+                reply,
                 thread,
                 path,
                 key,
                 created_at,
-            } => self.send_image(thread, path, key, created_at),
+            } => self.send_image(thread, path, reply, key, created_at),
             Command::SendReply {
                 thread,
                 text,
@@ -1555,11 +1562,17 @@ impl Worker {
                 Ok(())
             }
             Command::SendSticker {
+                reply,
                 thread,
                 draft,
                 key,
                 created_at,
-            } => self.send_content(thread, SendContent::Sticker { draft }, key, created_at),
+            } => self.send_content(
+                thread,
+                SendContent::Sticker { draft, reply },
+                key,
+                created_at,
+            ),
             Command::PrepareSave(save) => self.prepare_save(save),
             Command::SavePrepared { id, result } => {
                 if let Some(save) = &mut self.view.media_save
@@ -1764,17 +1777,21 @@ impl Worker {
         match send.content {
             SendContent::Video {
                 source_id,
+                reply,
                 local_path: Some(path),
                 quality,
                 ..
             } if source_id.is_empty() => {
-                self.send_video(send.thread, path, quality, new_key, created_at)
+                self.send_video(send.thread, path, quality, reply, new_key, created_at)
             }
             SendContent::Image {
                 source_id,
+                reply,
                 local_path: Some(path),
                 ..
-            } if source_id.is_empty() => self.send_image(send.thread, path, new_key, created_at),
+            } if source_id.is_empty() => {
+                self.send_image(send.thread, path, reply, new_key, created_at)
+            }
             content => self.send_content(send.thread, content, new_key, created_at),
         }
     }

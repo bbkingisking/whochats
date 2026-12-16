@@ -7,12 +7,8 @@ type AttachmentPreview =
 
 impl ChatWindow {
     fn attachment_blocked(&self, thread: &str) -> Option<&'static str> {
-        if self.replies.contains_key(thread) {
-            Some("Photos and videos cannot quote a message; cancel the reply before attaching")
-        } else if self.view.selected.as_deref() != Some(thread) {
+        if self.view.selected.as_deref() != Some(thread) {
             Some("Wait for the conversation to finish loading before attaching")
-        } else if !matches!(self.submission, Submission::Idle) {
-            Some("Wait for the current message to finish sending before attaching")
         } else {
             None
         }
@@ -146,7 +142,7 @@ impl ChatWindow {
                 this.command(Command::StickerImage(key.clone()));
                 cx.notify();
             }));
-        self.message_shell(message, content)
+        self.message_shell(message, cx, content)
     }
 
     pub(super) fn photo_message(&self, message: &Message, cx: &mut Context<Self>) -> AnyElement {
@@ -227,7 +223,7 @@ impl ChatWindow {
                 this.command(Command::StickerImage(key.clone()));
                 cx.notify();
             }));
-        self.message_shell(message, content)
+        self.message_shell(message, cx, content)
     }
 
     pub(super) fn finish_photo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -449,6 +445,7 @@ impl ChatWindow {
             .into_owned();
         let owner = cx.entity().downgrade();
         let original = std::rc::Rc::new(std::cell::Cell::new(false));
+        let reply = self.replies.get(&thread).cloned();
         let preview = self.attachment_preview(&path, true, window, cx);
         window.open_dialog(cx, move |dialog, _, _| {
             let original = original.clone();
@@ -456,11 +453,15 @@ impl ChatWindow {
             let owner = owner.clone();
             let account = account.clone();
             let thread = thread.clone();
+            let reply = reply.clone();
             let path = path.clone();
             let filename = filename.clone();
             let ready = matches!(preview.borrow().as_ref(), Some(Ok(_)));
             let thumbnail = attachment_thumbnail(&preview);
             dialog
+                .when_some(reply.as_ref(), |dialog, draft| {
+                    dialog.child(quote_block(&draft.sender, &draft.preview))
+                })
                 .child(
                     div().flex().flex_col().gap_4().child(thumbnail).child(
                         gpui_kit::component::checkbox::Checkbox::new("video-original")
@@ -491,20 +492,29 @@ impl ChatWindow {
                                     cx.notify();
                                     return;
                                 }
+                                if this.replies.get(&thread) != reply.as_ref() {
+                                    this.notice =
+                                        Some("Reply changed. Attach the video again.".into());
+                                    cx.notify();
+                                    return;
+                                }
                                 let key = Uuid::new_v4().to_string();
                                 let created_at = Some(jiff::Timestamp::now().to_string());
                                 if this.command(Command::SendVideo {
+                                    reply: reply.clone(),
                                     quality,
                                     thread: thread.clone(),
                                     path: path.clone(),
                                     key: key.clone(),
                                     created_at: created_at.clone(),
                                 }) {
+                                    this.consume_reply(&thread);
                                     this.show_submission(
                                         PendingSend::new(
                                             &account,
                                             &thread,
                                             SendContent::Video {
+                                                reply: reply.clone(),
                                                 quality,
                                                 source_id: String::new(),
                                                 filename: filename.clone(),
@@ -544,17 +554,22 @@ impl ChatWindow {
             .to_string_lossy()
             .into_owned();
         let owner = cx.entity().downgrade();
+        let reply = self.replies.get(&thread).cloned();
         let preview = self.attachment_preview(&path, false, window, cx);
         window.open_dialog(cx, move |dialog, _, _| {
             let staged = staged.clone();
             let owner = owner.clone();
             let account = account.clone();
             let thread = thread.clone();
+            let reply = reply.clone();
             let path = path.clone();
             let filename = filename.clone();
             let thumbnail = attachment_thumbnail(&preview);
             let ready = matches!(preview.borrow().as_ref(), Some(Ok(_)));
             dialog
+                .when_some(reply.as_ref(), |dialog, draft| {
+                    dialog.child(quote_block(&draft.sender, &draft.preview))
+                })
                 .title("Send photo?")
                 .child(thumbnail)
                 .child(format!("{filename}\nTo: {title}"))
@@ -576,14 +591,17 @@ impl ChatWindow {
                                         cx.notify();
                                         return false;
                                     }
-                                    if this.replies.contains_key(&thread) {
-                                    this.notice = Some("Photos cannot quote a message; cancel the reply before sending".into());
-                                    cx.notify(); return false;
-                                }
-                                let key = Uuid::new_v4().to_string();
+                                    if this.replies.get(&thread) != reply.as_ref() {
+                                        this.notice =
+                                            Some("Reply changed. Attach the photo again.".into());
+                                        cx.notify();
+                                        return false;
+                                    }
+                                    let key = Uuid::new_v4().to_string();
                                     let created_at = Some(jiff::Timestamp::now().to_string());
                                     let command = if let Some(image) = &staged {
                                         Command::SendClipboardImage {
+                                            reply: reply.clone(),
                                             thread: thread.clone(),
                                             image: image.clone(),
                                             key: key.clone(),
@@ -591,6 +609,7 @@ impl ChatWindow {
                                         }
                                     } else {
                                         Command::SendImage {
+                                            reply: reply.clone(),
                                             thread: thread.clone(),
                                             path: path.clone(),
                                             key: key.clone(),
@@ -598,11 +617,13 @@ impl ChatWindow {
                                         }
                                     };
                                     if this.command(command) {
+                                        this.consume_reply(&thread);
                                         this.show_submission(
                                             PendingSend::new(
                                                 &account,
                                                 &thread,
                                                 SendContent::Image {
+                                                    reply: reply.clone(),
                                                     source_id: String::new(),
                                                     filename: filename.clone(),
                                                     local_path: Some(path.clone()),

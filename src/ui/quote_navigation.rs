@@ -184,7 +184,18 @@ impl ChatWindow {
         let source = message.id.clone();
         let account = self.view.account.as_ref().map(|account| account.id.clone());
         let thread = self.view.selected.clone();
-        let preview = quote_block(quote.sender(), unavailable.unwrap_or(quote.excerpt()));
+        let original = match resolved {
+            Resolution::Found(message) if quote.embedded_text.is_none() => {
+                Some(message.display_body())
+            }
+            _ => None,
+        };
+        let preview = quote_block(
+            quote.sender(),
+            unavailable
+                .or(original.as_deref())
+                .unwrap_or_else(|| quote.excerpt()),
+        );
         div()
             .id(SharedString::from(format!("quote-jump-{}", message.id)))
             .debug_selector({

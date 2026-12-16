@@ -74,10 +74,6 @@ enum Selection {
     None,
     Chat(String),
 }
-enum Submission {
-    Idle,
-    Sending { key: String },
-}
 #[derive(PartialEq, Eq)]
 enum RowIdentity {
     Date(Option<jiff::civil::Date>),
@@ -113,7 +109,6 @@ pub struct ChatWindow {
     rx: Option<whochats::worker::updates::Receiver>,
     view: Snapshot,
     selection: Selection,
-    submission: Submission,
     drafts: HashMap<String, String>,
     replies: HashMap<String, whochats::replies::Draft>,
     selected_messages: HashSet<String>,
@@ -332,7 +327,6 @@ impl ChatWindow {
             rx: Some(connection.updates),
             view: Snapshot::default(),
             selection: Selection::Initial,
-            submission: Submission::Idle,
             drafts: HashMap::new(),
             replies: HashMap::new(),
             selected_messages: HashSet::new(),
@@ -587,12 +581,6 @@ impl ChatWindow {
             self.input
                 .update(cx, |input, cx| input.set_value(draft, window, cx));
         }
-        if let Submission::Sending { key } = &self.submission
-            && let Some(send) = snapshot.local.outbox.iter().find(|s| &s.key == key)
-            && !send.stage.in_progress()
-        {
-            self.submission = Submission::Idle;
-        }
         let cleared = lifecycle::settle_drafts(
             &self.view,
             &snapshot,
@@ -754,10 +742,16 @@ impl ChatWindow {
             self.rows = std::sync::Arc::new(next);
         }
     }
+    fn consume_reply(&mut self, thread: &str) {
+        if self.replies.remove(thread).is_some() {
+            self.command(Command::StageReply {
+                thread: thread.to_owned(),
+                draft: None,
+            });
+        }
+    }
+
     fn show_submission(&mut self, send: PendingSend, cx: &mut Context<Self>) {
-        self.submission = Submission::Sending {
-            key: send.key.clone(),
-        };
         self.cleared_drafts.insert(send.key.clone());
         self.immediate.push(send);
         self.notice = None;
@@ -791,9 +785,6 @@ impl ChatWindow {
         }
     }
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.submission, Submission::Idle) {
-            return;
-        }
         let Selection::Chat(thread) = &self.selection else {
             return;
         };
@@ -866,7 +857,7 @@ impl ChatWindow {
                 PendingSend::new(&account, &thread, content, key).with_created_at(created_at),
                 cx,
             );
-            self.replies.remove(&thread);
+            self.consume_reply(&thread);
             self.drafts.remove(&thread);
             self.input
                 .update(cx, |input, cx| input.set_value("", window, cx));
@@ -886,7 +877,7 @@ impl ChatWindow {
                 .line_height(px(22.))
                 .child(text.clone())
                 .into_any_element(),
-            SendContent::Sticker { draft } => self.pending_sticker(draft),
+            SendContent::Sticker { draft, .. } => self.pending_sticker(draft),
             SendContent::Video { filename, .. } | SendContent::Image { filename, .. } => {
                 Attachment::new()
                     .status(if settled {
@@ -927,13 +918,9 @@ impl ChatWindow {
             .flex()
             .flex_col()
             .gap_2()
-            .when_some(
-                match &send.content {
-                    SendContent::Reply { draft, .. } => Some(draft),
-                    _ => None,
-                },
-                |content, draft| content.child(quote_block(&draft.sender, &draft.preview)),
-            )
+            .when_some(send.content.reply(), |content, draft| {
+                content.child(quote_block(&draft.sender, &draft.preview))
+            })
             .child(content)
             .when(matches!(send.stage, SendStage::Uncertain(_)), |content| {
                 content.child(
@@ -1387,8 +1374,7 @@ impl ChatWindow {
                 .into_any_element()
         };
         let composer_text = self.input.read(cx).value();
-        let can_send = matches!(self.submission, Submission::Idle)
-            && !composer_text.trim().is_empty()
+        let can_send = !composer_text.trim().is_empty()
             && composer_text.len() <= whochats::state::MAX_MESSAGE_TEXT_BYTES
             && self
                 .view
@@ -1533,74 +1519,45 @@ impl ChatWindow {
                                                     .text_color(colors().muted)
                                                     .tooltip("Attach image or video")
                                                     .accessibility_label("Attach image or video")
-                                                    .disabled(
-                                                        !ready
-                                                            || self.replies.contains_key(id)
-                                                            || !matches!(
-                                                                self.submission,
-                                                                Submission::Idle
-                                                            ),
-                                                    )
+                                                    .disabled(!ready)
                                                     .on_click(cx.listener(
                                                         |this, _, window, cx| {
                                                             this.choose_attachment(window, cx)
                                                         },
                                                     )),
                                             )
-                                            .child(self.sticker_popover(
-                                                !ready
-                                                    || !matches!(self.submission, Submission::Idle),
-                                                cx,
-                                            )),
+                                            .child(self.sticker_popover(!ready, cx)),
                                     )
                                     .addon(
                                         InputGroupAddon::new("composer-submit")
                                             .align(InputGroupAddonAlignment::InlineEnd)
-                                            .child(
-                                                if !composer_text.trim().is_empty()
-                                                    || matches!(
-                                                        self.submission,
-                                                        Submission::Sending { .. }
+                                            .child(if !composer_text.trim().is_empty() {
+                                                let label = "Send message";
+                                                Button::new("send")
+                                                    .icon(gpui_kit::assets::IconName::Send)
+                                                    .ghost()
+                                                    .w(px(40.))
+                                                    .h(px(40.))
+                                                    .text_color(colors().accent)
+                                                    .tooltip(label)
+                                                    .accessibility_label(label)
+                                                    .disabled(!can_send)
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.send(window, cx)
+                                                    }))
+                                            } else {
+                                                Button::new("voice-message")
+                                                    .icon(gpui_kit::assets::IconName::Mic)
+                                                    .ghost()
+                                                    .w(px(40.))
+                                                    .h(px(40.))
+                                                    .text_color(colors().muted)
+                                                    .tooltip("Voice messages aren’t available yet")
+                                                    .accessibility_label(
+                                                        "Voice messages aren’t available yet",
                                                     )
-                                                {
-                                                    let label = if matches!(
-                                                        self.submission,
-                                                        Submission::Sending { .. }
-                                                    ) {
-                                                        "Sending…"
-                                                    } else {
-                                                        "Send message"
-                                                    };
-                                                    Button::new("send")
-                                                        .icon(gpui_kit::assets::IconName::Send)
-                                                        .ghost()
-                                                        .w(px(40.))
-                                                        .h(px(40.))
-                                                        .text_color(colors().accent)
-                                                        .tooltip(label)
-                                                        .accessibility_label(label)
-                                                        .disabled(!can_send)
-                                                        .on_click(cx.listener(
-                                                            |this, _, window, cx| {
-                                                                this.send(window, cx)
-                                                            },
-                                                        ))
-                                                } else {
-                                                    Button::new("voice-message")
-                                                        .icon(gpui_kit::assets::IconName::Mic)
-                                                        .ghost()
-                                                        .w(px(40.))
-                                                        .h(px(40.))
-                                                        .text_color(colors().muted)
-                                                        .tooltip(
-                                                            "Voice messages aren’t available yet",
-                                                        )
-                                                        .accessibility_label(
-                                                            "Voice messages aren’t available yet",
-                                                        )
-                                                        .disabled(true)
-                                                },
-                                            ),
+                                                    .disabled(true)
+                                            }),
                                     ),
                             ),
                     ),

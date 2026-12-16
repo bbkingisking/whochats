@@ -83,12 +83,16 @@ pub const MAX_MESSAGE_TEXT_BYTES: usize = 64 * 1024;
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SendContent {
     Video {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply: Option<crate::replies::Draft>,
         source_id: String,
         filename: String,
         local_path: Option<PathBuf>,
         quality: crate::model::VideoSendQuality,
     },
     Image {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply: Option<crate::replies::Draft>,
         source_id: String,
         filename: String,
         #[serde(default)]
@@ -102,6 +106,8 @@ pub enum SendContent {
         draft: crate::replies::Draft,
     },
     Sticker {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply: Option<crate::replies::Draft>,
         draft: StickerDraft,
     },
 }
@@ -122,14 +128,24 @@ impl SendContent {
     }
     pub fn sticker(&self) -> Option<&StickerSource> {
         match self {
-            Self::Sticker { draft } => Some(&draft.source),
+            Self::Sticker { draft, .. } => Some(&draft.source),
             Self::Text { .. } | Self::Reply { .. } | Self::Image { .. } | Self::Video { .. } => {
                 None
             }
         }
     }
-    pub fn body(&self, thread: &str) -> serde_json::Value {
+    pub fn reply(&self) -> Option<&crate::replies::Draft> {
         match self {
+            Self::Reply { draft, .. } => Some(draft),
+            Self::Text { .. } => None,
+            Self::Image { reply, .. } | Self::Video { reply, .. } | Self::Sticker { reply, .. } => {
+                reply.as_ref()
+            }
+        }
+    }
+
+    pub fn body(&self, thread: &str) -> serde_json::Value {
+        let mut body = match self {
             Self::Video {
                 source_id, quality, ..
             } => {
@@ -138,16 +154,17 @@ impl SendContent {
             Self::Image { source_id, .. } => {
                 serde_json::json!({"kind":"image","threadId":thread,"sourceId":source_id,"imageQuality":"standard"})
             }
-            Self::Text { text } => {
+            Self::Text { text } | Self::Reply { text, .. } => {
                 serde_json::json!({"kind":"text", "threadId":thread, "text":text})
             }
-            Self::Reply { text, draft } => {
-                serde_json::json!({"kind":"text", "threadId":thread, "text":text, "quote":draft.reference})
-            }
-            Self::Sticker { draft } => {
+            Self::Sticker { draft, .. } => {
                 serde_json::json!({"kind":"sticker", "threadId":thread, "source":draft.source})
             }
+        };
+        if let Some(reply) = self.reply() {
+            body["quote"] = serde_json::json!(reply.reference);
         }
+        body
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -355,7 +372,7 @@ impl ClientState {
                     {
                         self.drafts.remove(&send.thread);
                     }
-                    SendContent::Sticker { draft }
+                    SendContent::Sticker { draft, .. }
                         if self
                             .sticker_drafts
                             .get(&send.thread)
@@ -453,7 +470,7 @@ mod tests {
             .begin_content(
                 "account",
                 "chat",
-                SendContent::Sticker { draft },
+                SendContent::Sticker { draft, reply: None },
                 "key".into(),
             )
             .unwrap();

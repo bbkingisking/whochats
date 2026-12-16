@@ -29,7 +29,6 @@ pub(super) struct Retained {
     connection: Option<Connection>,
     snapshot: Snapshot,
     selection: Selection,
-    submission: Submission,
     drafts: HashMap<String, String>,
     replies: HashMap<String, whochats::replies::Draft>,
     immediate: Vec<PendingSend>,
@@ -87,15 +86,6 @@ impl Retained {
             &mut self.replies,
             &self.cleared,
         );
-        if let Submission::Sending { key } = &self.submission
-            && snapshot
-                .local
-                .outbox
-                .iter()
-                .any(|send| &send.key == key && !send.stage.in_progress())
-        {
-            self.submission = Submission::Idle;
-        }
         if let Selection::Chat(thread) = &self.selection {
             snapshot.retain_selection(thread, &self.snapshot);
         }
@@ -142,7 +132,6 @@ impl Retained {
             .expect("connection is handed back once");
         let mut view = ChatWindow::new(connection, window, cx);
         view.selection = self.selection;
-        view.submission = self.submission;
         view.drafts = self.drafts;
         view.replies = self.replies;
         view.immediate = self.immediate;
@@ -194,7 +183,6 @@ impl ChatWindow {
             }),
             snapshot: std::mem::take(&mut self.view),
             selection: std::mem::replace(&mut self.selection, Selection::None),
-            submission: std::mem::replace(&mut self.submission, Submission::Idle),
             drafts: std::mem::take(&mut self.drafts),
             replies: std::mem::take(&mut self.replies),
             immediate: std::mem::take(&mut self.immediate),
@@ -587,7 +575,6 @@ mod tests {
                 }),
                 snapshot,
                 selection: Selection::Chat("chat".into()),
-                submission: Submission::Idle,
                 drafts: HashMap::from([("chat".into(), "latest edit".into())]),
                 replies: HashMap::new(),
                 immediate: Vec::new(),
@@ -710,9 +697,6 @@ mod tests {
             "key".into(),
         );
         hidden.immediate.push(send.clone());
-        hidden.submission = Submission::Sending {
-            key: send.key.clone(),
-        };
         send.stage = SendStage::Accepted;
         let mut snapshot = Snapshot::default();
         snapshot.selected = Some("chat".into());
@@ -720,7 +704,6 @@ mod tests {
         hidden.receive(snapshot.clone());
         assert_eq!(hidden.drafts["chat"], "latest edit");
         assert!(hidden.immediate.is_empty());
-        assert!(matches!(hidden.submission, Submission::Idle));
         hidden.drafts.insert("chat".into(), "older message".into());
         // Replayed acceptance cannot clear a later edit with identical text.
         hidden.receive(snapshot);

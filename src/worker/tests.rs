@@ -225,7 +225,7 @@ fn sticker_jobs_resume_by_job_id_and_do_not_clear_text() {
     };
     let (mut worker, directory) = submission_content(
         Some(r#"{"id":"sticker-job","state":"queued"}"#),
-        SendContent::Sticker { draft },
+        SendContent::Sticker { draft, reply: None },
     );
     worker.view.local = ClientState::load(&worker.settings.state_file).unwrap();
     let (backend, peer) = scripted_backend(vec![
@@ -771,6 +771,7 @@ fn dismissing_an_uncertain_send_requires_no_backend_and_preserves_its_recovery_k
 #[test]
 fn image_send_persists_uploaded_source_and_follows_job_without_clearing_draft() {
     let content = SendContent::Image {
+        reply: None,
         source_id: "owned-source".into(),
         filename: "holiday.png".into(),
         local_path: None,
@@ -814,6 +815,7 @@ fn invalid_photo_fails_locally_without_an_upload_or_send() {
         .send_image(
             "test-chat".into(),
             directory.join("not-photo.png"),
+            None,
             "invalid-photo-key".into(),
             None,
         )
@@ -904,6 +906,7 @@ fn completed_sticker_receipt_is_accepted_but_a_download_is_not_a_sent_message() 
             r#"{"kind":"sticker_send","state":"available","result":{"serverAcceptance":"accepted","serverMessageId":"sticker-server","messageId":"sticker-history"}}"#,
         ),
         SendContent::Sticker {
+            reply: None,
             draft: crate::stickers::StickerDraft {
                 source: crate::stickers::StickerSource::Saved {
                     sticker_id: "saved-one".into(),
@@ -1042,6 +1045,7 @@ fn closing_session_joins_workers_and_flushes_pending_drafts() {
 #[test]
 fn video_send_persists_uploaded_source_and_follows_job_without_clearing_draft() {
     let content = SendContent::Video {
+        reply: None,
         source_id: "owned-source".into(),
         filename: "holiday.mp4".into(),
         quality: crate::model::VideoSendQuality::Original,
@@ -1687,6 +1691,14 @@ fn clipboard_photo_is_journaled_before_upload_and_retained_through_restart_and_r
     let timestamp = Some("2026-12-01T23:59:59Z".to_owned());
     worker
         .command(Command::SendClipboardImage {
+            reply: Some(crate::replies::Draft {
+                reference: crate::replies::Reference {
+                    message_id: "source".into(),
+                    server_id: "123".into(),
+                },
+                sender: "Sender".into(),
+                preview: "Original".into(),
+            }),
             thread: "test-chat".into(),
             image: staged,
             key: "photo-key".into(),
@@ -1706,6 +1718,10 @@ fn clipboard_photo_is_journaled_before_upload_and_retained_through_restart_and_r
             "upload_image" => Ok(json!({"id":"uploaded-photo"})),
             "send" => {
                 assert_eq!(args["key"], "retry-photo");
+                assert_eq!(
+                    args["body"]["quote"],
+                    json!({"messageId":"source","serverId":"123"})
+                );
                 assert!(
                     matches!(&journal.outbox[1].content, SendContent::Image { source_id, .. } if source_id == "uploaded-photo")
                 );
@@ -1744,6 +1760,7 @@ fn staged_cleanup_preserves_uncertain_consumers_and_external_files() {
             "test-account",
             "test-chat",
             SendContent::Image {
+                reply: None,
                 source_id: "uploaded".into(),
                 filename: "screenshot.png".into(),
                 local_path: Some(path.clone()),
@@ -1787,6 +1804,7 @@ fn clipboard_save_failure_prevents_upload_and_keeps_bytes_until_dismissed() {
     assert!(
         worker
             .command(Command::SendClipboardImage {
+                reply: None,
                 thread: "test-chat".into(),
                 image,
                 key: "photo".into(),

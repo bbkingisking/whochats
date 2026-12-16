@@ -293,14 +293,14 @@ impl ChatWindow {
         let Some(account) = self.view.account.as_ref() else {
             return;
         };
-        if !matches!(self.submission, Submission::Idle)
-            || self.view.selected.as_ref() != Some(thread)
+        if self.view.selected.as_ref() != Some(thread)
             || !account.authenticated
             || account.connection != "online"
         {
             return;
         }
         let account = account.id.clone();
+        let reply = self.replies.get(thread).cloned();
         if self
             .view
             .local
@@ -312,6 +312,8 @@ impl ChatWindow {
                     && !send.dismissed
                     && send.account == account
                     && send.content.sticker() == Some(&draft.source)
+                    && send.content.reply().map(|d| &d.reference)
+                        == reply.as_ref().map(|d| &d.reference)
                     && (send.stage.in_progress() || matches!(send.stage, SendStage::Uncertain(_)))
             })
         {
@@ -324,16 +326,23 @@ impl ChatWindow {
         let key = Uuid::new_v4().to_string();
         let created_at = Some(jiff::Timestamp::now().to_string());
         if self.command(Command::SendSticker {
+            reply: reply.clone(),
             thread: thread.clone(),
             draft: draft.clone(),
             key: key.clone(),
             created_at: created_at.clone(),
         }) {
             self.show_submission(
-                PendingSend::new(&account, &thread, SendContent::Sticker { draft }, key)
-                    .with_created_at(created_at),
+                PendingSend::new(
+                    &account,
+                    &thread,
+                    SendContent::Sticker { draft, reply },
+                    key,
+                )
+                .with_created_at(created_at),
                 cx,
             );
+            self.consume_reply(&thread);
             self.stickers.close();
         }
         cx.notify();
@@ -636,12 +645,13 @@ impl ChatWindow {
             .map(ImageTarget::ConversationSticker)
             .unwrap_or_else(|| ImageTarget::Message(message.id.clone()));
         let Some(key) = self.image_key(target, true) else {
-            return self.message_shell(message, div().text_sm().child(message.display_body()));
+            return self.message_shell(message, cx, div().text_sm().child(message.display_body()));
         };
         let visual = self.sticker_visual(&key, 160.);
         let retry = key.clone();
         self.message_shell(
             message,
+            cx,
             div().flex().flex_col().gap_1().child(visual).when(
                 matches!(
                     self.view.sticker_images.get(&key),
@@ -825,9 +835,9 @@ mod tests {
         ui.update_images(&view);
         assert!(ui.visuals.is_empty());
     }
-    #[gpui::test]
-    fn picker_is_anchored_dismisses_outside_and_loads_animation_only_on_hover(
+    fn with_sticker_chat(
         cx: &mut TestAppContext,
+        test: impl FnOnce(Entity<ChatWindow>, &mut VisualTestContext, mpsc::Receiver<Command>),
     ) {
         let directory = tempfile::tempdir().unwrap();
         let (_updates, updates) = whochats::worker::updates::channel(8);
@@ -852,7 +862,7 @@ mod tests {
             target: ImageTarget::Sticker(source.clone()),
             animated: false,
         };
-        let (root, window) = cx.add_window_view(move |window, cx| {
+        let (_root, window) = cx.add_window_view(move |window, cx| {
             let chat = cx.new(|cx| {
                 let mut chat = ChatWindow::new(
                     Connection {
@@ -903,6 +913,70 @@ mod tests {
             Root::new(chat, window, cx)
         });
         let chat = created.borrow_mut().take().unwrap();
+        test(chat, window, requests);
+    }
+
+    #[gpui::test]
+    fn sticker_reply_keeps_text_and_allows_an_immediate_follow_up(cx: &mut TestAppContext) {
+        with_sticker_chat(cx, |chat, window, requests| {
+            let reply = whochats::replies::Draft {
+                reference: whochats::replies::Reference {
+                    message_id: "original".into(),
+                    server_id: "123".into(),
+                },
+                sender: "Sender".into(),
+                preview: "Original".into(),
+            };
+            window.update(|window, cx| {
+                chat.update(cx, |chat, cx| {
+                    chat.input
+                        .update(cx, |input, cx| input.set_value("follow-up", window, cx));
+                    chat.replies.insert("chat".into(), reply.clone());
+                    chat.send_sticker(
+                        StickerDraft {
+                            source: whochats::stickers::StickerSource::Saved {
+                                sticker_id: "animated".into(),
+                            },
+                            label: "Animated".into(),
+                        },
+                        cx,
+                    );
+                    assert_eq!(chat.immediate[0].content.reply(), Some(&reply));
+                    assert_eq!(chat.input.read(cx).value().as_ref(), "follow-up");
+                    assert!(!chat.replies.contains_key("chat"));
+                    chat.send(window, cx);
+                    assert_eq!(chat.immediate.len(), 2);
+                    assert!(chat.input.read(cx).value().is_empty());
+                })
+            });
+            let mut sends = requests.try_iter().filter(|command| {
+                matches!(
+                    command,
+                    Command::SendSticker { .. } | Command::Send { .. } | Command::SendReply { .. }
+                )
+            });
+            assert!(
+                matches!(sends.next(), Some(Command::SendSticker { reply: Some(target), .. }) if target == reply)
+            );
+            assert!(
+                matches!(sends.next(), Some(Command::Send { text, .. }) if text == "follow-up")
+            );
+            assert!(sends.next().is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn picker_is_anchored_dismisses_outside_and_loads_animation_only_on_hover(
+        cx: &mut TestAppContext,
+    ) {
+        with_sticker_chat(cx, check_picker);
+    }
+
+    fn check_picker(
+        chat: Entity<ChatWindow>,
+        window: &mut VisualTestContext,
+        requests: mpsc::Receiver<Command>,
+    ) {
         let redraw =
             |window: &mut VisualTestContext| window.update(|window, cx| window.draw(cx).clear(cx));
         redraw(window);
@@ -1076,6 +1150,5 @@ mod tests {
             assert!(chat.read(cx).input.read(cx).value().len() > oversized.len());
         });
         assert!(window.debug_bounds("composer-alert").is_none());
-        drop(root);
     }
 }

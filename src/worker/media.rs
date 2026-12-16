@@ -229,11 +229,13 @@ impl Worker {
         thread: String,
         path: PathBuf,
         quality: crate::model::VideoSendQuality,
+        reply: Option<crate::replies::Draft>,
         key: String,
         created_at: Option<String>,
     ) -> Result<()> {
         let account = self.view.account.clone().ok_or(Error::NoAccount)?;
         let mut content = SendContent::Video {
+            reply,
             source_id: String::new(),
             filename: path
                 .file_name()
@@ -287,15 +289,17 @@ impl Worker {
         &mut self,
         thread: String,
         path: PathBuf,
+        reply: Option<crate::replies::Draft>,
         key: String,
         created_at: Option<String>,
     ) -> Result<()> {
-        self.send_image_owned(thread, path, key, created_at, None)
+        self.send_image_owned(thread, path, reply, key, created_at, None)
     }
     pub(super) fn send_image_owned(
         &mut self,
         thread: String,
         path: PathBuf,
+        reply: Option<crate::replies::Draft>,
         key: String,
         created_at: Option<String>,
         staged: Option<crate::attachments::StagedImage>,
@@ -311,8 +315,9 @@ impl Worker {
             &account.id,
             &thread,
             SendContent::Image {
+                reply,
                 source_id: String::new(),
-                filename: filename.clone(),
+                filename,
                 local_path: Some(path.clone()),
             },
             key.clone(),
@@ -361,18 +366,18 @@ impl Worker {
         })();
         match result {
             Ok(source_id) => {
-                let content = SendContent::Image {
-                    source_id,
-                    filename,
-                    local_path: Some(path),
-                };
-                self.view
+                let send = self
+                    .view
                     .local
                     .outbox
                     .iter_mut()
                     .find(|send| send.key == key)
-                    .unwrap()
-                    .content = content.clone();
+                    .unwrap();
+                let SendContent::Image { source_id: id, .. } = &mut send.content else {
+                    unreachable!()
+                };
+                *id = source_id;
+                let content = send.content.clone();
                 self.submit_content(thread, content, key)
             }
             Err(error) => {
