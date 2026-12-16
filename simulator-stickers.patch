@@ -1,0 +1,137 @@
+--- a/wechat-core/src/upstream.rs
++++ b/wechat-core/src/upstream.rs
+@@ -658,6 +658,17 @@
+             }
+         )
+     }
++    /// Simulator-only submission of the already prepared sticker message.
++    fn submit_simulator_sticker(
++        &self,
++        _state: &mut AccountState,
++        _destination: &str,
++        _client_id: &str,
++        _created_at: u32,
++        _xml: &str,
++    ) -> Result<MediaSendResult> {
++        bail!(codes::UNSUPPORTED_SIMULATOR_OPERATION)
++    }
+     fn submit_media(
+         &self,
+         _state: &mut AccountState,
+--- a/wechat-core/src/sticker_send.rs
++++ b/wechat-core/src/sticker_send.rs
+@@ -317,6 +317,41 @@
+             self.phase_media(account, id, "submitting")?;
+             plan.submitted = true;
+             self.save_sticker_send_plan(account, id, &plan)?;
++            if self.upstream.kind() == crate::upstream::UpstreamKind::Simulator {
++                use wechat_protocol::media_send::SendStatus;
++                let mut state = self.resume_media_state(account, id, &plan.fence)?;
++                let receipt = permit.transfer(self, account, || {
++                    self.upstream.submit_simulator_sticker(
++                        &mut state,
++                        &plan.request.thread_id,
++                        &plan.client_id,
++                        plan.created_at,
++                        &plan.xml,
++                    )
++                })?;
++                self.resume_media_state(account, id, &plan.fence)?;
++                match receipt.status {
++                    SendStatus::Rejected => {
++                        return Err(anyhow::Error::new(StickerServiceRejected {
++                            stage: "sticker_send",
++                            code: receipt.service_code,
++                        })
++                        .context(codes::STICKER_SEND_REJECTED));
++                    }
++                    SendStatus::ServerAccepted if receipt.client_id_matches == Some(true) => {
++                        let server = receipt
++                            .server_message_id
++                            .filter(|s| s.parse::<u64>().is_ok_and(|id| id > 0))
++                            .context(codes::STICKER_SUBMISSION_NEEDS_REVIEW)?;
++                        plan.server_id = Some(server);
++                        plan.offset = u32::try_from(bytes.len())?;
++                        plan.submitted = false;
++                        self.save_sticker_send_plan(account, id, &plan)?;
++                        break;
++                    }
++                    _ => bail!(codes::STICKER_SUBMISSION_NEEDS_REVIEW),
++                }
++            }
+             let chunk = wire::StickerSendChunk {
+                 id: &plan.content_id,
+                 recipient: &plan.request.thread_id,
+--- a/wechat-simulator/src/adapter.rs
++++ b/wechat-simulator/src/adapter.rs
+@@ -284,6 +284,27 @@
+             self.session(state)?,
+         )))
+     }
++    fn submit_simulator_sticker(
++        &self,
++        state: &mut AccountState,
++        destination: &str,
++        client_id: &str,
++        created_at: u32,
++        xml: &str,
++    ) -> Result<wechat_protocol::media_send::MediaSendResult> {
++        media::submit_message(
++            self,
++            self.session(state)?,
++            MediaRequest::Submit {
++                destination: destination.into(),
++                client_id: client_id.into(),
++                created_at,
++                message_type: 47,
++                content: xml.into(),
++                voice: None,
++            },
++        )
++    }
+     fn submit_media(
+         &self,
+         state: &mut AccountState,
+--- a/wechat-simulator/src/media_adapter.rs
++++ b/wechat-simulator/src/media_adapter.rs
+@@ -316,9 +316,10 @@
+             .context(codes::UNSUPPORTED_SIMULATOR_OPERATION)?;
+         content.insert_str(end, &ext);
+     }
+-    let reply: SendReply = upstream.rpc(&Request::Media {
++    submit_message(
++        upstream,
+         session,
+-        request: MediaRequest::Submit {
++        MediaRequest::Submit {
+             destination: input.destination.into(),
+             client_id: input.client_id.into(),
+             created_at: input.created_at,
+@@ -326,7 +327,15 @@
+             content,
+             voice,
+         },
+-    })?;
++    )
++}
++
++pub(super) fn submit_message(
++    upstream: &SimulatorUpstream,
++    session: Session,
++    request: MediaRequest,
++) -> Result<MediaSendResult> {
++    let reply: SendReply = upstream.rpc(&Request::Media { session, request })?;
+     Ok(MediaSendResult {
+         status: if reply.accepted {
+             SendStatus::ServerAccepted
+--- a/wechat-simulator/src/media_engine.rs
++++ b/wechat-simulator/src/media_engine.rs
+@@ -88,7 +88,7 @@
+                     && client_id.len() <= 200
+                     && !client_id.chars().any(char::is_control)
+                     && created_at > 0
+-                    && [3, 34, 43, 49].contains(&message_type)
++                    && [3, 34, 43, 47, 49].contains(&message_type)
+                     && !content.is_empty()
+                     && content.len() <= MAX_BODY,
+                 "invalid_media_send"

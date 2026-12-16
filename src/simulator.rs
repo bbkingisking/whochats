@@ -397,7 +397,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires wx-dev v4.9.0 (make simulator-tools); set WHOCHATS_WX_DEV"]
-    fn preview_accepts_replies_and_streamed_image_and_video_uploads() {
+    fn preview_accepts_text_photo_sticker_and_video_replies() {
         let engine = Engine::preview(None).unwrap();
         let backend = engine.backend();
         let chats: crate::model::Page<crate::model::Chat> = backend
@@ -447,6 +447,7 @@ mod tests {
                 "preview",
                 "sim_mei",
                 &crate::state::SendContent::Image {
+                    reply: reply.reply().cloned(),
                     source_id: source["id"].as_str().unwrap().into(),
                     filename: "photo.png".into(),
                     local_path: None,
@@ -455,6 +456,48 @@ mod tests {
             )
             .unwrap();
         wait_for_send(&backend, &key);
+
+        // A fresh preview has no Saved stickers. Prepare a synthetic one so this
+        // exercises the same sticker job without depending on a user's profile.
+        let post = |route: &str, key: &str, body: &Value| -> Value {
+            Backend::json(
+                backend
+                    .account(reqwest::Method::POST, "preview", &[route])
+                    .unwrap()
+                    .header("Idempotency-Key", key)
+                    .json(body),
+            )
+            .unwrap()
+        };
+        let preparation = post(
+            "sticker-preparations",
+            "prepare-test-sticker",
+            &json!({"sourceId":source["id"], "fit":false}),
+        );
+        let id = preparation["id"].as_str().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let job: Value = backend.job("preview", id).unwrap();
+            if job["state"] == "available" {
+                break;
+            }
+            assert!(
+                matches!(job["state"].as_str(), Some("queued" | "running"))
+                    && Instant::now() < deadline,
+                "Sticker preparation failed: {job}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let sticker = json!({
+            "kind":"sticker", "threadId":"sim_mei",
+            "source":{"kind":"prepared", "preparationId":id},
+            "quote":reply.reply().unwrap().reference
+        });
+        let key = uuid::Uuid::new_v4().to_string();
+        let first = post("sends", &key, &sticker);
+        let receipt = wait_for_send(&backend, &key);
+        assert_eq!(receipt["result"]["serverAcceptance"], "accepted");
+        assert_eq!(post("sends", &key, &sticker)["id"], first["id"]);
 
         let scratch = tempfile::tempdir().unwrap();
         let path = scratch.path().join("movie.mp4");
@@ -484,6 +527,7 @@ mod tests {
                 "preview",
                 "sim_mei",
                 &crate::state::SendContent::Video {
+                    reply: reply.reply().cloned(),
                     source_id: source["id"].as_str().unwrap().into(),
                     filename: "movie.mp4".into(),
                     local_path: None,
@@ -493,6 +537,20 @@ mod tests {
             )
             .unwrap();
         wait_for_send(&backend, &key);
+        let history: crate::model::Page<crate::model::Message> = backend
+            .catalog("preview", "messages", Some("sim_mei"), Default::default())
+            .unwrap();
+        for kind in [3, 43, 47] {
+            assert!(
+                history.items.iter().any(|sent| sent.kind == kind
+                    && sent.direction == "outgoing"
+                    && sent
+                        .quote
+                        .as_ref()
+                        .is_some_and(|quote| quote.matches_original(message, "sim_mei"))),
+                "missing quote on outgoing message type {kind}"
+            );
+        }
     }
     #[test]
     #[ignore = "requires wx-dev v4.9.0 (make simulator-tools); set WHOCHATS_WX_DEV"]

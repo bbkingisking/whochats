@@ -4,8 +4,23 @@ install:
 	cargo build --release --locked --target-dir target
 	install -Dm755 target/release/whochats "$(HOME)/bin/whochats"
 
-simulator-tools:
-	cargo install --locked --git https://github.com/thisnick/agent-wechat --tag v4.9.0 --no-default-features --bin wx-dev --root "$(CURDIR)/target/simulator-tools" --target-dir "$(CURDIR)/target/simulator-build" wechat-simulator
+# v4.9.0 has no outbound sticker transport in wx-dev. Patch a private copy
+# of the locked workspace, leaving Cargo's checkout and the live hub untouched.
+WX_WORKSPACE := target/simulator-source/packages/native-client-rust
+
+$(WX_WORKSPACE)/.patched: simulator-stickers.patch Cargo.lock Makefile
+	@set -eu; \
+	manifest=$$(cargo metadata --locked --format-version 1 --filter-platform "$$(rustc -vV | sed -n 's/^host: //p')" | \
+		jq -er '.packages[] | select(.name == "wechat-hub") | .manifest_path'); \
+	mkdir -p "$(WX_WORKSPACE)"; \
+	git -C "$$(dirname "$$manifest")/../.." archive --output="$(CURDIR)/target/simulator-source/workspace.tar" HEAD; \
+	tar -xf target/simulator-source/workspace.tar -C "$(WX_WORKSPACE)"
+	git apply --directory="$(WX_WORKSPACE)/crates" simulator-stickers.patch
+	touch "$@"
+
+simulator-tools: $(WX_WORKSPACE)/.patched
+	cargo build --release --locked --no-default-features --bin wx-dev --manifest-path "$(WX_WORKSPACE)/crates/wechat-simulator/Cargo.toml" --target-dir target/simulator-build
+	install -Dm755 target/simulator-build/release/wx-dev target/simulator-tools/bin/wx-dev
 
 simulator: simulator-tools
 	test ! -L ./simulator
