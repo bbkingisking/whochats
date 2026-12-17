@@ -7,9 +7,14 @@ edition = "2024"
 default = ["bundled-fonts"]
 bundled-fonts = []
 simulator = []
+secret-service = ["dep:keyring"]
 x11 = ["gpui-kit/x11"]
 
 [dependencies]
+getrandom = "0.3"
+hkdf = "0.12"
+zeroize = "1"
+libc = "0.2"
 rusqlite = { version = "0.32", features = ["bundled-sqlcipher-vendored-openssl"] }
 wechat-hub = { git = "https://github.com/thisnick/agent-wechat", tag = "v4.9.0" }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "multipart"] }
@@ -36,6 +41,7 @@ url = "2"
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6.3", optional = true, features = ["sync-secret-service", "crypto-rust", "vendored"] }
 ksni = { version = "0.3.6", features = ["blocking"] }
 resvg = { version = "0.46", default-features = false }
 

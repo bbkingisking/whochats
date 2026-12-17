@@ -1,4 +1,5 @@
 //! Rebuildable frontend storage. Never put credentials, drafts or send state here.
+mod keys;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
@@ -50,11 +51,14 @@ pub(crate) fn profile(store: &str, account: &str) -> String {
     format!("{:x}", digest.finalize())
 }
 
-// Select plaintext explicitly. A locked provider returns an error, never a
-// plaintext key or permission to replace a file we cannot decrypt.
-pub(crate) type KeyProvider<'a> = dyn Fn(&str) -> Result<[u8; 32]> + 'a;
-pub(crate) type Protection<'a> = Option<&'a KeyProvider<'a>>;
-pub(crate) const PLAINTEXT: Protection<'static> = None;
+#[derive(Clone, Copy)]
+pub(crate) enum Protection {
+    Profile,
+    #[cfg(test)]
+    Test(Option<fn(&str) -> Result<[u8; 32]>>),
+}
+#[cfg(test)]
+pub(crate) const PLAINTEXT: Protection = Protection::Test(None);
 
 pub(crate) struct Database {
     pub conn: Connection,
@@ -96,6 +100,9 @@ fn rebuildable(error: &anyhow::Error, plaintext: bool) -> bool {
 fn plaintext_file(path: &Path) -> bool {
     use std::io::Read;
     let mut header = [0; 16];
+    if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
     let Ok(mut file) = fs::File::open(path) else {
         return false;
     };
@@ -155,7 +162,7 @@ impl Database {
         root: &Path,
         scope: &str,
         kind: Kind,
-        protection: Protection<'_>,
+        protection: Protection,
         schema: &str,
     ) -> Result<Self> {
         ensure!(
@@ -163,7 +170,7 @@ impl Database {
             "Invalid cache scope"
         );
         let (name, limit, version) = kind.settings();
-        let key = protection.map(|provider| provider(scope)).transpose()?;
+
         // The two media workers may race to create the very first WAL.
         // Serialize opening only, never ordinary queries or backend work.
         static OPEN: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -174,15 +181,24 @@ impl Database {
         // root's ancestry; the profile directory and files stay link-free.
         let dir = fs::canonicalize(root)?.join(scope);
         private_dir(&dir)?;
+        let lock = fs::File::open(&dir)?;
+        lock.lock()?;
+        let key = match protection {
+            Protection::Profile => Some(keys::database(&dir, scope, kind)?),
+            #[cfg(test)]
+            Protection::Test(provider) => provider
+                .map(|f| f(scope).map(zeroize::Zeroizing::new))
+                .transpose()?,
+        };
         let path = dir.join(name);
         // A disposable copy that is damaged, over budget or from another
         // schema is rebuilt once. NOTADB is also what a missing or wrong key
-        // reports, so it counts as damage only for a plaintext open of a file
+        // reports, so it counts as damage only for a file
         // that is empty or still carries SQLite's plaintext header. A file
         // that may be encrypted is never wiped without a working key.
-        let attempt = || Self::attempt(&path, kind, key.as_ref(), limit, version, schema);
+        let attempt = || Self::attempt(&path, kind, key.as_deref(), limit, version, schema);
         match attempt() {
-            Err(error) if rebuildable(&error, key.is_none() && plaintext_file(&path)) => {
+            Err(error) if rebuildable(&error, plaintext_file(&path)) => {
                 log::info!("cache rebuilding kind={kind:?} reason={}", reason(&error));
                 remove(&path)?;
                 attempt()
@@ -226,8 +242,14 @@ impl Database {
         )?;
         conn.busy_timeout(Duration::from_millis(250))?;
         if let Some(key) = key {
-            let encoded: String = key.iter().map(|b| format!("{b:02x}")).collect();
-            conn.pragma_update(None, "key", format!("x'{encoded}'"))
+            use std::fmt::Write;
+            let mut encoded = zeroize::Zeroizing::new(String::with_capacity(67));
+            encoded.push_str("x'");
+            for byte in key {
+                write!(&mut *encoded, "{byte:02x}")?;
+            }
+            encoded.push('\'');
+            conn.pragma_update(None, "key", encoded.as_str())
                 .map_err(|_| anyhow::anyhow!("Cache key rejected"))?;
             conn.query_row("PRAGMA cipher_version", [], |row| row.get::<_, String>(0))
                 .context("SQLCipher unavailable")?;

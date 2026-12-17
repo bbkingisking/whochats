@@ -41,7 +41,7 @@ impl Local {
         }
         if self.current.as_ref().is_none_or(|(id, _)| id != &scope) {
             let opened = cache::root().and_then(|root| {
-                Cache::profile(&root, &scope, cache::PLAINTEXT)
+                Cache::profile(&root, &scope, Protection::Profile)
                     .map_err(|_| log::warn!("Media cache unavailable"))
                     .ok()
             });
@@ -60,7 +60,7 @@ impl Cache {
     pub(super) fn make_read_only(&self) {
         self.0.conn.execute_batch("PRAGMA query_only=ON;").unwrap();
     }
-    fn profile(root: &Path, scope: &str, protection: Protection<'_>) -> Result<Self> {
+    fn profile(root: &Path, scope: &str, protection: Protection) -> Result<Self> {
         Ok(Self(
             Database::open(root, scope, Kind::Media, protection, SCHEMA)?,
             Default::default(),
@@ -213,8 +213,8 @@ mod tests {
     fn encrypted_database_survives_wrong_locked_and_missing_key() {
         let dir = tempdir().unwrap();
         let scope = cache::profile("store", "alice");
-        let open = |mode: Protection<'_>| Cache::profile(dir.path(), &scope, mode);
-        let mode: Protection = Some(&|_| Ok([23; 32]));
+        let open = |mode: Protection| Cache::profile(dir.path(), &scope, mode);
+        let mode = Protection::Test(Some(|_| Ok([23; 32])));
         let mut db = open(mode).unwrap();
         db.write("route", b"private payload").unwrap();
         drop(db);
@@ -224,8 +224,8 @@ mod tests {
                 .unwrap()
                 .starts_with(b"SQLite format 3")
         );
-        assert!(open(Some(&|_| anyhow::bail!("locked"))).is_err());
-        assert!(open(Some(&|_| Ok([1; 32]))).is_err());
+        assert!(open(Protection::Test(Some(|_| anyhow::bail!("locked")))).is_err());
+        assert!(open(Protection::Test(Some(|_| Ok([1; 32])))).is_err());
         assert!(open(cache::PLAINTEXT).is_err());
         assert_eq!(
             open(mode).unwrap().read("route").unwrap().unwrap(),

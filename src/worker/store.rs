@@ -138,7 +138,7 @@ impl Store {
         if self.open.as_ref().is_none_or(|open| open.scope != scope) {
             self.open = None;
             let root = self.root.as_deref()?;
-            match open(root, &scope, cache::PLAINTEXT) {
+            match open(root, &scope, Protection::Profile) {
                 Ok(db) => {
                     self.chats_changed = true;
                     self.open = Some(Open {
@@ -338,7 +338,7 @@ impl Store {
 #[error("stored record format changed")]
 struct FormatChanged;
 
-fn open(root: &Path, scope: &str, protection: Protection<'_>) -> anyhow::Result<Database> {
+fn open(root: &Path, scope: &str, protection: Protection) -> anyhow::Result<Database> {
     Database::open(root, scope, Kind::Conversations, protection, SCHEMA)
 }
 
