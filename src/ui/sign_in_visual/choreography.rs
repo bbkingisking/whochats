@@ -400,9 +400,89 @@ impl Animation {
     }
 }
 
+/// The expanded strip alternates opposite trigrams in each of four slots.
+/// The collapsed slot cycles through all eight in sequence.
+const STRIP_STEP: f64 = 30.;
+const TRIGRAM_WIDTH: f64 = 19.2;
+
+pub(super) fn strip_size(collapsed: bool) -> (f64, f64) {
+    if collapsed {
+        (38., 38.)
+    } else {
+        (3. * STRIP_STEP + TRIGRAM_WIDTH, 13.2)
+    }
+}
+
+pub fn strip(elapsed: Duration, collapsed: bool, reduced: bool) -> Vec<Rectangle> {
+    static ART: std::sync::LazyLock<Animation> = std::sync::LazyLock::new(Animation::default);
+    let count = if collapsed { 1 } else { 4 };
+    let period = 4. * STEP;
+    let (_, height) = strip_size(collapsed);
+    let width = if collapsed { 38. } else { TRIGRAM_WIDTH };
+    let time = if reduced {
+        0.
+    } else {
+        elapsed.as_secs_f64() * FPS
+    };
+    let mut bars = Vec::with_capacity(count * 12);
+    for slot in 0..count {
+        let local = time - slot as f64 * period / count as f64;
+        let phase = local.rem_euclid(period);
+        let turn = (local / period).floor() as i64;
+        let cell = if reduced {
+            slot
+        } else {
+            (slot as i64 + turn * count as i64).rem_euclid(8) as usize
+        };
+        let (x, y) = CELLS[cell];
+        for segment in &ART.segments[cell] {
+            let mut bar = segment.rect;
+            // Fit the painted bounds (18..82, 28..72), excluding the login artwork's margins.
+            bar.x = (bar.x - x - 18.) * width / 64. + slot as f64 * STRIP_STEP;
+            bar.y = (bar.y - y - 28.) * height / 44.;
+            bar.width *= width / 64.;
+            bar.height *= height / 44.;
+            bars.push(Rectangle {
+                opacity: 0.16,
+                ..bar
+            });
+            let draw = if reduced {
+                1.
+            } else {
+                ease((phase - segment.draw) / segment.duration)
+            };
+            let erase = period - DRAW_TOTAL + segment.draw;
+            let wipe = ease((phase - erase) / segment.duration);
+            bar.x += bar.width * wipe;
+            bar.width *= draw - wipe;
+            if bar.width > 0. {
+                bars.push(bar);
+            }
+        }
+    }
+    bars
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strip_loops_without_drift_and_respects_reduced_motion() {
+        for (collapsed, seconds) in [(true, 16), (false, 4)] {
+            let start = strip(Duration::ZERO, collapsed, false);
+            let right = start.iter().map(|b| b.x + b.width).fold(0., f64::max);
+            let bottom = start.iter().map(|b| b.y + b.height).fold(0., f64::max);
+            assert!((right - if collapsed { 38. } else { 109.2 }).abs() < 1e-9);
+            assert!((bottom - if collapsed { 38. } else { 13.2 }).abs() < 1e-9);
+            assert_eq!(start, strip(Duration::from_secs(seconds), collapsed, false));
+            assert_ne!(start, strip(Duration::from_millis(250), collapsed, false));
+            assert_eq!(
+                strip(Duration::ZERO, collapsed, true),
+                strip(Duration::from_secs(3), collapsed, true)
+            );
+        }
+    }
 
     #[test]
     fn later_heaven_layout_starts_at_zhen_and_runs_clockwise() {

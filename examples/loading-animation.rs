@@ -211,6 +211,13 @@ impl Render for Preview {
             .child(div().text_xl().child("Loading animation"))
             .child(
                 div()
+                    .flex()
+                    .gap_6()
+                    .child(whochats::sign_in_visual::connecting(false, window, cx))
+                    .child(whochats::sign_in_visual::connecting(true, window, cx)),
+            )
+            .child(
+                div()
                     .flex_1()
                     .min_h_0()
                     .w_full()

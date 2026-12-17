@@ -139,3 +139,47 @@ fn paint_logo(stage: Transform, window: &mut Window) {
     eye(35., 38.75, 2.25, window);
     eye(49., 38.75, 2.25, window);
 }
+
+pub fn connecting(collapsed: bool, window: &mut Window, cx: &App) -> impl IntoElement {
+    use std::{sync::LazyLock, time::Instant};
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    let reduced = cx.reduce_motion();
+    if !reduced && window.is_window_active() {
+        window.request_animation_frame();
+    }
+    let bars = super::choreography::strip(START.elapsed(), collapsed, reduced);
+    let (width, height) = super::choreography::strip_size(collapsed);
+    let (width, height) = (width as f32, height as f32);
+    div()
+        .id(if collapsed {
+            "connecting-small"
+        } else {
+            "connecting"
+        })
+        .min_w_0()
+        .w(px(width))
+        .h(px(38.))
+        .tooltip(|window, cx| {
+            gpui_kit::component::tooltip::Tooltip::new("Connecting…").build(window, cx)
+        })
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let scale = f32::from(bounds.size.width) / width;
+                    let transform = Transform {
+                        origin: bounds.origin
+                            + point(px(0.), (bounds.size.height - px(height * scale)) / 2.),
+                        scale,
+                    };
+                    for bar in bars {
+                        window.paint_quad(fill(
+                            transform.bounds(bar.x, bar.y, bar.width, bar.height),
+                            colors().sign_in_ink.opacity(bar.opacity as f32),
+                        ));
+                    }
+                },
+            )
+            .size_full(),
+        )
+}

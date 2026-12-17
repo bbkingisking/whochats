@@ -83,6 +83,7 @@ fn test_worker(backend: Backend, state_file: PathBuf) -> Worker {
         prefetch: prefetch::Prefetch::default(),
         selection_due: None,
         collection_loader: media::CollectionLoader::new(mpsc::sync_channel(1).0),
+        startup: None,
         store: Default::default(),
         unconfirmed: Default::default(),
     }
@@ -3269,6 +3270,20 @@ fn restart_restores_cached_conversations_and_replays_changes_made_while_closed()
     let mut second = test_worker(backend, state_file);
     second.store = store::Store::new(Some(cache.path().into()));
     second.view.local.selected = Some("test-chat".into());
+    second.view.local.account = Some("test-account".into());
+    second.view.local.signed_out = true;
+    second.prepare_startup();
+    assert!(!second.presentation().cached_startup);
+    second.view.local.signed_out = false;
+    second.view.account = None;
+    second.prepare_startup();
+    let mut preview = second.presentation();
+    assert!(preview.cached_startup);
+    assert!(!preview.account.as_ref().unwrap().authenticated);
+    assert_eq!(preview.messages[1].body, "two");
+    assert!(preview.select_cached("inactive"));
+    assert_eq!(preview.messages[0].body, "a");
+    assert!(second.events.is_none());
     second.poll().unwrap();
     peer.join().unwrap();
     assert_eq!(second.events.as_deref(), Some("42"));

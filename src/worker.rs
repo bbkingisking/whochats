@@ -221,6 +221,7 @@ pub struct Snapshot {
     pub revision: u64,
     pub generation: u64,
     pub notices: Arc<Vec<Notice>>,
+    pub cached_startup: bool,
     pub needs_profile: bool,
     pub login: crate::login::Login,
     pub logout_operation: Option<String>,
@@ -365,6 +366,11 @@ fn start_inner<G: Send + 'static>(
                     }
                 };
                 let engine = engine(&mut owner);
+                if engine.is_some() && worker.view.generation == 0 {
+                    worker.prepare_startup();
+                    // Route the first window before attempting any network reads.
+                    let _ = tx.send(worker.presentation());
+                }
                 let mut erase = None;
                 log::debug!(
                     "Backend worker ready (elapsed_us={}, outbox={})",
@@ -570,7 +576,7 @@ fn start_inner<G: Send + 'static>(
                     worker.persist();
                     worker.snapshot_history();
                     worker.view.revision = worker.view.revision.saturating_add(1);
-                    let mut snapshot = worker.view.clone();
+                    let mut snapshot = worker.presentation();
                     if snapshot.error.is_none() {
                         snapshot.error = worker.reader.as_ref().and_then(|r|r.error.clone());
                     }
@@ -647,6 +653,7 @@ struct Worker {
     prefetch: prefetch::Prefetch,
     selection_due: Option<Instant>,
     collection_loader: media::CollectionLoader,
+    startup: Option<store::Restored>,
     store: store::Store,
     /// Commits seen per cached conversation since its last history read.
     unconfirmed: HashMap<String, std::collections::HashSet<String>>,
@@ -688,6 +695,7 @@ impl Worker {
             prefetch: prefetch::Prefetch::default(),
             selection_due: None,
             collection_loader: media::CollectionLoader::new(event_commands.clone()),
+            startup: None,
             store: store::Store::new(crate::cache::root()),
             unconfirmed: HashMap::new(),
         })
@@ -826,6 +834,7 @@ impl Worker {
             self.prefetch.reset();
             self.cancel_reads();
             self.view.account = None;
+            self.startup = None;
             return self.create_profile();
         }
         if page.items.len() != 1 || page.next_cursor.is_some() {
@@ -1216,6 +1225,51 @@ impl Worker {
         self.store.chats_changed();
         Ok(())
     }
+    fn prepare_startup(&mut self) {
+        let local = &self.view.local;
+        if !local.signed_out
+            && let Some(id) = &local.account
+        {
+            self.startup = self
+                .store
+                .restore(self.settings.backend.cache_namespace(), id)
+                .filter(|cache| !cache.chats.is_empty());
+        }
+    }
+
+    // The preview never supplies credentials, event cursors or live worker state.
+    fn presentation(&self) -> Snapshot {
+        let mut snapshot = self.view.clone();
+        let (Some(cache), Some(id)) = (&self.startup, &snapshot.local.account) else {
+            return snapshot;
+        };
+        if snapshot.local.signed_out
+            || snapshot.needs_profile
+            || snapshot
+                .account
+                .as_ref()
+                .is_some_and(|a| a.id != *id || a.authenticated)
+        {
+            return snapshot;
+        }
+        snapshot.account.get_or_insert_with(|| Account {
+            id: id.clone(),
+            own_username: None,
+            authenticated: false,
+            connection: "reconnecting".into(),
+        });
+        snapshot.cached_startup = true;
+        snapshot.chats = cache.chats.clone();
+        snapshot.cached_history = Arc::new(cache.histories.clone());
+        if let Some(thread) = snapshot.local.selected.clone()
+            && snapshot.chats.iter().any(|chat| chat.id == thread)
+            && !snapshot.select_cached(&thread)
+        {
+            snapshot.selected = Some(thread);
+        }
+        snapshot
+    }
+
     /// Resume from the previous session's records for this profile. Restored
     /// conversations keep their stale marks; the restored event cursor then
     /// replays edits, recalls and commits made while Whochats was closed.
@@ -1223,7 +1277,11 @@ impl Worker {
         let (Some(backend), Some(account)) = (&self.backend, &self.view.account) else {
             return;
         };
-        let Some(mut restored) = self.store.restore(backend.cache_namespace(), &account.id) else {
+        let Some(mut restored) = self
+            .startup
+            .take()
+            .or_else(|| self.store.restore(backend.cache_namespace(), &account.id))
+        else {
             return;
         };
         if restored.histories.is_empty() && restored.chats.is_empty() {
@@ -1763,6 +1821,11 @@ impl Worker {
                 } else {
                     self.view.local.drafts.insert(thread, text);
                 }
+                Ok(())
+            }
+            Command::Select(thread) if self.startup.is_some() => {
+                self.view.local.selected = Some(thread);
+                self.selection_due = Some(Instant::now() + Duration::from_millis(300));
                 Ok(())
             }
             Command::Select(thread) => self.select(thread),

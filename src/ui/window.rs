@@ -80,8 +80,14 @@ pub(crate) fn open(
     crate::settings_window::init(cx);
     super::lifecycle::init(connection.updates.listener(), cx);
     crate::notifications::init(cx);
-    let opening = open_sign_in(Source::Startup(connection), cx);
     cx.spawn(async move |cx| {
+        let first = connection.updates.recv().await.unwrap_or_default();
+        if first.cached_startup || first.account.as_ref().is_some_and(|a| a.authenticated) {
+            return cx
+                .update(|cx| open_conversations(move |_| connection, first, None, cx))
+                .await;
+        }
+        let opening = cx.update(|cx| open_sign_in(Source::Startup(connection, first), cx));
         opening.await?;
         cx.update(|cx| cx.activate(true));
         Ok(())
@@ -94,7 +100,7 @@ pub(super) fn open_sign_in(
 ) -> Task<Result<(WindowHandle<Root>, Entity<LoginWindow>), Error>> {
     let active = match &source {
         Source::Reauthenticate { active, .. } => Some(active.clone()),
-        Source::Startup(_) => None,
+        Source::Startup(..) => None,
     };
     let view = Rc::new(RefCell::new(None));
     let created_view = view.clone();
@@ -132,9 +138,9 @@ pub(super) fn open_sign_in(
 }
 
 pub(super) fn open_conversations(
-    login: Entity<LoginWindow>,
+    connection: impl FnOnce(&mut App) -> Connection + 'static,
     snapshot: whochats::worker::Snapshot,
-    sign_in: AnyWindowHandle,
+    sign_in: Option<AnyWindowHandle>,
     cx: &mut App,
 ) -> Task<Result<(), Error>> {
     let opening = cx.open_window(
@@ -146,14 +152,7 @@ pub(super) fn open_conversations(
         ),
         move |window, cx| {
             let view = cx.new(|cx| {
-                // GPUI calls this builder only after the native window opens.
-                // Leave the connection with sign-in if opening the window fails.
-                let connection = login.update(cx, |login, _| {
-                    login
-                        .connection
-                        .take()
-                        .expect("startup owns its connection")
-                });
+                let connection = connection(cx);
                 let mut view = ChatWindow::new(connection, window, cx);
                 view.apply(snapshot, window, cx);
                 view
@@ -161,9 +160,11 @@ pub(super) fn open_conversations(
             super::lifecycle::attach(&view, window, cx);
             // Keep a window alive throughout the handoff so closing the sign-in
             // window cannot trigger the last-window quit handler.
-            window.on_next_frame(move |_, cx| {
-                let _ = sign_in.update(cx, |_, window, _| window.remove_window());
-            });
+            if let Some(sign_in) = sign_in {
+                window.on_next_frame(move |_, cx| {
+                    let _ = sign_in.update(cx, |_, window, _| window.remove_window());
+                });
+            }
             cx.new(|cx| Root::new(view, window, cx))
         },
     );
@@ -247,6 +248,7 @@ mod tests {
         gpui_kit::application()
             .with_assets(crate::assets::Assets)
             .run(move |cx| {
+                updates.send(Snapshot::default()).unwrap();
                 let opening = open(connection, preferences, cx);
                 cx.spawn(async move |cx| {
                     opening.await.unwrap();

@@ -2,7 +2,7 @@ use super::*;
 use whochats::sign_in_visual::{Visual, element};
 
 pub(super) enum Source {
-    Startup(Connection),
+    Startup(Connection, Snapshot),
     Reauthenticate {
         commands: SyncSender<Command>,
         snapshot: Snapshot,
@@ -24,9 +24,9 @@ pub(super) struct LoginWindow {
 impl LoginWindow {
     pub(super) fn new(source: Source, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (connection, tx, snapshot) = match source {
-            Source::Startup(connection) => {
+            Source::Startup(connection, snapshot) => {
                 let tx = connection.commands.clone();
-                (Some(connection), tx, Snapshot::default())
+                (Some(connection), tx, snapshot)
             }
             Source::Reauthenticate {
                 commands, snapshot, ..
@@ -128,10 +128,15 @@ impl LoginWindow {
             .is_some_and(|account| account.authenticated)
         {
             if self.opening.is_none() {
+                let login = cx.entity();
                 let opening = super::window::open_conversations(
-                    cx.entity(),
+                    move |cx| {
+                        login.update(cx, |login, _| {
+                            login.connection.take().expect("startup owns connection")
+                        })
+                    },
                     self.view.clone(),
-                    window.window_handle(),
+                    Some(window.window_handle()),
                     cx,
                 );
                 self.opening = Some(cx.spawn(async move |this, cx| {
@@ -301,6 +306,25 @@ fn retry_available(snapshot: &Snapshot) -> bool {
             .is_none_or(|op| op.terminal())
 }
 
+pub(super) fn needs_login(snapshot: &Snapshot) -> bool {
+    if !snapshot.account.as_ref().is_some_and(|a| !a.authenticated) {
+        return false;
+    }
+    if !snapshot.cached_startup || snapshot.local.signed_out || snapshot.login.qr.is_some() {
+        return true;
+    }
+    match &snapshot.login.operation {
+        Some(op) if op.state == "succeeded" => false,
+        Some(op)
+            if op.terminal()
+                || matches!(op.state.as_str(), "awaiting_scan" | "awaiting_approval") =>
+        {
+            true
+        }
+        _ => !waiting_for_sign_in(snapshot),
+    }
+}
+
 fn waiting_for_sign_in(snapshot: &Snapshot) -> bool {
     if reconnecting(snapshot) {
         return true;
@@ -380,6 +404,12 @@ mod tests {
                 result: Default::default(),
             });
             assert!(waiting_for_sign_in(&snapshot), "missing loader in {state}");
+            snapshot.cached_startup = true;
+            assert_eq!(
+                super::needs_login(&snapshot),
+                matches!(state, "awaiting_scan" | "awaiting_approval")
+            );
+            snapshot.cached_startup = false;
         }
         snapshot.account.as_mut().unwrap().authenticated = true;
         assert!(!waiting_for_sign_in(&snapshot));

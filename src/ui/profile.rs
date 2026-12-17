@@ -74,17 +74,20 @@ impl ChatWindow {
                     .items_center()
                     .cursor_pointer()
                     .child(avatar)
-                    .when(!self.sidebar_collapsed, |row| {
-                        row.child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_sm()
-                                .text_color(colors().text)
-                                .truncate()
-                                .child(name),
-                        )
-                    }),
+                    .when(
+                        !self.sidebar_collapsed && !self.view.cached_startup,
+                        |row| {
+                            row.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .text_color(colors().text)
+                                    .truncate()
+                                    .child(name),
+                            )
+                        },
+                    ),
             );
         let owner = cx.weak_entity();
         let account = self

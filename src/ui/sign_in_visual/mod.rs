@@ -3,7 +3,7 @@ mod choreography;
 mod paint;
 
 pub use choreography::{Animation, Frame, PreparedQr, Rectangle, Tone, VIEWBOX};
-pub use paint::element;
+pub use paint::{connecting, element};
 
 use std::{sync::Arc, time::Instant};
 

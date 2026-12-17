@@ -525,7 +525,7 @@ impl ChatWindow {
         if let Some(unread) = cx.try_global::<crate::tray::Unread>() {
             unread.update(&snapshot.chats);
         }
-        let needs_login = snapshot.account.as_ref().is_some_and(|a| !a.authenticated);
+        let needs_login = login::needs_login(&snapshot);
         if needs_login {
             if let Some((_, login)) = &self.login_window {
                 login.update(cx, |login, cx| login.set_snapshot(snapshot.clone(), cx));
@@ -553,7 +553,7 @@ impl ChatWindow {
                         this.opening_login = None;
                         match result {
                             Ok((handle, login)) => {
-                                if this.view.account.as_ref().is_some_and(|a| !a.authenticated) {
+                                if login::needs_login(&this.view) {
                                     login.update(cx, |login, cx| {
                                         login.set_snapshot(this.view.clone(), cx)
                                     });
@@ -1109,7 +1109,7 @@ impl ChatWindow {
             })
             .child(logo::element(colors().accent, colors().panel))
     }
-    fn sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let collapsed = self.sidebar_collapsed;
         let footer = div()
             .debug_selector(|| "sidebar-footer".into())
@@ -1121,7 +1121,28 @@ impl ChatWindow {
             .items_center()
             .px_4()
             .gap_2()
-            .child(div().min_w_0().flex_1().child(self.profile_menu(cx)))
+            .when(!collapsed || !self.view.cached_startup, |bar| {
+                bar.child(
+                    div()
+                        .min_w_0()
+                        .when(self.view.cached_startup, |row| {
+                            row.w(px(62.)).flex_shrink_0()
+                        })
+                        .when(!self.view.cached_startup, |row| row.flex_1())
+                        .child(self.profile_menu(cx)),
+                )
+            })
+            .when(self.view.cached_startup, |bar| {
+                bar.child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .flex()
+                        .justify_center()
+                        .items_center()
+                        .child(whochats::sign_in_visual::connecting(collapsed, window, cx)),
+                )
+            })
             .when(!collapsed, |bar| {
                 bar.child(
                     Button::new("settings")
@@ -1341,7 +1362,7 @@ impl ChatWindow {
                 })
                 .into_any_element();
         }
-        if self.view.account.as_ref().is_some_and(|a| !a.authenticated) {
+        if login::needs_login(&self.view) {
             return empty_state("Signing in…", "Continue in the sign-in window.")
                 .flex_1()
                 .h_full()
@@ -1675,10 +1696,9 @@ impl Render for ChatWindow {
                     cx.notify();
                 }
             }))
-            .when(
-                self.view.account.as_ref().is_none_or(|a| a.authenticated),
-                |root| root.child(self.sidebar(cx)),
-            )
+            .when(!login::needs_login(&self.view), |root| {
+                root.child(self.sidebar(_window, cx))
+            })
             .child(self.conversation(cx))
     }
 }
