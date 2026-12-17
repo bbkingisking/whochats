@@ -3,6 +3,7 @@ use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const QUEUE: usize = 16;
+const UNREAD_LIMIT: usize = 20;
 
 struct Job {
     thread: String,
@@ -70,6 +71,7 @@ fn image_keys(job: &Job, messages: &[Message]) -> Vec<ImageKey> {
 #[derive(Default)]
 pub(super) struct Prefetch {
     pending: VecDeque<String>,
+    unread: VecDeque<String>,
     running: Option<(String, Arc<AtomicBool>)>,
     lane: Option<(SyncSender<Job>, Receiver<Progress>, thread::JoinHandle<()>)>,
 }
@@ -86,11 +88,13 @@ impl Drop for Prefetch {
 impl Prefetch {
     pub(super) fn reset(&mut self) {
         self.pending.clear();
+        self.unread.clear();
         if let Some((_, cancelled)) = &self.running {
             cancelled.store(true, Ordering::Release);
         }
     }
     pub(super) fn invalidate(&mut self, thread: &str) {
+        self.unread.retain(|id| id != thread);
         self.pending.retain(|id| id != thread);
         if let Some((id, cancelled)) = &self.running
             && id == thread
@@ -110,7 +114,7 @@ impl Prefetch {
         }
     }
     pub(super) fn busy(&self) -> bool {
-        self.running.is_some() || !self.pending.is_empty()
+        self.running.is_some() || !self.pending.is_empty() || !self.unread.is_empty()
     }
     fn lane(&mut self) -> std::io::Result<()> {
         if self.lane.is_some() {
@@ -180,6 +184,53 @@ fn fetch(job: &Job) -> Option<CachedHistory> {
     }
 }
 impl Worker {
+    pub(super) fn prefetch_unread(&mut self) {
+        self.prefetch.unread.clear();
+        if !self
+            .view
+            .account
+            .as_ref()
+            .is_some_and(|a| a.authenticated && a.connection == "online")
+        {
+            return;
+        }
+        // Keep catalog order, without displacing live commits queued during replay.
+        self.prefetch.unread = self
+            .view
+            .chats
+            .iter()
+            .filter(|chat| chat.unread_count > 0 && self.view.selected.as_ref() != Some(&chat.id))
+            .take(UNREAD_LIMIT)
+            .filter(|chat| {
+                !self.prefetch.pending.contains(&chat.id)
+                    && !self
+                        .prefetch
+                        .running
+                        .as_ref()
+                        .is_some_and(|(id, cancelled)| {
+                            id == &chat.id && !cancelled.load(Ordering::Acquire)
+                        })
+            })
+            .map(|chat| chat.id.clone())
+            .collect();
+    }
+
+    fn next_prefetch(&mut self) -> Option<String> {
+        self.prefetch.pending.pop_back().or_else(|| {
+            while let Some(id) = self.prefetch.unread.pop_front() {
+                if self
+                    .view
+                    .chats
+                    .iter()
+                    .any(|chat| chat.id == id && chat.unread_count > 0)
+                {
+                    return Some(id);
+                }
+            }
+            None
+        })
+    }
+
     pub(super) fn observe_prefetch(&mut self, events: &[Value]) {
         for event in events {
             // Some edit/recall events carry only a message identity.
@@ -240,7 +291,7 @@ impl Worker {
         if self.prefetch.running.is_some() {
             return;
         }
-        let Some(thread) = self.prefetch.pending.pop_back() else {
+        let Some(thread) = self.next_prefetch() else {
             return;
         };
         let Some(account) = self
@@ -452,6 +503,61 @@ mod tests {
         assert_eq!(worker.history.len(), 1);
         assert_eq!(worker.history.back().unwrap().thread, "chat");
     }
+    #[test]
+    fn unread_sweep_preserves_catalog_order_and_prioritizes_live_commits() {
+        let mut worker = worker(Backend::stub(|_, _| panic!("unexpected read")));
+        worker.view.selected = Some("1".into());
+        worker.view.chats = (0..30)
+            .map(|id| {
+                serde_json::from_value(json!({
+                    "id":id.to_string(),"unreadCount":if id == 0 {0} else {1}
+                }))
+                .unwrap()
+            })
+            .collect();
+        worker.prefetch.enqueue("8".into());
+        worker.prefetch_unread();
+        assert!(worker.prefetch.busy());
+        worker.prefetch.enqueue("4".into());
+        worker.view.chats[2].unread_count = 0;
+        worker.prefetch.invalidate("5");
+        assert_eq!(worker.next_prefetch().as_deref(), Some("4"));
+        assert_eq!(worker.next_prefetch().as_deref(), Some("8"));
+        let rest: Vec<_> = std::iter::from_fn(|| worker.next_prefetch()).collect();
+        assert_eq!(
+            rest,
+            (3..=21)
+                .filter(|id| ![4, 5, 8].contains(id))
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+        );
+        assert!(!worker.prefetch.busy());
+    }
+
+    #[test]
+    fn startup_and_reconnection_warm_unread_but_regular_polls_do_not() {
+        let backend = Backend::stub(|name, _| match name {
+            "accounts" => {
+                Ok(json!({"items":[{"id":"account","authenticated":true,"connection":"online"}]}))
+            }
+            "events" => Ok(json!({"items":[],"nextCursor":"1"})),
+            "catalog" => Ok(json!({"items":[{"id":"chat","unreadCount":1}]})),
+            _ => panic!("unexpected request {name}"),
+        });
+        let mut worker = worker(backend);
+        worker.poll_mode(false).unwrap();
+        assert_eq!(worker.next_prefetch().as_deref(), Some("chat"));
+        worker.poll_mode(false).unwrap();
+        assert!(!worker.prefetch.busy());
+        worker.view.account.as_mut().unwrap().connection = "offline".into();
+        worker.view.chats.clear();
+        worker.poll_mode_with_events(false, false).unwrap();
+        assert_eq!(worker.next_prefetch().as_deref(), Some("chat"));
+        worker.prefetch_unread();
+        worker.prefetch.reset();
+        assert!(!worker.prefetch.busy());
+    }
+
     #[test]
     fn queue_coalesces_bounds_and_invalidates_inflight() {
         let mut lane = Prefetch::default();

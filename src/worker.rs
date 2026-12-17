@@ -749,6 +749,12 @@ impl Worker {
             return Err(Error::JournalAccountMismatch);
         }
         let initial = !self.initialized;
+        let reconnected = account.connection == "online"
+            && self
+                .view
+                .account
+                .as_ref()
+                .is_some_and(|old| old.connection != "online");
         let full = full
             || self
                 .view
@@ -785,8 +791,8 @@ impl Worker {
             let account = self.view.account.as_ref().ok_or(Error::NoAccount)?;
             self.events = Some(self.event_boundary(&account.id)?);
         }
-        // Full reconciliation is needed at startup and after an explicit refresh.
-        if full || initial {
+        let mut warm_unread = initial || full || reconnected;
+        if warm_unread {
             self.chats()?;
         }
         if initial {
@@ -814,6 +820,9 @@ impl Worker {
             if full && self.view.selected.is_some() {
                 self.latest(false)?;
             }
+            if warm_unread {
+                self.prefetch_unread();
+            }
             return Ok(());
         }
         let replay_started = Instant::now();
@@ -824,6 +833,7 @@ impl Worker {
                 // Keep the expired checkpoint until all reads have succeeded.
                 let baseline = self.event_boundary(&account_id)?;
                 self.prefetch.reset();
+                warm_unread = true;
                 self.history.clear();
                 self.unconfirmed.clear();
                 self.cancel_reads();
@@ -851,7 +861,11 @@ impl Worker {
             &events.items,
             events.next_cursor,
             refresh_selected,
-        )
+        )?;
+        if warm_unread {
+            self.prefetch_unread();
+        }
+        Ok(())
     }
     fn event_boundary(&self, account: &str) -> Result<String> {
         let baseline: Page<Value> = self.backend()?.events(account, None, 100)?;
