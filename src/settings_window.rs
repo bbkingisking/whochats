@@ -1,39 +1,18 @@
-use crate::settings::{self, Closing, FONT_SIZES, ReduceMotion, Settings};
+use crate::settings::{self, Settings};
 use gpui_kit::*;
-use lucille_settings::field;
 use lucille_settings_gpui::{Page, Row, SettingsView};
 
 fn pages() -> [Page<Settings>; 2] {
     [
         Page::new("Appearance")
+            .row(Row::stepper("Text size", Settings::FONT_SIZE, " px"))
             .row(
-                Row::stepper("Text size", field!(Settings, font_size), FONT_SIZES, " px")
-                    .description("The base size of text throughout the application, in pixels."),
-            )
-            .row(
-                Row::choices(
-                    "Reduce motion",
-                    field!(Settings, reduce_motion),
-                    &[
-                        ("System", ReduceMotion::System),
-                        ("On", ReduceMotion::On),
-                        ("Off", ReduceMotion::Off),
-                    ],
-                )
-                .description(
+                Row::choices("Reduce motion", Settings::REDUCE_MOTION).description(
                     "Follow the system preference, keep animations still, or allow motion.",
                 ),
             ),
         Page::new("Window").row(
-            Row::choices(
-                "Closing the window",
-                field!(Settings, closing),
-                &[
-                    ("Keep running", Closing::KeepRunning),
-                    ("Quit", Closing::Quit),
-                ],
-            )
-            .description(
+            Row::choices("Closing the window", Settings::CLOSING).description(
                 "Keep running in the background when a tray or reopen path is available, or quit.",
             ),
         ),
@@ -169,7 +148,8 @@ pub fn open(parent: &mut Window, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Closing, ReduceMotion, Settings, settings, view};
+    use super::{Settings, settings, view};
+    use crate::settings::{Closing, ReduceMotion};
     use gpui_kit as gpui;
     use gpui_kit::{
         Modifiers, TestAppContext, VisualTestContext,

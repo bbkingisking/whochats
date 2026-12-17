@@ -12,8 +12,10 @@ pub(crate) const NAME: &str = "Whochats";
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
-    #[error("Whochats does not accept command-line arguments")]
+    #[error("Usage: whochats [--print-default-settings]")]
     Arguments,
+    #[error("Could not write default settings")]
+    Export(#[source] std::io::Error),
     #[error("An absolute XDG_CONFIG_HOME or HOME is required to locate settings.yaml")]
     ConfigDirectory,
     #[error("Could not initialize Whochats preferences")]
@@ -47,8 +49,18 @@ pub(crate) enum Error {
 }
 
 pub(crate) fn run() -> Result<()> {
-    if std::env::args_os().len() != 1 {
-        return Err(Error::Arguments);
+    let mut args = std::env::args_os().skip(1);
+    if let Some(arg) = args.next() {
+        if arg != "--print-default-settings" || args.next().is_some() {
+            return Err(Error::Arguments);
+        }
+        use lucille_settings::Settings as _;
+        use std::io::Write;
+        let yaml = crate::settings::Settings::defaults_yaml()?;
+        return std::io::stdout()
+            .lock()
+            .write_all(yaml.as_bytes())
+            .map_err(Error::Export);
     }
     let settings_path = crate::settings::path().ok_or(Error::ConfigDirectory)?;
     #[cfg(target_os = "linux")]

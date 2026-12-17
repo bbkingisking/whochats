@@ -1,8 +1,22 @@
-.PHONY: install simulator simulator-tools loading-animation dummy
+CARGO ?= cargo
+
+.PHONY: install settings-defaults check-settings-defaults simulator simulator-tools loading-animation dummy
 
 install:
 	cargo build --release --locked --target-dir target
 	install -Dm755 target/release/whochats "$(HOME)/bin/whochats"
+
+settings-defaults check-settings-defaults:
+	@set -eu; \
+	temporary=$$(mktemp settings/default.yaml.XXXXXX); \
+	trap 'rm -f "$$temporary"' EXIT; \
+	$(CARGO) run --locked --quiet --bin whochats -- --print-default-settings > "$$temporary"; \
+	if [ "$@" = check-settings-defaults ]; then \
+		cmp settings/default.yaml "$$temporary"; \
+	else \
+		chmod 644 "$$temporary"; \
+		mv "$$temporary" settings/default.yaml; \
+	fi
 
 # v4.9.0 has no outbound sticker transport in wx-dev. Patch a private copy
 # of the locked workspace, leaving Cargo's checkout and the live hub untouched.

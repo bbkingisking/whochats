@@ -4822,12 +4822,22 @@ dependencies = [
 name = "lucille-settings"
 version = "0.1.0"
 dependencies = [
+ "lucille-settings-derive",
  "serde",
  "serde-saphyr 3.0.0",
  "serde_json",
  "serde_path_to_error",
  "tempfile",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "lucille-settings-derive"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

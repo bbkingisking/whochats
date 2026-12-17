@@ -1,5 +1,0 @@
-# Whochats settings. Commented settings follow the default, even if it changes
-# in a future version. Remove the # and edit a value to override it.
-#
-# Edits take effect when Whochats comes to the front. On startup and when you
-# change a setting in the app, Whochats regenerates this file, including comments.

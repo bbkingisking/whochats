@@ -1,46 +1,46 @@
 use gpui_kit::{App, AppContext, Entity, Global, component::Theme, px};
-use lucille_settings::Store;
+use lucille_settings::{SettingChoice, Store};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
 };
 
-pub const FONT_SIZES: std::ops::RangeInclusive<u8> = 11..=20;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, SettingChoice)]
 #[serde(rename_all = "snake_case")]
 pub enum Closing {
+    /// Stay in the background when the app can be reopened.
+    #[choice(label = "Keep running")]
     KeepRunning,
+    /// Quit the application.
     Quit,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, SettingChoice)]
 #[serde(rename_all = "lowercase")]
 pub enum ReduceMotion {
+    /// Follow the operating system.
     System,
+    /// Reduce motion.
     On,
+    /// Allow motion.
     Off,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, lucille_settings::Settings)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
+    /// What happens when you close the main window.
+    #[setting(default = Closing::KeepRunning)]
     pub closing: Closing,
+
+    /// The base text size in pixels.
+    #[setting(default = 14, range = 11..=20)]
     pub font_size: u8,
+
+    /// Whether to reduce motion.
+    #[setting(default = ReduceMotion::System)]
     pub reduce_motion: ReduceMotion,
-}
-
-impl lucille_settings::Settings for Settings {
-    const DEFAULTS: &'static str = include_str!("../settings/default.yaml");
-    const HEADER: &'static str = include_str!("../settings/initial.yaml");
-
-    fn validate(&self) -> Result<(), String> {
-        if !FONT_SIZES.contains(&self.font_size) {
-            return Err("font_size must be between 11 and 20 pixels".into());
-        }
-        Ok(())
-    }
 }
 
 pub type Preferences = Store<Settings>;
@@ -110,6 +110,16 @@ fn apply(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn documented_defaults_match_the_rust_contract() {
+        use lucille_settings::Settings as _;
+        assert_eq!(
+            Settings::defaults_yaml().unwrap(),
+            include_str!("../settings/default.yaml"),
+            "Regenerate settings/default.yaml with `make settings-defaults`"
+        );
+    }
 
     #[test]
     fn legacy_yaml_and_manual_edits_use_the_whochats_schema() {
