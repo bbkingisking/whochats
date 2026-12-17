@@ -4821,6 +4821,8 @@ dependencies = [
 [[package]]
 name = "lucille-settings"
 version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "89bc16a31df6ee8b2699ef04e448f94deb49ab458afd58607e2dcf4dd047bd4d"
 dependencies = [
  "lucille-settings-derive",
  "serde",
@@ -4834,6 +4836,8 @@ dependencies = [
 [[package]]
 name = "lucille-settings-derive"
 version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fa96ea941644f823de8abcaf500e64443229df967c1e9eefe4aa0ca423308ea4"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4843,6 +4847,8 @@ dependencies = [
 [[package]]
 name = "lucille-settings-gpui"
 version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7176d0ce7caadfe1c5dbc06f5d231c2072e37daf6aa46846e89239cb7bcb58a3"
 dependencies = [
  "gpui-kit",
  "lucille-settings",
