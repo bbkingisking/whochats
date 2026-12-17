@@ -35,8 +35,8 @@ sha2 = "0.10"
 crc32fast = "1"
 zstd = "0.13"
 caseless = "0.2.2"
-lucille-settings = "=0.1.0"
-lucille-settings-gpui = "=0.1.0"
+lucille-settings = "0.1.1"
+lucille-settings-gpui = "0.1.1"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 
