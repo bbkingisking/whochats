@@ -190,6 +190,20 @@ impl Quote {
         }
     }
 }
+pub fn incoming_sender<'a>(message: &'a Message, thread: Option<&'a str>) -> Option<&'a str> {
+    if message.direction == "outgoing" {
+        return None;
+    }
+    message
+        .sender_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .or_else(|| {
+            // A direct chat identifies its incoming sender; a group identifies only the room.
+            thread.filter(|id| !id.ends_with("@chatroom"))
+        })
+}
+
 impl Message {
     pub fn is_sticker(&self) -> bool {
         self.recall.is_none()

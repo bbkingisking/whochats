@@ -367,7 +367,8 @@ fn wait(
         .and_then(Value::as_str)
         .context("Missing media job ID")?
         .to_owned();
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline =
+        Instant::now() + Duration::from_secs(if backend.is_background() { 2 } else { 60 });
     loop {
         anyhow::ensure!(
             !stopped.load(std::sync::atomic::Ordering::Acquire),
@@ -597,6 +598,30 @@ pub(crate) fn probe_cached_photo(
         &std::sync::atomic::AtomicBool::new(false),
         Some(&mut cache),
     )
+}
+
+pub(crate) fn prefetch_image(
+    backend: &Backend,
+    key: &ImageKey,
+    local: &mut MediaCache,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<Arc<Pixels>> {
+    match &key.target {
+        ImageTarget::VideoThumbnail(_) | ImageTarget::LinkThumbnail(_) => {
+            prefetch_thumbnail(backend, key, local)
+        }
+        ImageTarget::Photo {
+            expanded: false, ..
+        }
+        | ImageTarget::Avatar(_)
+        | ImageTarget::Message(_) => load_cached(
+            backend,
+            key,
+            cancelled,
+            local.for_request(backend, &key.account),
+        ),
+        _ => bail!("Unsupported prefetch target"),
+    }
 }
 
 /// Opportunistically decode an already available thumbnail; never start a download job.

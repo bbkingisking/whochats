@@ -209,7 +209,7 @@ impl Worker {
             images.remove(&victim);
         }
     }
-    pub(super) fn admit_thumbnail(&mut self, key: ImageKey, pixels: Arc<Pixels>) {
+    pub(super) fn admit_prefetched_image(&mut self, key: ImageKey, pixels: Arc<Pixels>) {
         let images = &self.view.sticker_images;
         if images.contains_key(&key) {
             return;

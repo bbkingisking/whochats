@@ -9,25 +9,76 @@ struct Job {
     account: String,
     backend: Backend,
     cached: Option<CachedHistory>,
+    resident: std::collections::HashSet<ImageKey>,
     required: std::collections::HashSet<String>,
     cancelled: Arc<AtomicBool>,
 }
-struct Finished {
-    job: Job,
-    history: Option<CachedHistory>,
-    images: Vec<(ImageKey, Arc<Pixels>)>,
+enum Update {
+    History(CachedHistory),
+    Image(ImageKey, Arc<Pixels>),
+    Done,
 }
+type Progress = (Arc<Job>, Update);
+
+fn image_keys(job: &Job, messages: &[Message]) -> Vec<ImageKey> {
+    use stickers::ImageTarget;
+    let mut keys = Vec::new();
+    let mut thumbnails = 0;
+    for message in messages.iter().rev().take(15) {
+        if message.recall.is_some() {
+            continue;
+        }
+        let incoming = message.direction == "incoming";
+        let target = match message.kind {
+            _ if message.is_sticker() => incoming.then(|| ImageTarget::Message(message.id.clone())),
+            3 if incoming => Some(ImageTarget::Photo {
+                message: message.id.clone(),
+                expanded: false,
+            }),
+            43 | 62 | 49 if thumbnails < 2 => {
+                thumbnails += 1;
+                Some(if message.kind == 49 {
+                    ImageTarget::LinkThumbnail(message.id.clone())
+                } else {
+                    ImageTarget::VideoThumbnail(message.id.clone())
+                })
+            }
+            _ => None,
+        };
+        if let Some(target) = target {
+            keys.push(ImageKey {
+                account: job.account.clone(),
+                animated: message.is_sticker(),
+                target,
+            });
+        }
+        if incoming && let Some(id) = crate::model::incoming_sender(message, Some(&job.thread)) {
+            let key = ImageKey {
+                account: job.account.clone(),
+                target: ImageTarget::Avatar(id.to_owned()),
+                animated: false,
+            };
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+    }
+    keys.retain(|key| !job.resident.contains(key));
+    keys
+}
+
 #[derive(Default)]
 pub(super) struct Prefetch {
     pending: VecDeque<String>,
     running: Option<(String, Arc<AtomicBool>)>,
-    lane: Option<(SyncSender<Job>, Receiver<Finished>, thread::JoinHandle<()>)>,
+    lane: Option<(SyncSender<Job>, Receiver<Progress>, thread::JoinHandle<()>)>,
 }
 impl Drop for Prefetch {
     fn drop(&mut self) {
         self.reset();
-        if let Some((tx, _, handle)) = self.lane.take() {
+        if let Some((tx, results, handle)) = self.lane.take() {
             drop(tx);
+            drop(results);
             let _ = handle.join();
         }
     }
@@ -72,42 +123,35 @@ impl Prefetch {
             .spawn(move || {
                 let mut media = stickers::MediaCache::default();
                 while let Ok(job) = rx.recv() {
-                    let history = fetch(&job);
-                    let mut images = Vec::new();
-                    if let Some(history) = &history {
-                        let mut attempts = 0;
-                        for message in history.messages.iter().rev().take(12) {
-                            if job.cancelled.load(Ordering::Acquire) || attempts == 2 {
+                    let job = Arc::new(job);
+                    if let Some(history) = fetch(&job) {
+                        let keys = image_keys(&job, &history.messages);
+                        // Publish the conversation before starting any transfers.
+                        if finished
+                            .send((job.clone(), Update::History(history)))
+                            .is_err()
+                        {
+                            break;
+                        }
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        for key in keys {
+                            if job.cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
                                 break;
                             }
-                            let target = match message.kind {
-                                43 | 62 => {
-                                    stickers::ImageTarget::VideoThumbnail(message.id.clone())
-                                }
-                                49 => stickers::ImageTarget::LinkThumbnail(message.id.clone()),
-                                _ => continue,
-                            };
-                            attempts += 1;
-                            let key = ImageKey {
-                                account: job.account.clone(),
-                                target,
-                                animated: false,
-                            };
-                            if let Ok(pixels) =
-                                stickers::prefetch_thumbnail(&job.backend, &key, &mut media)
+                            if let Ok(pixels) = stickers::prefetch_image(
+                                &job.backend,
+                                &key,
+                                &mut media,
+                                &job.cancelled,
+                            ) && finished
+                                .send((job.clone(), Update::Image(key, pixels)))
+                                .is_err()
                             {
-                                images.push((key, pixels));
+                                return;
                             }
                         }
                     }
-                    if finished
-                        .send(Finished {
-                            job,
-                            history,
-                            images,
-                        })
-                        .is_err()
-                    {
+                    if finished.send((job, Update::Done)).is_err() {
                         break;
                     }
                 }
@@ -165,32 +209,32 @@ impl Worker {
         }
     }
     pub(super) fn prefetch_idle(&mut self) {
-        if let Some((_, results, _)) = &self.prefetch.lane
-            && let Ok(finished) = results.try_recv()
+        while let Some((_, results, _)) = &self.prefetch.lane
+            && let Ok((job, update)) = results.try_recv()
         {
-            log::debug!(
-                "Prefetch result received (cancelled={}, history={}, images={})",
-                finished.job.cancelled.load(Ordering::Acquire),
-                finished.history.is_some(),
-                finished.images.len()
-            );
-            self.prefetch.running = None;
-            if !finished.job.cancelled.load(Ordering::Acquire)
-                && self.view.account.as_ref().is_some_and(|a| {
-                    a.id == finished.job.account && a.authenticated && a.connection == "online"
+            if matches!(update, Update::Done) {
+                self.prefetch.running = None;
+                continue;
+            }
+            if job.cancelled.load(Ordering::Acquire)
+                || !self.view.account.as_ref().is_some_and(|a| {
+                    a.id == job.account && a.authenticated && a.connection == "online"
                 })
-                && self.view.selected.as_deref() != Some(&finished.job.thread)
+                || self.view.selected.as_deref() == Some(&job.thread)
             {
-                if let Some(history) = finished.history {
+                job.cancelled.store(true, Ordering::Release);
+                continue;
+            }
+            match update {
+                Update::History(history) => {
                     self.dirty.remove(&history.thread);
-                    self.confirm(&history.thread, &finished.job.required);
+                    self.confirm(&history.thread, &job.required);
                     self.history.retain(|h| h.thread != history.thread);
                     self.history.push_back(history);
                     self.trim_history();
-                    for (key, pixels) in finished.images {
-                        self.admit_thumbnail(key, pixels);
-                    }
                 }
+                Update::Image(key, pixels) => self.admit_prefetched_image(key, pixels),
+                Update::Done => unreachable!(),
             }
         }
         if self.prefetch.running.is_some() {
@@ -218,6 +262,13 @@ impl Worker {
             account: account.id.clone(),
             backend: backend.background(),
             cached: self.history.iter().find(|h| h.thread == thread).cloned(),
+            resident: self
+                .view
+                .sticker_images
+                .iter()
+                .filter(|(_, state)| !matches!(state, ImageLoad::Failed(_)))
+                .map(|(key, _)| key.clone())
+                .collect(),
             required: self.unconfirmed.get(&thread).cloned().unwrap_or_default(),
             cancelled: Arc::new(AtomicBool::new(false)),
         };
@@ -243,6 +294,7 @@ mod tests {
             cached,
             thread: "chat".into(),
             account: "account".into(),
+            resident: Default::default(),
             required: Default::default(),
             cancelled: Arc::new(AtomicBool::new(false)),
         }
@@ -292,18 +344,24 @@ mod tests {
         let mut job = job(backend, None);
         job.cancelled = cancelled.clone();
         let (jobs, _) = mpsc::sync_channel(1);
-        let (results, rx) = mpsc::sync_channel(1);
+        let (results, rx) = mpsc::sync_channel(images.len() + 2);
+        let job = Arc::new(job);
         results
-            .send(Finished {
-                job,
-                history: Some(CachedHistory {
+            .send((
+                job.clone(),
+                Update::History(CachedHistory {
                     thread: "chat".into(),
                     messages: Arc::new(vec![message("new")]),
                     cursor: None,
                 }),
-                images,
-            })
-            .unwrap_or_else(|_| panic!("result channel"));
+            ))
+            .unwrap();
+        for (key, pixels) in images {
+            results
+                .send((job.clone(), Update::Image(key, pixels)))
+                .unwrap();
+        }
+        results.send((job, Update::Done)).unwrap();
         worker.prefetch.running = Some(("chat".into(), cancelled));
         worker.prefetch.lane = Some((jobs, rx, thread::spawn(|| {})));
     }
@@ -478,6 +536,100 @@ mod tests {
         assert_eq!(worker.view.sticker_images.len(), 128);
         assert!(!worker.view.sticker_images.contains_key(&key));
     }
+    #[test]
+    fn prefetch_uses_conversation_keys_and_deduplicates_group_speakers() {
+        use stickers::ImageTarget::{Avatar, Message as Sticker, Photo};
+        let mut job = job(Backend::stub(|_, _| panic!("unexpected read")), None);
+        job.thread = "room@chatroom".into();
+        let messages: Vec<Message> = serde_json::from_value(json!([
+            {"id":"old","type":3,"direction":"incoming","recall":{}},
+            {"id":"mine","type":47,"direction":"outgoing"},
+            {"id":"a","type":47,"direction":"incoming","senderId":"member"},
+            {"id":"b","type":49,"appMessageType":8,"direction":"incoming","senderId":"member"},
+            {"id":"c","type":3,"direction":"incoming"}
+        ]))
+        .unwrap();
+        let keys = image_keys(&job, &messages);
+        assert!(keys.iter().all(|key| key.account == "account"));
+        assert_eq!(
+            keys.iter()
+                .map(|k| (k.target.clone(), k.animated))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    Photo {
+                        message: "c".into(),
+                        expanded: false
+                    },
+                    false
+                ),
+                (Sticker("b".into()), true),
+                (Avatar("member".into()), false),
+                (Sticker("a".into()), true),
+            ]
+        );
+        job.resident.extend(keys);
+        assert!(image_keys(&job, &messages).is_empty());
+    }
+
+    #[test]
+    fn history_arrives_before_photo_transfer_and_avatar() {
+        let (started, ready) = mpsc::sync_channel(1);
+        let (release, blocked) = mpsc::sync_channel(1);
+        let blocked = std::sync::Mutex::new(blocked);
+        let downloaded = AtomicBool::new(false);
+        let backend = Backend::stub(move |name, args| match name {
+            "catalog" => Ok(json!({"items":[{"id":"photo","type":3,"direction":"incoming"}]})),
+            "message_media" if !downloaded.load(Ordering::Acquire) => Ok(json!({"items":[]})),
+            "download_message_media" => {
+                assert_eq!(args["quality"], "standard");
+                started.send(()).unwrap();
+                blocked
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap();
+                downloaded.store(true, Ordering::Release);
+                Ok(json!({"id":"download","state":"available"}))
+            }
+            "message_media" => {
+                Ok(json!({"items":[{"id":"image","state":"available","variant":"standard"}]}))
+            }
+            "media_content" | "avatar" => Ok(json!(crate::attachments::tests::clipboard_png())),
+            _ => panic!("unexpected request {name}"),
+        });
+        let mut worker = worker(backend);
+        worker.prefetch.enqueue("chat".into());
+        worker.prefetch_idle();
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        worker.prefetch_idle();
+        assert_eq!(worker.history.back().unwrap().messages[0].id, "photo");
+        assert!(worker.view.sticker_images.is_empty());
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while worker.prefetch.busy() {
+            assert!(Instant::now() < deadline);
+            worker.prefetch_idle();
+            thread::sleep(Duration::from_millis(5));
+        }
+        for target in [
+            stickers::ImageTarget::Photo {
+                message: "photo".into(),
+                expanded: false,
+            },
+            stickers::ImageTarget::Avatar("chat".into()),
+        ] {
+            assert!(matches!(
+                worker.view.sticker_images.get(&ImageKey {
+                    account: "account".into(),
+                    target,
+                    animated: false
+                }),
+                Some(ImageLoad::Ready(_))
+            ));
+        }
+    }
+
     #[test]
     fn thumbnail_rejects_non_thumbnail_before_io() {
         let backend = Backend::stub(|_, _| panic!("original read"));

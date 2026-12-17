@@ -229,6 +229,9 @@ impl Backend {
             }),
         })
     }
+    pub(crate) fn is_background(&self) -> bool {
+        self.background
+    }
     pub(crate) fn background(&self) -> Self {
         let mut backend = self.clone();
         backend.background = true;
@@ -628,7 +631,7 @@ impl Backend {
                 .json(&json!({})),
         )?;
         let operation_id = operation["id"].as_str().ok_or(Error::MissingOperationId)?;
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(if self.background { 2 } else { 30 });
         loop {
             let current: Value = self
                 .operation(account, operation_id)?
@@ -690,7 +693,7 @@ impl Backend {
         );
         Self::bytes(
             self.account(Method::GET, account, &["media", id, "content"])?
-                .timeout(Duration::from_secs(300))
+                .timeout(Duration::from_secs(if self.background { 2 } else { 300 }))
                 .query(&[(
                     "representation",
                     if preview { "preview" } else { "original" },
