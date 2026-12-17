@@ -36,8 +36,25 @@ impl CacheIdentity {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SidebarState {
+    pub collapsed: bool,
+    pub width: f32,
+}
+
+impl Default for SidebarState {
+    fn default() -> Self {
+        Self {
+            collapsed: false,
+            width: 288.,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ClientState {
+    #[serde(default)]
+    pub sidebar: SidebarState,
     #[serde(default)]
     pub signed_out: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

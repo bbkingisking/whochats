@@ -1,3 +1,4 @@
+use whochats::state::SidebarState;
 use whochats::theme::colors;
 mod activity;
 mod chats;
@@ -325,7 +326,7 @@ impl ChatWindow {
         });
         Self {
             sidebar_collapsed: false,
-            sidebar_width: px(288.),
+            sidebar_width: px(SidebarState::default().width),
             draft_mailbox: connection.drafts,
             tx: connection.commands,
             rx: Some(connection.updates),
@@ -383,12 +384,24 @@ impl ChatWindow {
             }
             other => return self.send_command(other),
         };
+        self.stage_edit(update)
+    }
+
+    fn remember_sidebar(&mut self) {
+        self.stage_edit(whochats::drafts::Update::Sidebar(SidebarState {
+            collapsed: self.sidebar_collapsed,
+            width: self.sidebar_width.into(),
+        }));
+    }
+
+    fn stage_edit(&mut self, update: whochats::drafts::Update) -> bool {
         match self.draft_mailbox.push(update) {
             Ok(true) => match self.tx.try_send(Command::FlushDrafts) {
                 Ok(()) | Err(std::sync::mpsc::TrySendError::Full(_)) => true,
                 Err(_) => {
                     self.notice = Some(
-                        "Draft worker stopped; keep this window open to retain your edits.".into(),
+                        "Storage worker stopped; keep this window open to retain your edits."
+                            .into(),
                     );
                     false
                 }
@@ -583,6 +596,8 @@ impl ChatWindow {
                 .update(cx, |input, cx| input.set_value(draft, window, cx));
         }
         if matches!(self.selection, Selection::Initial) && snapshot.account.is_some() {
+            self.sidebar_collapsed = snapshot.local.sidebar.collapsed;
+            self.sidebar_width = px(snapshot.local.sidebar.width.clamp(220., 480.));
             self.replies = snapshot.local.replies.clone();
             self.drafts = snapshot.local.drafts.clone();
             self.selection = match &snapshot.selected {
@@ -1191,6 +1206,7 @@ impl ChatWindow {
                                 })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.sidebar_collapsed = false;
+                                    this.remember_sidebar();
                                     this.chat_list.update(cx, |_, cx| cx.notify());
                                     cx.notify();
                                 }))
@@ -1311,6 +1327,7 @@ impl ChatWindow {
                                             this.close_contact_search(window, cx);
                                         }
                                         this.sidebar_collapsed = true;
+                                        this.remember_sidebar();
                                         this.chat_list.update(cx, |_, cx| cx.notify());
                                         cx.notify();
                                     })),
@@ -1345,7 +1362,8 @@ impl ChatWindow {
                     .on_drag(SidebarResize, |drag, _, _, cx| cx.new(|_| drag.clone()))
                     .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
                         if event.click_count() == 2 {
-                            this.sidebar_width = px(288.);
+                            this.sidebar_width = px(SidebarState::default().width);
+                            this.remember_sidebar();
                             cx.notify();
                         }
                     })),
@@ -1677,6 +1695,7 @@ impl Render for ChatWindow {
                 |this, event: &DragMoveEvent<SidebarResize>, _, cx| {
                     this.sidebar_width =
                         (event.event.position.x - event.bounds.left()).clamp(px(220.), px(480.));
+                    this.remember_sidebar();
                     cx.notify();
                 },
             ))

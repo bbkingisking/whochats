@@ -1,6 +1,9 @@
 //! Coalesce edits outside the bounded request queue. A slow daemon must not
 //! discard the latest draft, including when the window closes during a request.
-use crate::{state::ClientState, stickers::StickerDraft};
+use crate::{
+    state::{ClientState, SidebarState},
+    stickers::StickerDraft,
+};
 use anyhow::{Context, Result};
 use std::{
     collections::HashMap,
@@ -13,6 +16,7 @@ struct Edit {
     reply: Option<Option<crate::replies::Draft>>,
 }
 pub enum Update {
+    Sidebar(SidebarState),
     Reply {
         thread: String,
         draft: Option<crate::replies::Draft>,
@@ -27,7 +31,13 @@ pub enum Update {
     },
 }
 #[derive(Clone, Default)]
-pub struct Mailbox(Arc<Mutex<HashMap<String, Edit>>>);
+pub struct Mailbox(Arc<Mutex<Pending>>);
+
+#[derive(Default)]
+struct Pending {
+    threads: HashMap<String, Edit>,
+    sidebar: Option<SidebarState>,
+}
 impl Mailbox {
     /// Returns true when the worker needs a wake-up. A full command queue is
     /// already a wake-up; the edit remains here until it can be drained.
@@ -36,24 +46,38 @@ impl Mailbox {
             .0
             .lock()
             .map_err(|_| anyhow::anyhow!("Draft mailbox unavailable"))?;
-        let wake = edits.is_empty();
-        log::trace!("Staging draft edit (wake_worker={wake})");
+        let wake = edits.threads.is_empty() && edits.sidebar.is_none();
+        log::trace!("Staging local edit (wake_worker={wake})");
         match update {
-            Update::Reply { thread, draft } => edits.entry(thread).or_default().reply = Some(draft),
-            Update::Text { thread, text } => edits.entry(thread).or_default().text = Some(text),
+            Update::Sidebar(sidebar) => edits.sidebar = Some(sidebar),
+            Update::Reply { thread, draft } => {
+                edits.threads.entry(thread).or_default().reply = Some(draft)
+            }
+            Update::Text { thread, text } => {
+                edits.threads.entry(thread).or_default().text = Some(text)
+            }
             Update::Sticker { thread, draft } => {
-                edits.entry(thread).or_default().sticker = Some(draft)
+                edits.threads.entry(thread).or_default().sticker = Some(draft)
             }
         }
         Ok(wake)
     }
     pub fn drain_into(&self, state: &mut ClientState) -> Result<bool> {
         let mut edits = self.0.lock().ok().context("Draft mailbox unavailable")?;
-        let changed = !edits.is_empty();
-        if changed {
-            log::trace!("Applying draft edits for {} conversations", edits.len());
+        let mut changed = !edits.threads.is_empty();
+        if let Some(sidebar) = edits.sidebar.take()
+            && state.sidebar != sidebar
+        {
+            state.sidebar = sidebar;
+            changed = true;
         }
-        for (thread, edit) in edits.drain() {
+        if changed {
+            log::trace!(
+                "Applying draft edits for {} conversations",
+                edits.threads.len()
+            );
+        }
+        for (thread, edit) in edits.threads.drain() {
             if let Some(reply) = edit.reply {
                 if let Some(reply) = reply {
                     state.replies.insert(thread.clone(), reply);
@@ -83,6 +107,34 @@ impl Mailbox {
 mod tests {
     use super::*;
     use crate::stickers::StickerSource;
+    #[test]
+    fn sidebar_survives_restart_and_old_journals_use_the_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("client.json");
+        let mut legacy = serde_json::to_value(ClientState::default()).unwrap();
+        legacy.as_object_mut().unwrap().remove("sidebar");
+        std::fs::write(&file, legacy.to_string()).unwrap();
+        let mut state = ClientState::load(&file).unwrap();
+        assert_eq!(state.sidebar, SidebarState::default());
+        let mailbox = Mailbox::default();
+        assert!(
+            mailbox
+                .push(Update::Sidebar(SidebarState {
+                    width: 320.,
+                    collapsed: false
+                }))
+                .unwrap()
+        );
+        let latest = SidebarState {
+            width: 356.,
+            collapsed: true,
+        };
+        assert!(!mailbox.push(Update::Sidebar(latest)).unwrap());
+        assert!(mailbox.drain_into(&mut state).unwrap());
+        state.save(&file).unwrap();
+        assert_eq!(ClientState::load(&file).unwrap().sidebar, latest);
+    }
+
     #[test]
     fn edits_survive_request_backpressure_and_window_drop_without_replaying_intermediate_text() {
         let worker = Mailbox::default();
