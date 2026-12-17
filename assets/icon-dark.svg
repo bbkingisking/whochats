@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="512" height="512" style="max-width:100%;height:auto">
+ <rect width="100" height="100" rx="22" fill="#142634"/>
+ 
+ <clipPath id="tile"><rect width="100" height="100" rx="22"/></clipPath><g clip-path="url(#tile)"><g transform="translate(50 50) scale(1.4074074074074074) translate(-32 -32)" fill="#DE5E54" stroke-linejoin="round">
+ <path d="M20 7H33Q48 7 48 22V25Q48 40 33 40H21L9 47 12 37Q5 33 5 25V22Q5 7 20 7Z" stroke="#142634" stroke-width="0" paint-order="stroke"/>
+ <path d="M37 27H47Q59 27 59 39V41Q59 48 53 51L55 57 46 53H37Q25 53 25 41V39Q25 27 37 27Z" stroke="#142634" stroke-width="5" paint-order="stroke"/>
+ <g fill="#142634"><circle cx="19.5" cy="22" r="2.5"/><circle cx="34.5" cy="22" r="2.5"/><circle cx="35" cy="38.75" r="2.25"/><circle cx="49" cy="38.75" r="2.25"/></g></g></g></svg>
