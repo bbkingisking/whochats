@@ -2,7 +2,6 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const QUEUE: usize = 16;
 const UNREAD_LIMIT: usize = 20;
 
 struct Job {
@@ -72,6 +71,8 @@ fn image_keys(job: &Job, messages: &[Message]) -> Vec<ImageKey> {
 pub(super) struct Prefetch {
     pending: VecDeque<String>,
     unread: VecDeque<String>,
+    // A cold chat has no history entry yet to track commits during its first read.
+    during_read: std::collections::HashSet<String>,
     running: Option<(String, Arc<AtomicBool>)>,
     lane: Option<(SyncSender<Job>, Receiver<Progress>, thread::JoinHandle<()>)>,
 }
@@ -103,15 +104,13 @@ impl Prefetch {
         }
     }
     fn enqueue(&mut self, thread: String) {
-        log::debug!(
-            "Queueing conversation prefetch (pending={})",
-            self.pending.len()
-        );
-        self.invalidate(&thread);
-        self.pending.push_back(thread);
-        while self.pending.len() > QUEUE {
-            self.pending.pop_front();
+        // A running chat may also wait for one more pass. Further commits
+        // keep its place behind chats that were already waiting.
+        if self.pending.contains(&thread) {
+            return;
         }
+        self.unread.retain(|id| id != &thread);
+        self.pending.push_back(thread);
     }
     pub(super) fn busy(&self) -> bool {
         self.running.is_some() || !self.pending.is_empty() || !self.unread.is_empty()
@@ -216,7 +215,7 @@ impl Worker {
     }
 
     fn next_prefetch(&mut self) -> Option<String> {
-        self.prefetch.pending.pop_back().or_else(|| {
+        self.prefetch.pending.pop_front().or_else(|| {
             while let Some(id) = self.prefetch.unread.pop_front() {
                 if self
                     .view
@@ -246,12 +245,29 @@ impl Worker {
                         .map(|h| h.thread.clone())
                 });
             if let Some(thread) = thread {
-                self.prefetch.invalidate(&thread);
-                if event["kind"] == "message.committed"
+                let kind = event["kind"].as_str().unwrap_or_default();
+                if kind == "message.committed"
                     && event["data"]["origin"] == "live"
                     && self.view.selected.as_deref() != Some(&thread)
                 {
+                    if self
+                        .prefetch
+                        .running
+                        .as_ref()
+                        .is_some_and(|(active, _)| active == &thread)
+                    {
+                        if let Some(id) = event.pointer("/data/messageId").and_then(Value::as_str) {
+                            self.prefetch.during_read.insert(id.to_owned());
+                        } else {
+                            // Without an ID we cannot detect a gap in the in-flight snapshot.
+                            self.prefetch.invalidate(&thread);
+                        }
+                    }
                     self.prefetch.enqueue(thread);
+                } else if !matches!(kind, "thread.updated" | "thread.read-state")
+                    || !self.view.chats.iter().any(|chat| chat.id == thread)
+                {
+                    self.prefetch.invalidate(&thread);
                 }
             } else if event.pointer("/data/messageId").is_some() {
                 // An unidentified recall must not race any speculative snapshot.
@@ -259,11 +275,12 @@ impl Worker {
             }
         }
     }
-    pub(super) fn prefetch_idle(&mut self) {
+    pub(super) fn drive_prefetch(&mut self) {
         while let Some((_, results, _)) = &self.prefetch.lane
             && let Ok((job, update)) = results.try_recv()
         {
             if matches!(update, Update::Done) {
+                self.prefetch.during_read.clear();
                 self.prefetch.running = None;
                 continue;
             }
@@ -278,8 +295,18 @@ impl Worker {
             }
             match update {
                 Update::History(history) => {
-                    self.dirty.remove(&history.thread);
                     self.confirm(&history.thread, &job.required);
+                    if !self.prefetch.during_read.is_empty() {
+                        self.unconfirmed
+                            .entry(history.thread.clone())
+                            .or_default()
+                            .extend(self.prefetch.during_read.drain());
+                    }
+                    if self.unconfirmed.contains_key(&history.thread) {
+                        self.dirty.insert(history.thread.clone());
+                    } else {
+                        self.dirty.remove(&history.thread);
+                    }
                     self.history.retain(|h| h.thread != history.thread);
                     self.history.push_back(history);
                     self.trim_history();
@@ -432,7 +459,7 @@ mod tests {
                 ]),
                 _ => worker.prefetch.reset(),
             }
-            worker.prefetch_idle();
+            worker.drive_prefetch();
             assert!(worker.history.is_empty());
         }
     }
@@ -446,7 +473,7 @@ mod tests {
         worker.view.local.account = Some("account".into());
         completed(&mut worker, Arc::new(AtomicBool::new(false)));
         assert!(matches!(worker.poll(), Err(Error::JournalAccountMismatch)));
-        worker.prefetch_idle();
+        worker.drive_prefetch();
         assert!(worker.history.is_empty());
     }
     #[test]
@@ -461,7 +488,7 @@ mod tests {
         });
         let mut worker = worker(backend);
         worker.prefetch.enqueue("chat".into());
-        worker.prefetch_idle();
+        worker.drive_prefetch();
         ready.recv_timeout(Duration::from_secs(2)).unwrap();
         worker
             .command(Command::Draft {
@@ -499,7 +526,7 @@ mod tests {
             });
         }
         completed(&mut worker, Arc::new(AtomicBool::new(false)));
-        worker.prefetch_idle();
+        worker.drive_prefetch();
         assert_eq!(worker.history.len(), 1);
         assert_eq!(worker.history.back().unwrap().thread, "chat");
     }
@@ -521,8 +548,8 @@ mod tests {
         worker.prefetch.enqueue("4".into());
         worker.view.chats[2].unread_count = 0;
         worker.prefetch.invalidate("5");
-        assert_eq!(worker.next_prefetch().as_deref(), Some("4"));
         assert_eq!(worker.next_prefetch().as_deref(), Some("8"));
+        assert_eq!(worker.next_prefetch().as_deref(), Some("4"));
         let rest: Vec<_> = std::iter::from_fn(|| worker.next_prefetch()).collect();
         assert_eq!(
             rest,
@@ -559,20 +586,76 @@ mod tests {
     }
 
     #[test]
-    fn queue_coalesces_bounds_and_invalidates_inflight() {
-        let mut lane = Prefetch::default();
+    fn repeated_commits_keep_fifo_position_and_one_followup() {
+        let mut worker = worker(Backend::stub(|_, _| panic!("unexpected read")));
         let cancelled = Arc::new(AtomicBool::new(false));
-        lane.running = Some(("chat".into(), cancelled.clone()));
-        lane.enqueue("chat".into());
-        lane.enqueue("chat".into());
-        assert_eq!(lane.pending.len(), 1);
-        assert!(cancelled.load(Ordering::Acquire));
+        worker.prefetch.running = Some(("chat".into(), cancelled.clone()));
+        worker.prefetch.enqueue("first".into());
         for id in 0..100 {
-            lane.enqueue(id.to_string());
+            worker.observe_prefetch(&[json!({"kind":"message.committed","data":{
+                "threadId":"chat","origin":"live","messageId":id.to_string()
+            }})]);
+            worker.prefetch.enqueue(format!("other-{id}"));
         }
-        assert_eq!(lane.pending.len(), QUEUE);
-        lane.reset();
-        assert!(lane.pending.is_empty());
+        assert!(!cancelled.load(Ordering::Acquire));
+        assert_eq!(worker.next_prefetch().as_deref(), Some("first"));
+        assert_eq!(worker.next_prefetch().as_deref(), Some("chat"));
+        for id in 0..100 {
+            assert_eq!(worker.next_prefetch(), Some(format!("other-{id}")));
+        }
+        assert_eq!(worker.next_prefetch(), None);
+        worker.prefetch.reset();
+        assert!(cancelled.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn cold_history_stays_stale_until_followup_places_late_commits() {
+        let (started, ready) = mpsc::sync_channel(1);
+        let (release, blocked) = mpsc::sync_channel(1);
+        let blocked = std::sync::Mutex::new(blocked);
+        let first = AtomicBool::new(true);
+        let mut worker = worker(Backend::stub(move |name, _| {
+            assert_eq!(name, "catalog");
+            if first.swap(false, Ordering::AcqRel) {
+                started.send(()).unwrap();
+                blocked
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap();
+                Ok(json!({"items":[{"id":"new","type":1}]}))
+            } else {
+                Ok(json!({"items":[{"id":"late","type":1},{"id":"new","type":1}]}))
+            }
+        }));
+        worker.prefetch.enqueue("chat".into());
+        worker.drive_prefetch();
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        worker.view.chats = serde_json::from_value(json!([{"id":"chat"}])).unwrap();
+        worker.observe_prefetch(&[
+            json!({"kind":"message.committed","data":{"threadId":"chat","origin":"live","messageId":"late"}}),
+            json!({"kind":"thread.updated","data":{"threadId":"chat"}}),
+        ]);
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_stale = false;
+        while worker.prefetch.busy() {
+            assert!(Instant::now() < deadline);
+            worker.drive_prefetch();
+            if worker.history.back().is_some_and(|h| h.messages.len() == 1) {
+                saw_stale = true;
+                assert!(worker.dirty.contains("chat"));
+                assert!(worker.unconfirmed["chat"].contains("late"));
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saw_stale);
+        assert_eq!(
+            worker.history.back().unwrap().messages.last().unwrap().id,
+            "late"
+        );
+        assert!(!worker.dirty.contains("chat"));
+        assert!(!worker.unconfirmed.contains_key("chat"));
     }
     #[test]
     fn overlapping_history_preserves_old_messages_and_cursor() {
@@ -638,7 +721,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             vec![(key.clone(), pixels)],
         );
-        worker.prefetch_idle();
+        worker.drive_prefetch();
         assert_eq!(worker.view.sticker_images.len(), 128);
         assert!(!worker.view.sticker_images.contains_key(&key));
     }
@@ -706,16 +789,16 @@ mod tests {
         });
         let mut worker = worker(backend);
         worker.prefetch.enqueue("chat".into());
-        worker.prefetch_idle();
+        worker.drive_prefetch();
         ready.recv_timeout(Duration::from_secs(2)).unwrap();
-        worker.prefetch_idle();
+        worker.drive_prefetch();
         assert_eq!(worker.history.back().unwrap().messages[0].id, "photo");
         assert!(worker.view.sticker_images.is_empty());
         release.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         while worker.prefetch.busy() {
             assert!(Instant::now() < deadline);
-            worker.prefetch_idle();
+            worker.drive_prefetch();
             thread::sleep(Duration::from_millis(5));
         }
         for target in [

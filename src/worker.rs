@@ -454,9 +454,7 @@ pub fn start_with<G: Send + 'static>(
                         }
                     }
                     Err(RecvTimeoutError::Disconnected) => break,
-                    Err(RecvTimeoutError::Timeout) => {
-                        worker.prefetch_idle();
-                    }
+                    Err(RecvTimeoutError::Timeout) => {}
                 }
                 // Busy queues may never time out. Service both deadlines after
                 // commands too, without letting switches postpone draft saves.
@@ -532,6 +530,8 @@ pub fn start_with<G: Send + 'static>(
                 if let Err(error) = worker.drive_history() {
                     worker.view.error = Some(error.to_string());
                 }
+                // A steady event stream need never leave a timeout for prefetch.
+                worker.drive_prefetch();
                 worker.finish_collection();
                 worker.persist();
                 worker.snapshot_history();
