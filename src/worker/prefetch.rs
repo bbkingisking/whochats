@@ -1,4 +1,4 @@
-//! One disposable read lane. The primary worker owns the queue and cache commits.
+//! History and speculative media run independently. Only the primary worker admits results.
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -13,18 +13,64 @@ struct Job {
     required: std::collections::HashSet<String>,
     cancelled: Arc<AtomicBool>,
 }
-enum Update {
-    History(CachedHistory),
-    Image(ImageKey, Arc<Pixels>),
-    Done,
+type HistoryResult = (Job, Option<(CachedHistory, Vec<ImageKey>)>);
+
+struct MediaJob {
+    thread: String,
+    key: ImageKey,
+    backend: Backend,
+    cancelled: Arc<AtomicBool>,
 }
-type Progress = (Arc<Job>, Update);
+
+struct Lane<I, O> {
+    tx: SyncSender<I>,
+    rx: Receiver<O>,
+    handle: thread::JoinHandle<()>,
+}
+
+impl<I: Send + 'static, O: Send + 'static> Lane<I, O> {
+    fn start(name: &str, mut work: impl FnMut(I) -> O + Send + 'static) -> std::io::Result<Self> {
+        let (tx, jobs) = mpsc::sync_channel(1);
+        let (results, rx) = mpsc::sync_channel(1);
+        let handle = thread::Builder::new().name(name.into()).spawn(move || {
+            while let Ok(job) = jobs.recv() {
+                if results.send(work(job)).is_err() {
+                    break;
+                }
+            }
+        })?;
+        Ok(Self { tx, rx, handle })
+    }
+    fn stop(self) {
+        drop(self.tx);
+        drop(self.rx);
+        let _ = self.handle.join();
+    }
+}
+
+const FIRST_SCREEN: usize = 15;
+// Room for a photo/sticker and a distinct sender per message across the unread sweep.
+const MEDIA_LIMIT: usize = UNREAD_LIMIT * FIRST_SCREEN * 2;
 
 fn image_keys(job: &Job, messages: &[Message]) -> Vec<ImageKey> {
     use stickers::ImageTarget;
     let mut keys = Vec::new();
     let mut thumbnails = 0;
-    for message in messages.iter().rev().take(15) {
+    let previous: HashMap<_, _> = job
+        .cached
+        .iter()
+        .flat_map(|h| h.messages.iter())
+        .map(|m| (m.id.as_str(), m))
+        .collect();
+    for (index, message) in messages.iter().rev().enumerate() {
+        if index >= FIRST_SCREEN {
+            if previous.is_empty() {
+                break;
+            }
+            if previous.get(message.id.as_str()) == Some(&message) {
+                continue;
+            }
+        }
         if message.recall.is_some() {
             continue;
         }
@@ -74,20 +120,28 @@ pub(super) struct Prefetch {
     // A cold chat has no history entry yet to track commits during its first read.
     during_read: std::collections::HashSet<String>,
     running: Option<(String, Arc<AtomicBool>)>,
-    lane: Option<(SyncSender<Job>, Receiver<Progress>, thread::JoinHandle<()>)>,
+    lane: Option<Lane<Job, HistoryResult>>,
+    media: Option<Lane<MediaJob, (MediaJob, Option<Arc<Pixels>>)>>,
+    images: VecDeque<(String, ImageKey)>,
+    loading: Option<(String, ImageKey, Arc<AtomicBool>)>,
 }
 impl Drop for Prefetch {
     fn drop(&mut self) {
         self.reset();
-        if let Some((tx, results, handle)) = self.lane.take() {
-            drop(tx);
-            drop(results);
-            let _ = handle.join();
+        if let Some(lane) = self.lane.take() {
+            lane.stop();
+        }
+        if let Some(media) = self.media.take() {
+            media.stop();
         }
     }
 }
 impl Prefetch {
     pub(super) fn reset(&mut self) {
+        self.images.clear();
+        if let Some((_, _, cancelled)) = &self.loading {
+            cancelled.store(true, Ordering::Release);
+        }
         self.pending.clear();
         self.unread.clear();
         if let Some((_, cancelled)) = &self.running {
@@ -97,6 +151,12 @@ impl Prefetch {
     pub(super) fn invalidate(&mut self, thread: &str) {
         self.unread.retain(|id| id != thread);
         self.pending.retain(|id| id != thread);
+        self.images.retain(|(id, _)| id != thread);
+        if let Some((id, _, cancelled)) = &self.loading
+            && id == thread
+        {
+            cancelled.store(true, Ordering::Release);
+        }
         if let Some((id, cancelled)) = &self.running
             && id == thread
         {
@@ -113,53 +173,70 @@ impl Prefetch {
         self.pending.push_back(thread);
     }
     pub(super) fn busy(&self) -> bool {
-        self.running.is_some() || !self.pending.is_empty() || !self.unread.is_empty()
+        self.running.is_some()
+            || !self.pending.is_empty()
+            || !self.unread.is_empty()
+            || self.loading.is_some()
+            || !self.images.is_empty()
     }
     fn lane(&mut self) -> std::io::Result<()> {
-        if self.lane.is_some() {
-            return Ok(());
+        if self.lane.is_none() {
+            self.lane = Some(Lane::start("whochats-prefetch", |job: Job| {
+                let result = fetch(&job).map(|history| {
+                    let keys = image_keys(&job, &history.messages);
+                    (history, keys)
+                });
+                (job, result)
+            })?);
         }
-        let (tx, rx) = mpsc::sync_channel::<Job>(1);
-        let (finished, results) = mpsc::sync_channel(1);
-        let handle = thread::Builder::new()
-            .name("whochats-prefetch".into())
-            .spawn(move || {
-                let mut media = stickers::MediaCache::default();
-                while let Ok(job) = rx.recv() {
-                    let job = Arc::new(job);
-                    if let Some(history) = fetch(&job) {
-                        let keys = image_keys(&job, &history.messages);
-                        // Publish the conversation before starting any transfers.
-                        if finished
-                            .send((job.clone(), Update::History(history)))
-                            .is_err()
-                        {
-                            break;
-                        }
-                        let deadline = Instant::now() + Duration::from_secs(5);
-                        for key in keys {
-                            if job.cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
-                                break;
-                            }
-                            if let Ok(pixels) = stickers::prefetch_image(
-                                &job.backend,
-                                &key,
-                                &mut media,
-                                &job.cancelled,
-                            ) && finished
-                                .send((job.clone(), Update::Image(key, pixels)))
-                                .is_err()
-                            {
-                                return;
-                            }
-                        }
-                    }
-                    if finished.send((job, Update::Done)).is_err() {
-                        break;
-                    }
-                }
-            })?;
-        self.lane = Some((tx, results, handle));
+        Ok(())
+    }
+    fn queue_images(&mut self, thread: &str, keys: Vec<ImageKey>) {
+        for key in keys {
+            if self.images.len() >= MEDIA_LIMIT {
+                break;
+            }
+            if self.images.iter().any(|(_, queued)| queued == &key)
+                || self.loading.as_ref().is_some_and(|(_, active, cancelled)| {
+                    active == &key && !cancelled.load(Ordering::Acquire)
+                })
+            {
+                continue;
+            }
+            self.images.push_back((thread.to_owned(), key));
+        }
+    }
+    fn start_image(
+        &mut self,
+        thread: String,
+        key: ImageKey,
+        backend: Backend,
+    ) -> std::io::Result<()> {
+        if self.media.is_none() {
+            let mut cache = stickers::MediaCache::default();
+            self.media = Some(Lane::start(
+                "whochats-prefetch-media",
+                move |job: MediaJob| {
+                    let pixels = if job.cancelled.load(Ordering::Acquire) {
+                        None
+                    } else {
+                        stickers::prefetch_image(&job.backend, &job.key, &mut cache, &job.cancelled)
+                            .ok()
+                    };
+                    (job, pixels)
+                },
+            )?);
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let job = MediaJob {
+            thread: thread.clone(),
+            key: key.clone(),
+            backend,
+            cancelled: cancelled.clone(),
+        };
+        if self.media.as_ref().unwrap().tx.try_send(job).is_ok() {
+            self.loading = Some((thread, key, cancelled));
+        }
         Ok(())
     }
 }
@@ -275,46 +352,76 @@ impl Worker {
             }
         }
     }
-    pub(super) fn drive_prefetch(&mut self) {
-        while let Some((_, results, _)) = &self.prefetch.lane
-            && let Ok((job, update)) = results.try_recv()
+    fn accepts_prefetch(&self, account: &str, thread: &str) -> bool {
+        self.view
+            .account
+            .as_ref()
+            .is_some_and(|a| a.id == account && a.authenticated && a.connection == "online")
+            && self.view.selected.as_deref() != Some(thread)
+    }
+
+    fn drive_images(&mut self) {
+        if let Some(lane) = &self.prefetch.media
+            && let Ok((job, pixels)) = lane.rx.try_recv()
         {
-            if matches!(update, Update::Done) {
-                self.prefetch.during_read.clear();
-                self.prefetch.running = None;
-                continue;
-            }
-            if job.cancelled.load(Ordering::Acquire)
-                || !self.view.account.as_ref().is_some_and(|a| {
-                    a.id == job.account && a.authenticated && a.connection == "online"
-                })
-                || self.view.selected.as_deref() == Some(&job.thread)
+            self.prefetch.loading = None;
+            if !job.cancelled.load(Ordering::Acquire)
+                && self.accepts_prefetch(&job.key.account, &job.thread)
+                && let Some(pixels) = pixels
             {
-                job.cancelled.store(true, Ordering::Release);
-                continue;
-            }
-            match update {
-                Update::History(history) => {
-                    self.confirm(&history.thread, &job.required);
-                    if !self.prefetch.during_read.is_empty() {
-                        self.unconfirmed
-                            .entry(history.thread.clone())
-                            .or_default()
-                            .extend(self.prefetch.during_read.drain());
-                    }
-                    if self.unconfirmed.contains_key(&history.thread) {
-                        self.dirty.insert(history.thread.clone());
-                    } else {
-                        self.dirty.remove(&history.thread);
-                    }
-                    self.history.retain(|h| h.thread != history.thread);
-                    self.history.push_back(history);
-                    self.trim_history();
-                }
-                Update::Image(key, pixels) => self.admit_prefetched_image(key, pixels),
-                Update::Done => unreachable!(),
+                self.admit_prefetched_image(job.key, pixels);
             }
         }
+        if self.prefetch.loading.is_some() {
+            return;
+        }
+        while let Some((thread, key)) = self.prefetch.images.pop_front() {
+            if !self.accepts_prefetch(&key.account, &thread)
+                || matches!(
+                    self.view.sticker_images.get(&key),
+                    Some(ImageLoad::Ready(_) | ImageLoad::Loading)
+                )
+            {
+                continue;
+            }
+            if let Some(backend) = &self.backend {
+                if let Err(error) = self.prefetch.start_image(thread, key, backend.background()) {
+                    log::warn!("Could not start media prefetch: {error}");
+                }
+            }
+            break;
+        }
+    }
+
+    pub(super) fn drive_prefetch(&mut self) {
+        if let Some(lane) = &self.prefetch.lane
+            && let Ok((job, result)) = lane.rx.try_recv()
+        {
+            self.prefetch.running = None;
+            let late = std::mem::take(&mut self.prefetch.during_read);
+            if !job.cancelled.load(Ordering::Acquire)
+                && self.accepts_prefetch(&job.account, &job.thread)
+                && let Some((history, keys)) = result
+            {
+                self.confirm(&history.thread, &job.required);
+                if !late.is_empty() {
+                    self.unconfirmed
+                        .entry(history.thread.clone())
+                        .or_default()
+                        .extend(late);
+                }
+                if self.unconfirmed.contains_key(&history.thread) {
+                    self.dirty.insert(history.thread.clone());
+                } else {
+                    self.dirty.remove(&history.thread);
+                }
+                self.prefetch.queue_images(&history.thread, keys);
+                self.history.retain(|h| h.thread != history.thread);
+                self.history.push_back(history);
+                self.trim_history();
+            }
+        }
+        self.drive_images();
         if self.prefetch.running.is_some() {
             return;
         }
@@ -352,7 +459,14 @@ impl Worker {
         };
         let cancelled = job.cancelled.clone();
         if self.prefetch.lane().is_ok()
-            && self.prefetch.lane.as_ref().unwrap().0.try_send(job).is_ok()
+            && self
+                .prefetch
+                .lane
+                .as_ref()
+                .unwrap()
+                .tx
+                .try_send(job)
+                .is_ok()
         {
             self.prefetch.running = Some((thread, cancelled));
         }
@@ -411,37 +525,22 @@ mod tests {
         }
     }
     fn completed(worker: &mut Worker, cancelled: Arc<AtomicBool>) {
-        completed_images(worker, cancelled, Vec::new());
-    }
-    fn completed_images(
-        worker: &mut Worker,
-        cancelled: Arc<AtomicBool>,
-        images: Vec<(ImageKey, Arc<Pixels>)>,
-    ) {
-        let backend = worker.backend.clone().unwrap();
-        let mut job = job(backend, None);
+        let mut job = job(worker.backend.clone().unwrap(), None);
         job.cancelled = cancelled.clone();
-        let (jobs, _) = mpsc::sync_channel(1);
-        let (results, rx) = mpsc::sync_channel(images.len() + 2);
-        let job = Arc::new(job);
-        results
-            .send((
-                job.clone(),
-                Update::History(CachedHistory {
-                    thread: "chat".into(),
-                    messages: Arc::new(vec![message("new")]),
-                    cursor: None,
-                }),
-            ))
-            .unwrap();
-        for (key, pixels) in images {
-            results
-                .send((job.clone(), Update::Image(key, pixels)))
-                .unwrap();
-        }
-        results.send((job, Update::Done)).unwrap();
+        let (tx, _) = mpsc::sync_channel(1);
+        let (results, rx) = mpsc::sync_channel(1);
+        let history = CachedHistory {
+            thread: "chat".into(),
+            messages: Arc::new(vec![message("new")]),
+            cursor: None,
+        };
+        results.send((job, Some((history, Vec::new())))).unwrap();
         worker.prefetch.running = Some(("chat".into(), cancelled));
-        worker.prefetch.lane = Some((jobs, rx, thread::spawn(|| {})));
+        worker.prefetch.lane = Some(Lane {
+            tx,
+            rx,
+            handle: thread::spawn(|| {}),
+        });
     }
     #[test]
     fn stale_results_after_selection_account_change_and_live_update_are_ignored() {
@@ -716,12 +815,7 @@ mod tests {
             target: stickers::ImageTarget::VideoThumbnail("speculative".into()),
             animated: false,
         };
-        completed_images(
-            &mut worker,
-            Arc::new(AtomicBool::new(false)),
-            vec![(key.clone(), pixels)],
-        );
-        worker.drive_prefetch();
+        worker.admit_prefetched_image(key.clone(), pixels);
         assert_eq!(worker.view.sticker_images.len(), 128);
         assert!(!worker.view.sticker_images.contains_key(&key));
     }
@@ -762,12 +856,68 @@ mod tests {
     }
 
     #[test]
-    fn history_arrives_before_photo_transfer_and_avatar() {
+    fn refresh_includes_new_and_changed_media_beyond_first_screen() {
+        let mut job = job(Backend::stub(|_, _| panic!("unexpected read")), None);
+        let mut messages: Vec<Message> = (0..FIRST_SCREEN + 3)
+            .map(|id| {
+                let mut item = message(&id.to_string());
+                item.direction = "incoming".into();
+                item.kind = 3;
+                item
+            })
+            .collect();
+        let photos = |keys: Vec<ImageKey>| {
+            keys.into_iter()
+                .filter(|key| matches!(key.target, stickers::ImageTarget::Photo { .. }))
+                .count()
+        };
+        assert_eq!(photos(image_keys(&job, &messages)), FIRST_SCREEN);
+        job.cached = Some(CachedHistory {
+            thread: job.thread.clone(),
+            messages: Arc::new(messages[1..].to_vec()),
+            cursor: None,
+        });
+        messages[1].kind = 47;
+        let keys = image_keys(&job, &messages);
+        assert!(
+            keys.iter()
+                .any(|key| key.target == stickers::ImageTarget::Message("1".into()))
+        );
+        assert_eq!(photos(keys), FIRST_SCREEN + 1);
+    }
+
+    #[test]
+    fn media_queue_coalesces_bounds_and_invalidates_by_chat() {
+        let mut prefetch = Prefetch::default();
+        let key = |n: usize| ImageKey {
+            target: stickers::ImageTarget::Message(n.to_string()),
+            account: "account".into(),
+            animated: true,
+        };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        prefetch.loading = Some(("chat".into(), key(0), cancelled.clone()));
+        prefetch.queue_images("chat", vec![key(0), key(1), key(1)]);
+        assert_eq!(prefetch.images.len(), 1);
+        prefetch.queue_images("other", (2..MEDIA_LIMIT + 10).map(key).collect());
+        assert_eq!(prefetch.images.len(), MEDIA_LIMIT);
+        prefetch.invalidate("chat");
+        assert!(cancelled.load(Ordering::Acquire));
+        assert_eq!(prefetch.images.len(), MEDIA_LIMIT - 1);
+        assert!(prefetch.images.iter().all(|(thread, _)| thread == "other"));
+        prefetch.reset();
+        assert!(prefetch.images.is_empty());
+    }
+
+    #[test]
+    fn blocked_photo_allows_next_history_and_then_finishes_with_avatar() {
         let (started, ready) = mpsc::sync_channel(1);
         let (release, blocked) = mpsc::sync_channel(1);
         let blocked = std::sync::Mutex::new(blocked);
         let downloaded = AtomicBool::new(false);
         let backend = Backend::stub(move |name, args| match name {
+            "catalog" if args["subject"] == "other" => {
+                Ok(json!({"items":[{"id":"second","type":1}]}))
+            }
             "catalog" => Ok(json!({"items":[{"id":"photo","type":3,"direction":"incoming"}]})),
             "message_media" if !downloaded.load(Ordering::Acquire) => Ok(json!({"items":[]})),
             "download_message_media" => {
@@ -790,9 +940,20 @@ mod tests {
         let mut worker = worker(backend);
         worker.prefetch.enqueue("chat".into());
         worker.drive_prefetch();
-        ready.recv_timeout(Duration::from_secs(2)).unwrap();
-        worker.drive_prefetch();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while ready.try_recv().is_err() {
+            assert!(Instant::now() < deadline);
+            worker.drive_prefetch();
+            thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(worker.history.back().unwrap().messages[0].id, "photo");
+        worker.prefetch.enqueue("other".into());
+        while worker.history.len() < 2 {
+            assert!(Instant::now() < deadline);
+            worker.drive_prefetch();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(worker.history.back().unwrap().messages[0].id, "second");
         assert!(worker.view.sticker_images.is_empty());
         release.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
