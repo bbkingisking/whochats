@@ -14,6 +14,8 @@ use uuid::Uuid;
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ClientState {
     #[serde(default)]
+    pub signed_out: bool,
+    #[serde(default)]
     pub login: Option<crate::login::Attempt>,
     pub account: Option<String>,
     pub selected: Option<String>,

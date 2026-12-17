@@ -13,6 +13,7 @@ pub enum VideoSendQuality {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Account {
+    pub own_username: Option<String>,
     pub id: String,
     #[serde(default)]
     pub authenticated: bool,

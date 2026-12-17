@@ -501,6 +501,7 @@ mod tests {
             backend: Some(backend),
             view: Snapshot {
                 account: Some(Account {
+                    own_username: None,
                     id: "account".into(),
                     authenticated: true,
                     connection: "online".into(),

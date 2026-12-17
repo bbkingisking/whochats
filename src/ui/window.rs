@@ -259,6 +259,7 @@ mod tests {
                     });
                     let mut snapshot = Snapshot::default();
                     snapshot.account = Some(Account {
+                        own_username: None,
                         id: "synthetic".into(),
                         authenticated: false,
                         connection: "reconnecting".into(),

@@ -1,5 +1,6 @@
 //! HTTP adapters for worker requests, streamed events, and the media pool.
 use crate::{state::SendContent, stickers::StickerSource};
+mod erase;
 mod error;
 mod events;
 pub use error::{Error, Result};
@@ -49,6 +50,7 @@ pub fn has_code(error: &(dyn std::error::Error + 'static), code: &str) -> bool {
 
 /// Retained by the worker until requests and local edits have drained.
 pub struct Engine {
+    directory: PathBuf,
     runtime: Runtime,
     hub: Option<wechat_hub::Hub>,
     backend: Backend,
@@ -106,6 +108,7 @@ impl Engine {
         );
         Ok(Self {
             runtime,
+            directory: path.to_owned(),
             hub: Some(hub),
             backend,
             #[cfg(feature = "simulator")]
@@ -121,6 +124,12 @@ impl Engine {
         self.backend.clone()
     }
     pub fn shutdown(&mut self) -> Result<()> {
+        self.stop_services()?;
+        #[cfg(feature = "simulator")]
+        self.preview.take();
+        Ok(())
+    }
+    fn stop_services(&mut self) -> Result<()> {
         log::debug!("Shutting down embedded backend");
         self.backend
             .connection
@@ -130,7 +139,7 @@ impl Engine {
             self.runtime.block_on(hub.shutdown())?;
         }
         #[cfg(feature = "simulator")]
-        if let Some(mut preview) = self.preview.take() {
+        if let Some(preview) = self.preview.as_mut() {
             preview.shutdown()?;
         }
         Ok(())
@@ -350,6 +359,18 @@ impl Backend {
         Self::response(request)?.bytes()?;
         Ok(())
     }
+    pub(crate) fn profile_name(&self, account: &str, username: &str) -> Result<Option<String>> {
+        let reply: serde_json::Value = Self::json(
+            self.account(Method::POST, account, &["contacts", "lookup"])?
+                .json(&json!({"ids": [username]})),
+        )?;
+        let contact = &reply["items"][0];
+        Ok(contact["displayName"]
+            .as_str()
+            .filter(|name| contact["id"] == username && !name.trim().is_empty())
+            .map(str::to_owned))
+    }
+
     pub fn accounts<T: DeserializeOwned>(&self) -> Result<T> {
         test_reply!(self, "accounts", json!({}));
         Self::json(self.request(Method::GET, &["v1", "accounts"])?)
@@ -431,6 +452,13 @@ impl Backend {
             }
             Err(error) => Err(error),
         }
+    }
+    pub(crate) fn logout(&self, account: &str) -> Result<crate::login::Operation> {
+        test_reply!(self, "logout", json!({"account":account}));
+        Self::json(
+            self.account(Method::POST, account, &["logout"])?
+                .header("Idempotency-Key", uuid::Uuid::new_v4().to_string()),
+        )
     }
     pub fn cancel_login(&self, account: &str, id: &str) -> Result<()> {
         test_reply!(self, "cancel_login", json!({"account":account,"id":id}));

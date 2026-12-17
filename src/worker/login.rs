@@ -1,7 +1,73 @@
 use super::*;
 use crate::login::{Attempt, Operation};
 impl Worker {
+    pub(super) fn logout(&mut self, account: &str) -> Result<()> {
+        if !self
+            .view
+            .account
+            .as_ref()
+            .is_some_and(|a| a.id == account && a.authenticated)
+        {
+            return Ok(());
+        }
+        // Persist the opt-out before admission, even if the response gets lost.
+        self.view.local.signed_out = true;
+        self.view.local.login = None;
+        self.save()?;
+        let receipt = self.backend()?.logout(account)?;
+        if receipt.account_id != account || receipt.kind != "logout" {
+            return Err(Error::LoginIdentity);
+        }
+        // The hub commits local logout before it attempts remote logout.
+        if let Some(account) = &mut self.view.account {
+            account.authenticated = false;
+            account.connection = "disconnected".into();
+        }
+        self.view.login = Default::default();
+        self.automatic_login_started = true;
+        self.cancel_reads();
+        self.invalidate_history();
+        self.view.error = None;
+        self.view.logout_operation = Some(receipt.id);
+        Ok(())
+    }
+
+    pub(super) fn confirm_remote_logout(&mut self) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while self.view.logout_operation.is_some() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(100));
+            if self.poll_logout().is_err() {
+                break;
+            }
+        }
+        !self.view.logout_unconfirmed && self.view.logout_operation.is_none()
+    }
+
+    pub(super) fn poll_logout(&mut self) -> Result<()> {
+        let Some(id) = self.view.logout_operation.as_deref() else {
+            return Ok(());
+        };
+        let account = self.view.account.as_ref().ok_or(Error::NoAccount)?;
+        let operation: Option<Operation> = self.backend()?.operation(&account.id, id)?;
+        if let Some(op) = &operation {
+            if op.id != id || op.account_id != account.id || op.kind != "logout" {
+                return Err(Error::LoginIdentity);
+            }
+            if !op.terminal() && op.state != "needs_review" {
+                return Ok(());
+            }
+        }
+        self.view.logout_operation = None;
+        self.view.logout_unconfirmed =
+            operation.is_none_or(|op| op.result["remoteOutcome"] != "confirmed");
+        Ok(())
+    }
+
     pub(super) fn sign_in_automatically(&mut self) -> Result<()> {
+        if self.view.local.signed_out {
+            self.automatic_login_started = true;
+            return Ok(());
+        }
         if self.automatic_login_started {
             return Ok(());
         }
@@ -72,7 +138,7 @@ impl Worker {
     pub(super) fn begin_login(&mut self, qr: bool) -> Result<()> {
         log::debug!("Sign-in requested (qr={qr})");
         let account = self.view.account.clone().ok_or(Error::NoAccount)?;
-        if account.authenticated {
+        if account.authenticated || self.view.logout_operation.is_some() {
             return Ok(());
         }
         if self
@@ -84,6 +150,8 @@ impl Worker {
         {
             return Ok(());
         }
+        self.view.local.signed_out = false;
+        self.view.logout_unconfirmed = false;
         if self.view.local.login.is_none() {
             self.view.local.login = Some(Attempt {
                 account: account.id.clone(),

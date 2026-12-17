@@ -200,12 +200,28 @@ impl Engine {
         let backend = session.backend.clone();
         let engine = Self {
             runtime: Self::runtime()?,
+            directory: session.root.join("hub"),
             hub: None,
             backend,
             preview: Some(session),
         };
-        engine.login_preview("preview")?;
+        let state = engine
+            .simulator_directory()
+            .unwrap()
+            .join("frontend-state.json");
+        let local = crate::state::ClientState::load(&state)?;
+        if !local.signed_out {
+            engine.login_preview(local.account.as_deref().unwrap_or("preview"))?;
+        }
         Ok(engine)
+    }
+    pub(super) fn restart_preview(&mut self) -> Result<()> {
+        let session = self.preview.as_mut().context("Missing simulator session")?;
+        let mut next = Session::start(Some(&session.root))?;
+        next._temporary = session._temporary.take();
+        self.backend = next.backend.clone();
+        self.preview = Some(next);
+        Ok(())
     }
     pub fn simulator_directory(&self) -> Option<&Path> {
         self.preview.as_ref().map(|session| session.root.as_path())

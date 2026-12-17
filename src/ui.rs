@@ -8,6 +8,7 @@ mod logo;
 mod media_save;
 mod messages;
 mod photos;
+mod profile;
 mod quote_navigation;
 mod stickers;
 mod window;
@@ -466,6 +467,19 @@ impl ChatWindow {
         }
     }
     fn apply(&mut self, mut snapshot: Snapshot, window: &mut Window, cx: &mut Context<Self>) {
+        if snapshot.generation != self.view.generation {
+            let connection = Connection {
+                commands: self.tx.clone(),
+                updates: self.rx.take().expect("attached view owns receiver"),
+                drafts: self.draft_mailbox.clone(),
+            };
+            let mut fresh = Self::new(connection, window, cx);
+            fresh._pump = self._pump.take();
+            fresh.login_window = self.login_window.take();
+            fresh.opening_login = self.opening_login.take();
+            fresh.reauth_active = self.reauth_active.clone();
+            *self = fresh;
+        }
         log::trace!(
             "Applying snapshot revision={} chats={} messages={} authenticated={} error={}",
             snapshot.revision,
@@ -1096,82 +1110,31 @@ impl ChatWindow {
             .child(logo::element(colors().accent, colors().panel))
     }
     fn sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let toggle = Button::new("toggle-conversations")
-            .ghost()
-            .w(px(40.))
-            .h(px(40.))
-            .text_color(colors().text)
-            .icon(if self.sidebar_collapsed {
-                gpui_kit::assets::IconName::PanelLeftOpen
-            } else {
-                gpui_kit::assets::IconName::PanelLeftClose
-            })
-            .tooltip(if self.sidebar_collapsed {
-                "Expand conversations"
-            } else {
-                "Collapse conversations"
-            })
-            .accessibility_label(if self.sidebar_collapsed {
-                "Expand conversations"
-            } else {
-                "Collapse conversations"
-            })
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.sidebar_collapsed = !this.sidebar_collapsed;
-                this.chat_list.update(cx, |_, cx| cx.notify());
-                cx.notify();
-            }));
+        let collapsed = self.sidebar_collapsed;
         let footer = div()
             .debug_selector(|| "sidebar-footer".into())
             .h(px(SIDEBAR_FOOTER_HEIGHT))
             .border_t_1()
             .border_color(colors().border)
-            .px_5()
             .flex_shrink_0()
             .flex()
             .items_center()
-            .when(self.sidebar_collapsed, |footer| footer.justify_center())
-            .when(!self.sidebar_collapsed, |footer| {
-                footer
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        Button::new("toggle-contact-search")
-                            .icon(gpui_kit::assets::IconName::Search)
-                            .ghost()
-                            .w(px(40.))
-                            .h(px(40.))
-                            .text_color(colors().text)
-                            .tooltip(if self.show_contact_search {
-                                "Hide contact search"
-                            } else {
-                                "Search contacts"
-                            })
-                            .accessibility_label("Toggle contact search")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.show_contact_search = !this.show_contact_search;
-                                if this.show_contact_search {
-                                    this.contact_search
-                                        .update(cx, |input, cx| input.focus(window, cx));
-                                } else {
-                                    this.close_contact_search(window, cx);
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("settings")
-                            .icon(gpui_kit::assets::IconName::Settings)
-                            .ghost()
-                            .w(px(40.))
-                            .h(px(40.))
-                            .text_color(colors().text)
-                            .tooltip("Settings")
-                            .accessibility_label("Settings")
-                            .on_click(|_, window, cx| crate::settings_window::open(window, cx)),
-                    )
-            })
-            .child(toggle);
+            .px_4()
+            .gap_2()
+            .child(div().min_w_0().flex_1().child(self.profile_menu(cx)))
+            .when(!collapsed, |bar| {
+                bar.child(
+                    Button::new("settings")
+                        .icon(gpui_kit::assets::IconName::Settings)
+                        .ghost()
+                        .w(px(40.))
+                        .h(px(40.))
+                        .text_color(colors().text)
+                        .tooltip("Settings")
+                        .accessibility_label("Settings")
+                        .on_click(|_, window, cx| crate::settings_window::open(window, cx)),
+                )
+            });
         if self.sidebar_collapsed {
             return div()
                 .w(px(94.))
@@ -1192,7 +1155,45 @@ impl ChatWindow {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(self.sidebar_logo()),
+                        .child(
+                            div()
+                                .id("toggle-conversations")
+                                .group("expand-sidebar")
+                                .relative()
+                                .size(px(38.))
+                                .cursor_pointer()
+                                .tooltip(|window, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(
+                                        "Expand conversations",
+                                    )
+                                    .build(window, cx)
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.sidebar_collapsed = false;
+                                    this.chat_list.update(cx, |_, cx| cx.notify());
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .size_full()
+                                        .group_hover("expand-sidebar", |logo| logo.invisible())
+                                        .child(logo::element(colors().accent, colors().panel)),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .invisible()
+                                        .group_hover("expand-sidebar", |icon| icon.visible())
+                                        .child(
+                                            Icon::new(gpui_kit::assets::IconName::PanelLeftOpen)
+                                                .text_color(colors().text),
+                                        ),
+                                ),
+                        ),
                 )
                 .child(
                     gpui_kit::component::list::List::new(&self.chat_list)
@@ -1243,15 +1244,57 @@ impl ChatWindow {
                                     .truncate()
                                     .child(crate::app::NAME),
                             ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("toggle-contact-search")
+                                    .ghost()
+                                    .icon(
+                                        Icon::new(gpui_kit::assets::IconName::Search)
+                                            .text_color(colors().muted),
+                                    )
+                                    .selected(self.show_contact_search)
+                                    .tooltip(if self.show_contact_search {
+                                        "Hide contact search"
+                                    } else {
+                                        "Search contacts"
+                                    })
+                                    .accessibility_label("Toggle contact search")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.show_contact_search = !this.show_contact_search;
+                                        if this.show_contact_search {
+                                            this.contact_search
+                                                .update(cx, |input, cx| input.focus(window, cx));
+                                        } else {
+                                            this.close_contact_search(window, cx);
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("toggle-conversations")
+                                    .ghost()
+                                    .icon(
+                                        Icon::new(gpui_kit::assets::IconName::PanelLeftClose)
+                                            .text_color(colors().muted),
+                                    )
+                                    .tooltip("Collapse conversations")
+                                    .accessibility_label("Collapse conversations")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if this.show_contact_search {
+                                            this.close_contact_search(window, cx);
+                                        }
+                                        this.sidebar_collapsed = true;
+                                        this.chat_list.update(cx, |_, cx| cx.notify());
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
-            )
-            .child(
-                gpui_kit::component::list::List::new(&self.chat_list)
-                    .search_placeholder("Search contacts…")
-                    .small()
-                    .flex_1()
-                    .min_h_0()
-                    .px_4(),
             )
             .when(self.show_contact_search, |sidebar| {
                 sidebar.child(
@@ -1266,6 +1309,14 @@ impl ChatWindow {
                         .child(Input::new(&self.contact_search).small().cleanable(true)),
                 )
             })
+            .child(
+                gpui_kit::component::list::List::new(&self.chat_list)
+                    .search_placeholder("Search contacts…")
+                    .small()
+                    .flex_1()
+                    .min_h_0()
+                    .px_4(),
+            )
             .child(footer)
             .child(
                 resize_handle("conversations-resize", Axis::Horizontal)
@@ -1624,7 +1675,10 @@ impl Render for ChatWindow {
                     cx.notify();
                 }
             }))
-            .child(self.sidebar(cx))
+            .when(
+                self.view.account.as_ref().is_none_or(|a| a.authenticated),
+                |root| root.child(self.sidebar(cx)),
+            )
             .child(self.conversation(cx))
     }
 }

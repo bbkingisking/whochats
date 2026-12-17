@@ -79,6 +79,17 @@ pub(super) fn settle_drafts(
 
 impl Retained {
     fn receive(&mut self, mut snapshot: Snapshot) {
+        if self.snapshot.generation != snapshot.generation {
+            self.selection = Selection::Initial;
+            self.drafts.clear();
+            self.replies.clear();
+            self.immediate.clear();
+            self.cleared.clear();
+            self.positions.clear();
+            self.pending_save = None;
+            self.confirmed_save = None;
+            self.notice = None;
+        }
         settle_drafts(
             &self.snapshot,
             &snapshot,
@@ -749,7 +760,7 @@ mod tests {
                     let available = cx.update(crate::tray::install_test_bridge);
                     let mut snapshot = Snapshot::default();
                     snapshot.account = Some(whochats::model::Account {
-                        id: "synthetic".into(),
+                        own_username: None, id: "synthetic".into(),
                         authenticated: true,
                         connection: "online".into(),
                     });

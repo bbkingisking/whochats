@@ -225,6 +225,16 @@ impl LoginWindow {
                     .child("Sign-in needs another attempt."),
             );
         }
+        if self.view.logout_operation.is_some() {
+            panel = panel.child("Logging out…");
+        } else if self.view.logout_unconfirmed {
+            panel = panel.child(
+                div()
+                    .text_sm()
+                    .text_center()
+                    .child("Signed out on this device. WeChat couldn’t confirm remote logout."),
+            );
+        }
         if retry_available(&self.view) {
             let qr = operation.is_some_and(|op| {
                 matches!(
@@ -235,7 +245,9 @@ impl LoginWindow {
             panel = panel.child(
                 button(
                     "login-retry",
-                    if uncertain {
+                    if self.view.local.signed_out {
+                        "Sign in"
+                    } else if uncertain {
                         "Resume sign-in"
                     } else if qr {
                         "Get a new QR code"
@@ -279,7 +291,8 @@ fn reconnecting(snapshot: &Snapshot) -> bool {
 }
 
 fn retry_available(snapshot: &Snapshot) -> bool {
-    !reconnecting(snapshot)
+    snapshot.logout_operation.is_none()
+        && !reconnecting(snapshot)
         && snapshot.account.as_ref().is_some_and(|a| !a.authenticated)
         && snapshot
             .login
@@ -292,7 +305,8 @@ fn waiting_for_sign_in(snapshot: &Snapshot) -> bool {
     if reconnecting(snapshot) {
         return true;
     }
-    snapshot.login.qr.is_none()
+    !snapshot.local.signed_out
+        && snapshot.login.qr.is_none()
         && snapshot.error.is_none()
         && !(snapshot.login.operation.is_none()
             && snapshot
@@ -320,6 +334,7 @@ mod tests {
     fn reconnecting_hides_retry_for_an_unadmitted_login() {
         let mut snapshot = Snapshot::default();
         snapshot.account = Some(Account {
+            own_username: None,
             id: "dummy".into(),
             authenticated: false,
             connection: "reconnecting".into(),
@@ -345,6 +360,7 @@ mod tests {
         let mut snapshot = Snapshot::default();
         assert!(waiting_for_sign_in(&snapshot));
         snapshot.account = Some(Account {
+            own_username: None,
             id: "dummy".into(),
             authenticated: false,
             connection: "reconnecting".into(),

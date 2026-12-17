@@ -63,6 +63,7 @@ fn test_worker(backend: Backend, state_file: PathBuf) -> Worker {
         backend: Some(backend),
         view: Snapshot {
             account: Some(Account {
+                own_username: None,
                 id: "test-account".into(),
                 authenticated: true,
                 connection: "online".into(),
@@ -3431,4 +3432,109 @@ fn a_restored_cursor_ahead_of_the_backend_discards_the_cached_copy() {
     peer.join().unwrap();
     assert!(second.history.is_empty());
     assert_eq!(second.events.as_deref(), Some("12"));
+}
+
+#[test]
+fn logout_keeps_drafts_and_requires_explicit_sign_in_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("client.json");
+    let (backend, script) = scripted_backend(vec![
+        (
+            call!("logout", {}),
+            202,
+            json!({"id":"out","accountId":"test-account","kind":"logout","state":"queued","result":{}}),
+        ),
+        (
+            call!("operation", {"id":"out"}),
+            200,
+            json!({"id":"out","accountId":"test-account","kind":"logout","state":"needs_review","result":{"remoteOutcome":"unknown"}}),
+        ),
+        (
+            call!("accounts", {}),
+            200,
+            json!({"items":[{"id":"test-account","authenticated":false,"connection":"disconnected"}]}),
+        ),
+    ]);
+    let mut worker = test_worker(backend.clone(), path.clone());
+    worker.view.local.account = Some("test-account".into());
+    worker
+        .view
+        .local
+        .drafts
+        .insert("chat".into(), "draft".into());
+    worker.logout("another-account").unwrap();
+    assert!(!worker.view.local.signed_out);
+    worker.logout("test-account").unwrap();
+    worker.logout("test-account").unwrap();
+    assert!(!worker.view.account.as_ref().unwrap().authenticated);
+    assert!(worker.operation_delay().is_some());
+    worker.poll_operations().unwrap();
+    assert!(worker.view.logout_unconfirmed);
+    assert!(worker.operation_delay().is_none());
+
+    let mut restarted = test_worker(backend, path.clone());
+    restarted.automatic_login_started = false;
+    restarted.view.local = ClientState::load(&path).unwrap();
+    restarted.poll().unwrap();
+    assert!(restarted.view.local.signed_out);
+    assert_eq!(restarted.view.local.drafts["chat"], "draft");
+    assert!(restarted.retry_delay().is_none());
+    script.join().unwrap();
+}
+
+#[cfg(feature = "simulator")]
+#[test]
+#[ignore = "requires wx-dev v4.9.0 (make simulator-tools); set WHOCHATS_WX_DEV"]
+fn deleting_profile_returns_to_sign_in_in_the_same_session() -> anyhow::Result<()> {
+    let (connection, _session) = start_embedded(|| {
+        let engine = crate::backend::Engine::preview(None)?;
+        let state_file = engine
+            .simulator_directory()
+            .unwrap()
+            .join("frontend-state.json");
+        Ok((
+            Settings {
+                backend: engine.backend(),
+                state_file,
+            },
+            engine,
+        ))
+    })?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut requested = false;
+    loop {
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "timed out waiting for clean sign-in"
+        );
+        let snapshot = match connection.updates.try_recv() {
+            Ok(view) => view,
+            Err(mpsc::TryRecvError::Empty) => {
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if let Some(error) = snapshot.error {
+            bail!("{error}")
+        }
+        let Some(account) = snapshot.account else {
+            continue;
+        };
+        if !requested && account.authenticated {
+            connection
+                .commands
+                .send(Command::Logout {
+                    account: account.id,
+                    delete_local: true,
+                })
+                .unwrap();
+            requested = true;
+        } else if snapshot.generation > 0 {
+            assert!(requested && snapshot.local.signed_out && !account.authenticated);
+            assert!(snapshot.chats.is_empty() && snapshot.messages.is_empty());
+            assert!(snapshot.local.login.is_none() && snapshot.logout_operation.is_none());
+            return Ok(());
+        }
+    }
 }

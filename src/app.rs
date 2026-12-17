@@ -97,7 +97,7 @@ impl App {
         #[cfg(target_os = "linux")] instance: Option<crate::instance::Instance>,
     ) -> Result<(Self, Connection)> {
         log::debug!("Starting application services");
-        let (connection, session) = worker::start_with(|| {
+        let (connection, session) = worker::start_embedded(|| {
             let (engine, state_file) = open_engine()?;
             let settings = Settings {
                 backend: engine.backend(),

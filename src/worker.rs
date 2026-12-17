@@ -33,6 +33,15 @@ use std::{
 };
 
 pub enum Command {
+    Logout {
+        account: String,
+        delete_local: bool,
+    },
+    ProfileName {
+        account: String,
+        username: String,
+        name: String,
+    },
     HistoryReady,
     ReadAckReady,
     CollectionReady,
@@ -163,6 +172,8 @@ impl Command {
     /// A payload-free name suitable for diagnostics; drafts, credentials and media stay private.
     pub fn name(&self) -> &'static str {
         match self {
+            Self::Logout { .. } => "Logout",
+            Self::ProfileName { .. } => "ProfileName",
             Self::ReadAckReady => "ReadAckReady",
             Self::HistoryReady => "HistoryReady",
             Self::CollectionReady => "CollectionReady",
@@ -208,10 +219,14 @@ impl Command {
 pub struct Snapshot {
     /// Monotonic within this worker, including command and error publications.
     pub revision: u64,
+    pub generation: u64,
     pub notices: Arc<Vec<Notice>>,
     pub needs_profile: bool,
     pub login: crate::login::Login,
+    pub logout_operation: Option<String>,
+    pub logout_unconfirmed: bool,
     pub account: Option<Account>,
+    pub profile_name: Option<String>,
     pub chats: Vec<Chat>,
     pub selected: Option<String>,
     pub messages: Arc<Vec<Message>>,
@@ -295,13 +310,25 @@ pub fn start(settings: Settings) -> Result<(Connection, Session)> {
 pub fn start_with<G: Send + 'static>(
     initialize: impl FnOnce() -> anyhow::Result<(Settings, G)> + Send + 'static,
 ) -> Result<(Connection, Session)> {
+    start_inner(initialize, |_| None)
+}
+
+pub fn start_embedded(
+    initialize: impl FnOnce() -> anyhow::Result<(Settings, crate::backend::Engine)> + Send + 'static,
+) -> Result<(Connection, Session)> {
+    start_inner(initialize, |owner| Some(owner))
+}
+
+fn start_inner<G: Send + 'static>(
+    initialize: impl FnOnce() -> anyhow::Result<(Settings, G)> + Send + 'static,
+    engine: for<'a> fn(&'a mut G) -> Option<&'a mut crate::backend::Engine>,
+) -> Result<(Connection, Session)> {
     let (commands, rx) = mpsc::sync_channel(128);
     let (tx, updates) = updates::channel(8);
     let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop = stopped.clone();
     let event_commands = commands.clone();
-    let media_commands = commands.clone();
-    let media_stop = stopped.clone();
+
     let drafts = crate::drafts::Mailbox::default();
     let inbox = drafts.clone();
     let worker_thread = thread::Builder::new()
@@ -312,11 +339,9 @@ pub fn start_with<G: Send + 'static>(
             let initialized = (|| {
                 let (settings, owner) = initialize()?;
                 let lease = crate::state::lease(&settings.state_file)?;
-                let media = stickers::Pool::new(media_commands, media_stop)?;
-                let acks = ack::Acks::start(event_commands.clone())?;
-                Ok::<_, anyhow::Error>((settings, owner, lease, media, acks))
+                Ok::<_, anyhow::Error>((settings, owner, lease))
             })();
-            let (settings, _owner, _lease, media, acks) = match initialized {
+            let (mut settings, mut owner, _lease) = match initialized {
                 Ok(initialized) => initialized,
                 Err(error) => {
                     log::error!("Backend initialization failed; publishing startup error to UI");
@@ -330,230 +355,266 @@ pub fn start_with<G: Send + 'static>(
             if stop.load(std::sync::atomic::Ordering::Acquire) {
                 return;
             }
-            let local = match ClientState::load(&settings.state_file) {
-                Ok(local) => local,
-                Err(error) => {
-                    log::error!("Client state could not be loaded; preserving journal and publishing error to UI");
-                    let _ = tx.send(Snapshot {
-                        error: Some(error.to_string()),
-                        ..Snapshot::default()
-                    });
-                    return;
-                }
-            };
-            let mut worker = Worker {
-                backend: Some(settings.backend.clone()),
-                settings,
-                view: Snapshot {
-                    local,
-                    ..Snapshot::default()
-                },
-                cursor: None,
-                events: None,
-                acks,
-                media: Some(media),
-                initialized: false,
-                automatic_login_started: false,
-                history: VecDeque::new(),
-                reader: foreground::Reader::start(event_commands.clone())
-                    .map_err(|error| log::warn!("Using synchronous history reads: {error}"))
-                    .ok(),
-                dirty: Default::default(),
-                notification_events: notifications::Events::default(),
-                prefetch: prefetch::Prefetch::default(),
-                selection_due: None,
-                collection_loader: media::CollectionLoader::new(event_commands.clone()),
-                store: store::Store::new(crate::cache::root()),
-                unconfirmed: HashMap::new(),
-            };
-            log::debug!(
-                "Backend worker ready (elapsed_us={}, outbox={})",
-                started.elapsed().as_micros(),
-                worker.view.local.outbox.len()
-            );
-            let mut next_poll = Some(Instant::now());
-            let mut next_operation = None;
-            let mut full_refresh = true;
-            let mut stream: Option<crate::backend::EventStream> = None;
-            let mut save_due: Option<Instant> = None;
-            while !stop.load(std::sync::atomic::Ordering::Acquire) {
-                match inbox.drain_into(&mut worker.view.local) {
-                    Ok(true) => save_due = Some(Instant::now() + Duration::from_millis(300)),
-                    Ok(false) => {}
-                    Err(error) => worker.view.persistence_error = Some(error.to_string()),
-                }
-                let retry_history = worker.reader.as_ref().and_then(|r| r.deadline());
-                let deadline = [save_due, worker.selection_due, next_poll, next_operation, retry_history].into_iter().flatten().min()
-                    .unwrap_or_else(|| Instant::now() + Duration::from_secs(86400));
-                let wait = deadline.saturating_duration_since(Instant::now());
-                let wait = if worker.prefetch.busy() {
-                    wait.min(Duration::from_millis(100))
-                } else {
-                    wait
+            let mut next_view = Snapshot::default();
+            loop {
+                let mut worker = match Worker::open(settings.clone(), &event_commands, next_view) {
+                    Ok(worker) => worker,
+                    Err(error) => {
+                        let _ = tx.send(Snapshot {error: Some(error.to_string()), ..Default::default()});
+                        return;
+                    }
                 };
-                match rx.recv_timeout(wait) {
-                    Ok(command) => {
-                        if stop.load(std::sync::atomic::Ordering::Acquire) {
-                            worker.retain_edit(command);
-                            break;
-                        }
-                        match inbox.drain_into(&mut worker.view.local) {
-                            Ok(true) => {
-                                save_due = Some(Instant::now() + Duration::from_millis(300))
+                let engine = engine(&mut owner);
+                let mut erase = None;
+                log::debug!(
+                    "Backend worker ready (elapsed_us={}, outbox={})",
+                    started.elapsed().as_micros(),
+                    worker.view.local.outbox.len()
+                );
+                let mut next_poll = Some(Instant::now());
+                let mut next_operation = None;
+                let mut full_refresh = true;
+                let mut profile = None;
+                let mut stream: Option<crate::backend::EventStream> = None;
+                let mut save_due: Option<Instant> = None;
+                while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                    match inbox.drain_into(&mut worker.view.local) {
+                        Ok(true) => save_due = Some(Instant::now() + Duration::from_millis(300)),
+                        Ok(false) => {}
+                        Err(error) => worker.view.persistence_error = Some(error.to_string()),
+                    }
+                    let retry_history = worker.reader.as_ref().and_then(|r| r.deadline());
+                    let deadline = [save_due, worker.selection_due, next_poll, next_operation, retry_history].into_iter().flatten().min()
+                        .unwrap_or_else(|| Instant::now() + Duration::from_secs(86400));
+                    let wait = deadline.saturating_duration_since(Instant::now());
+                    let wait = if worker.prefetch.busy() {
+                        wait.min(Duration::from_millis(100))
+                    } else {
+                        wait
+                    };
+                    match rx.recv_timeout(wait) {
+                        Ok(command) => {
+                            if stop.load(std::sync::atomic::Ordering::Acquire) {
+                                worker.retain_edit(command);
+                                break;
                             }
-                            Ok(false) => {}
-                            Err(error) => worker.view.persistence_error = Some(error.to_string()),
-                        }
-                        if matches!(
-                            command,
-                            Command::Draft { .. }
-                                | Command::StageSticker { .. }
-                                | Command::StageReply { .. }
-                        ) {
-                            save_due = Some(Instant::now() + Duration::from_millis(300));
-                        }
-                        let result = match command {
-                            Command::ReadAckReady | Command::HistoryReady | Command::CollectionReady => Ok(()),
-                            Command::BackendEvents { account, events, applied } => {
-                                let result = if worker.view.account.as_ref().is_some_and(|a| a.id == account) {
-                                    worker.consume_stream(events)
-                                } else { Ok(()) };
-                                let _ = applied.send(result.is_ok());
-                                result
-                            }
-                            Command::BackendStream { account, error, reconcile }
-                                if worker.view.account.as_ref().is_some_and(|a| a.id == account) => {
-                                if error.is_some() || reconcile {
-                                    worker.invalidate_history();
+                            match inbox.drain_into(&mut worker.view.local) {
+                                Ok(true) => {
+                                    save_due = Some(Instant::now() + Duration::from_millis(300))
                                 }
-                                if let Some(error) = error {
-                                    if error.contains("event_cursor_expired") {
-                                        next_poll = Some(Instant::now());
+                                Ok(false) => {}
+                                Err(error) => worker.view.persistence_error = Some(error.to_string()),
+                            }
+                            if matches!(
+                                command,
+                                Command::Draft { .. }
+                                    | Command::StageSticker { .. }
+                                    | Command::StageReply { .. }
+                            ) {
+                                save_due = Some(Instant::now() + Duration::from_millis(300));
+                            }
+                            let result = match command {
+                                Command::Logout { account, delete_local: true } => {
+                                    if !worker.view.account.as_ref().is_some_and(|a| a.id == account && a.authenticated) {
+                                        continue;
                                     }
-                                    worker.view.error = Some(error);
-                                    if let Some(account) = &mut worker.view.account {
-                                        account.connection = "unavailable".into();
+                                    if engine.is_none() {
+                                        worker.view.error = Some("Cannot delete data from an externally managed backend.".into());
+                                        let _ = tx.send(worker.view.clone());
+                                        continue;
+                                    };
+                                    match worker.logout(&account) {
+                                        Err(error) => Err(error),
+                                        Ok(()) => {
+                                            erase = engine.map(|engine| (engine, account));
+                                            break;
+                                        }
                                     }
-                                } else {
-                                    log::debug!("Refreshing after stream activity (reconcile={reconcile})");
-                                    if reconcile && worker.initialized && worker.events.is_some() {
-                                        let result = worker.poll_mode_with_events(true, false);
-                                        worker.view.error = result.err().map(|error| error.to_string());
-                                        next_poll = worker.retry_delay().map(|delay| Instant::now() + delay);
+                                }
+                                Command::ReadAckReady | Command::HistoryReady | Command::CollectionReady => Ok(()),
+                                Command::BackendEvents { account, events, applied } => {
+                                    let result = if worker.view.account.as_ref().is_some_and(|a| a.id == account) {
+                                        worker.consume_stream(events)
+                                    } else { Ok(()) };
+                                    let _ = applied.send(result.is_ok());
+                                    result
+                                }
+                                Command::BackendStream { account, error, reconcile }
+                                    if worker.view.account.as_ref().is_some_and(|a| a.id == account) => {
+                                    if error.is_some() || reconcile {
+                                        worker.invalidate_history();
+                                    }
+                                    if let Some(error) = error {
+                                        if error.contains("event_cursor_expired") {
+                                            next_poll = Some(Instant::now());
+                                        }
+                                        worker.view.error = Some(error);
+                                        if let Some(account) = &mut worker.view.account {
+                                            account.connection = "unavailable".into();
+                                        }
                                     } else {
-                                        next_poll = Some(Instant::now());
-                                        full_refresh |= reconcile;
+                                        log::debug!("Refreshing after stream activity (reconcile={reconcile})");
+                                        if reconcile && worker.initialized && worker.events.is_some() {
+                                            let result = worker.poll_mode_with_events(true, false);
+                                            worker.view.error = result.err().map(|error| error.to_string());
+                                            next_poll = worker.retry_delay().map(|delay| Instant::now() + delay);
+                                        } else {
+                                            next_poll = Some(Instant::now());
+                                            full_refresh |= reconcile;
+                                        }
                                     }
+                                    Ok(())
                                 }
-                                Ok(())
+                                command => worker.command(command),
+                            };
+                            if let Err(error) = result {
+                                worker.view.error = Some(error.to_string());
                             }
-                            command => worker.command(command),
-                        };
-                        if let Err(error) = result {
+                        }
+                        Err(RecvTimeoutError::Disconnected) => break,
+                        Err(RecvTimeoutError::Timeout) => {}
+                    }
+                    // Busy queues may never time out. Service both deadlines after
+                    // commands too, without letting switches postpone draft saves.
+                    let now = Instant::now();
+                    if save_due.is_some_and(|due| due <= now) || worker.selection_due.is_some_and(|due| due <= now) {
+                        if let Err(error) = worker.save() {
                             worker.view.error = Some(error.to_string());
                         }
+                        save_due = None;
                     }
-                    Err(RecvTimeoutError::Disconnected) => break,
-                    Err(RecvTimeoutError::Timeout) => {}
-                }
-                // Busy queues may never time out. Service both deadlines after
-                // commands too, without letting switches postpone draft saves.
-                let now = Instant::now();
-                if save_due.is_some_and(|due| due <= now) || worker.selection_due.is_some_and(|due| due <= now) {
-                    if let Err(error) = worker.save() {
+                    if let Err(error) = worker.drive_acks() {
+                        log::warn!("Read acknowledgement failed ({})", error.kind());
                         worker.view.error = Some(error.to_string());
                     }
-                    save_due = None;
-                }
-                if let Err(error) = worker.drive_acks() {
-                    log::warn!("Read acknowledgement failed ({})", error.kind());
-                    worker.view.error = Some(error.to_string());
-                }
-                if next_poll.is_some_and(|due| Instant::now() >= due) {
-                    let started = Instant::now();
-                    let initial = !worker.initialized;
-                    let result = worker.poll_mode(full_refresh);
-                    log::debug!("worker poll initial={initial} full={full_refresh} ok={} elapsed_us={}", result.is_ok(), started.elapsed().as_micros());
-                    full_refresh = false;
-                    if let Err(error) = &result {
-                        log::warn!("Backend refresh failed ({})", error.kind());
-                    }
-                    worker.view.error = result.err().map(|e| e.to_string());
-                    if worker.view.error.is_some()
-                        && let Some(account) = &mut worker.view.account
-                    {
-                        account.connection = "unavailable".into();
-                    }
-                    next_poll = worker.retry_delay().map(|delay| Instant::now() + delay);
-                    next_operation = worker.operation_delay().map(|delay| Instant::now() + delay);
-                } else if next_operation.is_some_and(|due| Instant::now() >= due) {
-                    match worker.poll_operations() {
-                        Ok(refresh_account) => {
-                            worker.view.error = None;
-                            if refresh_account {
-                                next_poll = Some(Instant::now());
-                                full_refresh = true;
+                    if next_poll.is_some_and(|due| Instant::now() >= due) {
+                        let started = Instant::now();
+                        let initial = !worker.initialized;
+                        let result = worker.poll_mode(full_refresh);
+                        log::debug!("worker poll initial={initial} full={full_refresh} ok={} elapsed_us={}", result.is_ok(), started.elapsed().as_micros());
+                        full_refresh = false;
+                        if let Err(error) = &result {
+                            log::warn!("Backend refresh failed ({})", error.kind());
+                        }
+                        worker.view.error = result.err().map(|e| e.to_string());
+                        if worker.view.error.is_some()
+                            && let Some(account) = &mut worker.view.account
+                        {
+                            account.connection = "unavailable".into();
+                        }
+                        next_poll = worker.retry_delay().map(|delay| Instant::now() + delay);
+                        next_operation = worker.operation_delay().map(|delay| Instant::now() + delay);
+                    } else if next_operation.is_some_and(|due| Instant::now() >= due) {
+                        match worker.poll_operations() {
+                            Ok(refresh_account) => {
+                                worker.view.error = None;
+                                if refresh_account {
+                                    next_poll = Some(Instant::now());
+                                    full_refresh = true;
+                                }
+                                next_operation = worker.operation_delay().map(|delay| Instant::now() + delay);
                             }
-                            next_operation = worker.operation_delay().map(|delay| Instant::now() + delay);
-                        }
-                        Err(error) => {
-                            log::warn!("Operation status check failed ({})", error.kind());
-                            worker.view.error = Some(error.to_string());
-                            next_operation = Some(Instant::now() + Duration::from_secs(5));
-                        }
-                    }
-                }
-                if let Some(account) = worker.view.account.as_ref() {
-                    if stream.as_ref().is_none_or(|stream| stream.account != account.id) {
-                        stream = None;
-                        match worker.settings.backend.watch(account.id.clone(), worker.events.clone(), event_commands.clone()) {
-                            Ok(watch) => stream = Some(watch),
                             Err(error) => {
+                                log::warn!("Operation status check failed ({})", error.kind());
                                 worker.view.error = Some(error.to_string());
-                                next_poll = Some(Instant::now() + Duration::from_secs(5));
+                                next_operation = Some(Instant::now() + Duration::from_secs(5));
                             }
                         }
                     }
-                    if let Some(stream) = &stream {
-                        stream.checkpoint(worker.events.clone());
+                    let identity = worker.view.account.as_ref()
+                        .filter(|a| a.authenticated && a.connection == "online")
+                        .and_then(|a| Some((a.id.clone(), a.own_username.clone()?)));
+                    if profile != identity {
+                        profile = identity;
+                        worker.view.profile_name = None;
+                        if let Some((account, username)) = profile.clone() {
+                            let backend = worker.settings.backend.clone();
+                            let commands = event_commands.clone();
+                            thread::spawn(move || {
+                                if let Ok(Some(name)) = backend.profile_name(&account, &username) {
+                                    let _ = commands.send(Command::ProfileName { account, username, name });
+                                }
+                            });
+                        }
                     }
-                } else {
-                    stream = None;
+                    if let Some(account) = worker.view.account.as_ref() {
+                        if stream.as_ref().is_none_or(|stream| stream.account != account.id) {
+                            stream = None;
+                            match worker.settings.backend.watch(account.id.clone(), worker.events.clone(), event_commands.clone()) {
+                                Ok(watch) => stream = Some(watch),
+                                Err(error) => {
+                                    worker.view.error = Some(error.to_string());
+                                    next_poll = Some(Instant::now() + Duration::from_secs(5));
+                                }
+                            }
+                        }
+                        if let Some(stream) = &stream {
+                            stream.checkpoint(worker.events.clone());
+                        }
+                    } else {
+                        stream = None;
+                    }
+                    // Commands can admit an operation after the last refresh.
+                    if next_poll.is_none() {
+                        next_poll = worker.retry_delay().map(|delay| Instant::now() + delay);
+                    }
+                    next_operation = worker.operation_delay().map(|delay| {
+                        next_operation.unwrap_or_else(|| Instant::now() + delay)
+                    });
+                    if let Err(error) = worker.drive_history() {
+                        worker.view.error = Some(error.to_string());
+                    }
+                    // A steady event stream need never leave a timeout for prefetch.
+                    worker.drive_prefetch();
+                    worker.finish_collection();
+                    worker.persist();
+                    worker.snapshot_history();
+                    worker.view.revision = worker.view.revision.saturating_add(1);
+                    let mut snapshot = worker.view.clone();
+                    if snapshot.error.is_none() {
+                        snapshot.error = worker.reader.as_ref().and_then(|r|r.error.clone());
+                    }
+                    if tx.send(snapshot).is_err() {
+                        break;
+                    }
                 }
-                // Commands can admit an operation after the last refresh.
-                if next_poll.is_none() {
-                    next_poll = worker.retry_delay().map(|delay| Instant::now() + delay);
+                if let Some((engine, account)) = erase {
+                    drop(stream);
+                    worker.view.revision += 1;
+                    let _ = tx.send(worker.view.clone());
+                    next_view = Snapshot {
+                        generation: worker.view.generation + 1,
+                        revision: worker.view.revision,
+                        logout_unconfirmed: !worker.confirm_remote_logout(),
+                        ..Default::default()
+                    };
+                    // Stop all cache writers before removing the profile. Discard old
+                    // requests and edits instead of replaying them on the new account.
+                    let local = std::mem::take(&mut worker.view.local);
+                    drop(worker);
+                    if let Err(error) = engine.erase_account(&settings.state_file, &local, &account) {
+                        next_view.error = Some(format!("Signed out, but local cleanup could not finish: {error}. Restart Whochats."));
+                        next_view.revision += 1;
+                        let _ = tx.send(next_view);
+                        return;
+                    }
+                    settings.backend = engine.backend();
+                    for _ in rx.try_iter() {}
+                    let _ = inbox.drain_into(&mut ClientState::default());
+                    continue;
                 }
-                next_operation = worker.operation_delay().map(|delay| {
-                    next_operation.unwrap_or_else(|| Instant::now() + delay)
-                });
-                if let Err(error) = worker.drive_history() {
-                    worker.view.error = Some(error.to_string());
+                log::debug!("Backend worker stopping; draining queued edits");
+                // Preserve edits queued behind a slow read, but never start queued sends on exit.
+                for command in rx.try_iter() {
+                    worker.retain_edit(command);
                 }
-                // A steady event stream need never leave a timeout for prefetch.
-                worker.drive_prefetch();
-                worker.finish_collection();
-                worker.persist();
-                worker.snapshot_history();
-                worker.view.revision = worker.view.revision.saturating_add(1);
-                let mut snapshot = worker.view.clone();
-                if snapshot.error.is_none() {
-                    snapshot.error = worker.reader.as_ref().and_then(|r|r.error.clone());
+                let _ = inbox.drain_into(&mut worker.view.local);
+                if let Err(error) = worker.save() {
+                    log::error!("Could not persist state at shutdown ({})", error.kind());
                 }
-                if tx.send(snapshot).is_err() {
-                    break;
-                }
+                log::debug!("Backend worker stopped");
+                break;
             }
-            log::debug!("Backend worker stopping; draining queued edits");
-            // Preserve edits queued behind a slow read, but never start queued sends on exit.
-            for command in rx.try_iter() {
-                worker.retain_edit(command);
-            }
-            let _ = inbox.drain_into(&mut worker.view.local);
-            if let Err(error) = worker.save() {
-                log::error!("Could not persist state at shutdown ({})", error.kind());
-            }
-            log::debug!("Backend worker stopped");
         })?;
     Ok((
         Connection {
@@ -599,6 +660,38 @@ struct CachedHistory {
     cursor: Option<String>,
 }
 impl Worker {
+    fn open(
+        settings: Settings,
+        event_commands: &SyncSender<Command>,
+        view: Snapshot,
+    ) -> anyhow::Result<Self> {
+        let local = ClientState::load(&settings.state_file)?;
+        Ok(Self {
+            backend: Some(settings.backend.clone()),
+            settings,
+            view: Snapshot { local, ..view },
+            cursor: None,
+            events: None,
+            acks: ack::Acks::start(event_commands.clone())?,
+            media: Some(stickers::Pool::new(
+                event_commands.clone(),
+                Default::default(),
+            )?),
+            initialized: false,
+            automatic_login_started: false,
+            history: VecDeque::new(),
+            reader: foreground::Reader::start(event_commands.clone())
+                .map_err(|error| log::warn!("Using synchronous history reads: {error}"))
+                .ok(),
+            dirty: Default::default(),
+            notification_events: notifications::Events::default(),
+            prefetch: prefetch::Prefetch::default(),
+            selection_due: None,
+            collection_loader: media::CollectionLoader::new(event_commands.clone()),
+            store: store::Store::new(crate::cache::root()),
+            unconfirmed: HashMap::new(),
+        })
+    }
     fn retain_edit(&mut self, command: Command) {
         if matches!(
             command,
@@ -679,7 +772,8 @@ impl Worker {
                     .as_ref()
                     .is_some_and(|a| a.id == attempt.account)
         });
-        (admitted_login
+        (self.view.logout_operation.is_some()
+            || admitted_login
             || self.login_needs_account()
             || self
                 .view
@@ -692,6 +786,7 @@ impl Worker {
     /// A pending receipt must never schedule a general account/event refresh.
     fn poll_operations(&mut self) -> Result<bool> {
         log::debug!("Checking pending operation status");
+        self.poll_logout()?;
         self.poll_login()?;
         if self.login_needs_account() {
             return Ok(true);
@@ -1551,6 +1646,7 @@ impl Worker {
                 created_at,
             } => self.send_content(thread, SendContent::Reply { text, draft }, key, created_at),
             Command::CancelLogin => self.cancel_login(),
+            Command::Logout { account, .. } => self.logout(&account),
             Command::FlushDrafts => Ok(()),
             Command::MarkRead {
                 account: target_account,
@@ -1638,6 +1734,21 @@ impl Worker {
                     .is_some_and(|a| a.id == key.account)
                 {
                     result.map_err(Error::OpenVideo)?;
+                }
+                Ok(())
+            }
+            Command::ProfileName {
+                account,
+                username,
+                name,
+            } => {
+                if self
+                    .view
+                    .account
+                    .as_ref()
+                    .is_some_and(|a| a.id == account && a.own_username.as_ref() == Some(&username))
+                {
+                    self.view.profile_name = Some(name);
                 }
                 Ok(())
             }

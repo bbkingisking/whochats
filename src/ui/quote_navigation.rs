@@ -472,7 +472,7 @@ mod tests {
             let chat = cx.new(|cx| {
                 let mut chat = ChatWindow::new(Connection { commands, updates, drafts: Default::default() }, window, cx);
                 chat.selection = Selection::Chat("chat".into());
-                chat.view.account = Some(whochats::model::Account { id: "fixture".into(), authenticated: true, connection: "online".into() });
+                chat.view.account = Some(whochats::model::Account { own_username: None, id: "fixture".into(), authenticated: true, connection: "online".into() });
                 chat.view.selected = Some("chat".into());
                 chat.view.messages = Arc::new((0..40).map(|i| {
                     let mut value = serde_json::json!({"id":format!("message-{i}"),"serverId":format!("{}",i+1),"type":1,"body":format!("Message {i}"),"direction":"incoming"});

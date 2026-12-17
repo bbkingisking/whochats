@@ -876,6 +876,7 @@ mod tests {
                 );
                 chat.selection = Selection::Chat("chat".into());
                 chat.view.account = Some(whochats::model::Account {
+                    own_username: None,
                     id: "fixture".into(),
                     authenticated: true,
                     connection: "online".into(),
@@ -915,6 +916,67 @@ mod tests {
         });
         let chat = created.borrow_mut().take().unwrap();
         test(chat, window, requests);
+    }
+
+    #[gpui::test]
+    fn profile_menu_requires_confirmation(cx: &mut TestAppContext) {
+        for (collapsed, delete) in [(false, false), (true, false), (false, true)] {
+            with_sticker_chat(cx, |chat, window, requests| {
+                window.update(|_, cx| {
+                    chat.update(cx, |chat, cx| {
+                        chat.sidebar_collapsed = collapsed;
+                        cx.notify();
+                    })
+                });
+                let redraw = |window: &mut VisualTestContext| {
+                    window.update(|window, cx| window.draw(cx).clear(cx))
+                };
+                redraw(window);
+                let footer = window.debug_bounds("sidebar-footer").unwrap();
+                window.simulate_click(
+                    point(footer.left() + px(45.), footer.center().y),
+                    Modifiers::default(),
+                );
+                redraw(window);
+                redraw(window);
+                window.simulate_keystrokes("down enter");
+                redraw(window);
+                redraw(window);
+                window.update(|window, cx| {
+                    use gpui_kit::component::WindowExt;
+                    assert!(window.has_active_dialog(cx));
+                });
+                if delete {
+                    let option = window.debug_bounds("delete-local-option").unwrap();
+                    window.simulate_click(
+                        point(option.left() + px(8.), option.center().y),
+                        Modifiers::default(),
+                    );
+                    redraw(window);
+                }
+                window.simulate_keystrokes(if collapsed || delete {
+                    "enter"
+                } else {
+                    "escape"
+                });
+                redraw(window);
+                let logouts: Vec<_> = requests
+                    .try_iter()
+                    .filter_map(|cmd| match cmd {
+                        Command::Logout {
+                            account,
+                            delete_local,
+                        } => Some((account, delete_local)),
+                        _ => None,
+                    })
+                    .collect();
+                if collapsed || delete {
+                    assert_eq!(logouts, [("fixture".to_owned(), delete)]);
+                } else {
+                    assert!(logouts.is_empty());
+                }
+            });
+        }
     }
 
     #[gpui::test]
