@@ -17,6 +17,8 @@ mod login;
 mod media;
 mod notifications;
 mod prefetch;
+mod startup;
+use startup::{LocalPaths, Startup};
 mod store;
 pub mod updates;
 pub use notifications::Notice;
@@ -246,6 +248,39 @@ pub struct Snapshot {
     pub opening_videos: Arc<std::collections::HashSet<ImageKey>>,
 }
 impl Snapshot {
+    // The preview never supplies credentials, event cursors or live worker state.
+    fn presentation(&self, cache: Option<&store::Restored>) -> Snapshot {
+        let mut snapshot = self.clone();
+        let (Some(cache), Some(id)) = (cache, &snapshot.local.account) else {
+            return snapshot;
+        };
+        if snapshot.local.signed_out
+            || snapshot.needs_profile
+            || snapshot
+                .account
+                .as_ref()
+                .is_some_and(|a| a.id != *id || a.authenticated)
+        {
+            return snapshot;
+        }
+        snapshot.account.get_or_insert_with(|| Account {
+            id: id.clone(),
+            own_username: None,
+            authenticated: false,
+            connection: "reconnecting".into(),
+        });
+        snapshot.cached_startup = true;
+        snapshot.chats = cache.chats.clone();
+        snapshot.cached_history = Arc::new(cache.histories.clone());
+        if let Some(thread) = snapshot.local.selected.clone()
+            && snapshot.chats.iter().any(|chat| chat.id == thread)
+            && !snapshot.select_cached(&thread)
+        {
+            snapshot.selected = Some(thread);
+        }
+        snapshot
+    }
+
     /// Restore a cached conversation synchronously, before the worker handles selection.
     pub fn select_cached(&mut self, thread: &str) -> bool {
         if self.selected.as_deref() == Some(thread) {
@@ -311,16 +346,41 @@ pub fn start(settings: Settings) -> Result<(Connection, Session)> {
 pub fn start_with<G: Send + 'static>(
     initialize: impl FnOnce() -> anyhow::Result<(Settings, G)> + Send + 'static,
 ) -> Result<(Connection, Session)> {
-    start_inner(initialize, |_| None)
+    start_inner(None, initialize, |_| None)
 }
 
 pub fn start_embedded(
     initialize: impl FnOnce() -> anyhow::Result<(Settings, crate::backend::Engine)> + Send + 'static,
 ) -> Result<(Connection, Session)> {
-    start_inner(initialize, |owner| Some(owner))
+    start_inner(None, initialize, |owner| Some(owner))
+}
+
+/// A persistent installation knows both paths before opening the embedded hub.
+pub fn start_local(directory: PathBuf, state_file: PathBuf) -> Result<(Connection, Session)> {
+    start_inner(
+        Some(LocalPaths {
+            directory: directory.clone(),
+            state: state_file.clone(),
+            cache: crate::cache::root(),
+        }),
+        move || {
+            use anyhow::Context;
+            let engine = crate::backend::Engine::open(&directory)
+                .with_context(|| format!("Could not open backend at {}", directory.display()))?;
+            Ok((
+                Settings {
+                    backend: engine.backend(),
+                    state_file,
+                },
+                engine,
+            ))
+        },
+        |owner| Some(owner),
+    )
 }
 
 fn start_inner<G: Send + 'static>(
+    paths: Option<LocalPaths>,
     initialize: impl FnOnce() -> anyhow::Result<(Settings, G)> + Send + 'static,
     engine: for<'a> fn(&'a mut G) -> Option<&'a mut crate::backend::Engine>,
 ) -> Result<(Connection, Session)> {
@@ -337,13 +397,9 @@ fn start_inner<G: Send + 'static>(
         .spawn(move || {
             log::debug!("Backend worker starting");
             let started = Instant::now();
-            let initialized = (|| {
-                let (settings, owner) = initialize()?;
-                let lease = crate::state::lease(&settings.state_file)?;
-                Ok::<_, anyhow::Error>((settings, owner, lease))
-            })();
-            let (mut settings, mut owner, _lease) = match initialized {
-                Ok(initialized) => initialized,
+            let initialized = startup::initialize(paths.as_ref(), initialize, &tx, &inbox);
+            let startup::Ready {mut settings, mut owner, _lease, mut startup, published} = match initialized {
+                Ok(ready) => ready,
                 Err(error) => {
                     log::error!("Backend initialization failed; publishing startup error to UI");
                     let _ = tx.send(Snapshot {
@@ -353,23 +409,26 @@ fn start_inner<G: Send + 'static>(
                     return;
                 }
             };
-            if stop.load(std::sync::atomic::Ordering::Acquire) {
+            if !published && stop.load(std::sync::atomic::Ordering::Acquire) {
                 return;
             }
             let mut next_view = Snapshot::default();
             loop {
-                let mut worker = match Worker::open(settings.clone(), &event_commands, next_view) {
+                let engine = engine(&mut owner);
+                let first = engine.is_some() && next_view.generation == 0 && !published;
+                if first {
+                    startup.restore(settings.backend.cache_namespace());
+                }
+                let mut worker = match Worker::open(settings.clone(), &event_commands, next_view, startup) {
                     Ok(worker) => worker,
                     Err(error) => {
                         let _ = tx.send(Snapshot {error: Some(error.to_string()), ..Default::default()});
                         return;
                     }
                 };
-                let engine = engine(&mut owner);
-                if engine.is_some() && worker.view.generation == 0 {
-                    worker.prepare_startup();
+                if first {
                     // Route the first window before attempting any network reads.
-                    let _ = tx.send(worker.presentation());
+                    let _ = tx.send(worker.view.presentation(worker.startup.as_ref()));
                 }
                 let mut erase = None;
                 log::debug!(
@@ -576,7 +635,7 @@ fn start_inner<G: Send + 'static>(
                     worker.persist();
                     worker.snapshot_history();
                     worker.view.revision = worker.view.revision.saturating_add(1);
-                    let mut snapshot = worker.presentation();
+                    let mut snapshot = worker.view.presentation(worker.startup.as_ref());
                     if snapshot.error.is_none() {
                         snapshot.error = worker.reader.as_ref().and_then(|r|r.error.clone());
                     }
@@ -605,6 +664,17 @@ fn start_inner<G: Send + 'static>(
                         return;
                     }
                     settings.backend = engine.backend();
+                    startup = match Startup::load(&settings.state_file, crate::cache::root()) {
+                        Ok(startup) => startup,
+                        Err(error) => {
+                            next_view.error = Some(error.to_string());
+                            let _ = tx.send(next_view);
+                            return;
+                        }
+                    };
+                    if let Some(paths) = &paths {
+                        startup.local.cache_identity = crate::state::CacheIdentity::read(&paths.directory, settings.backend.cache_namespace());
+                    }
                     for _ in rx.try_iter() {}
                     let _ = inbox.drain_into(&mut ClientState::default());
                     continue;
@@ -671,12 +741,15 @@ impl Worker {
         settings: Settings,
         event_commands: &SyncSender<Command>,
         view: Snapshot,
+        startup: Startup,
     ) -> anyhow::Result<Self> {
-        let local = ClientState::load(&settings.state_file)?;
         Ok(Self {
             backend: Some(settings.backend.clone()),
             settings,
-            view: Snapshot { local, ..view },
+            view: Snapshot {
+                local: startup.local,
+                ..view
+            },
             cursor: None,
             events: None,
             acks: ack::Acks::start(event_commands.clone())?,
@@ -695,8 +768,8 @@ impl Worker {
             prefetch: prefetch::Prefetch::default(),
             selection_due: None,
             collection_loader: media::CollectionLoader::new(event_commands.clone()),
-            startup: None,
-            store: store::Store::new(crate::cache::root()),
+            startup: startup.restored,
+            store: startup.store,
             unconfirmed: HashMap::new(),
         })
     }
@@ -1225,51 +1298,6 @@ impl Worker {
         self.store.chats_changed();
         Ok(())
     }
-    fn prepare_startup(&mut self) {
-        let local = &self.view.local;
-        if !local.signed_out
-            && let Some(id) = &local.account
-        {
-            self.startup = self
-                .store
-                .restore(self.settings.backend.cache_namespace(), id)
-                .filter(|cache| !cache.chats.is_empty());
-        }
-    }
-
-    // The preview never supplies credentials, event cursors or live worker state.
-    fn presentation(&self) -> Snapshot {
-        let mut snapshot = self.view.clone();
-        let (Some(cache), Some(id)) = (&self.startup, &snapshot.local.account) else {
-            return snapshot;
-        };
-        if snapshot.local.signed_out
-            || snapshot.needs_profile
-            || snapshot
-                .account
-                .as_ref()
-                .is_some_and(|a| a.id != *id || a.authenticated)
-        {
-            return snapshot;
-        }
-        snapshot.account.get_or_insert_with(|| Account {
-            id: id.clone(),
-            own_username: None,
-            authenticated: false,
-            connection: "reconnecting".into(),
-        });
-        snapshot.cached_startup = true;
-        snapshot.chats = cache.chats.clone();
-        snapshot.cached_history = Arc::new(cache.histories.clone());
-        if let Some(thread) = snapshot.local.selected.clone()
-            && snapshot.chats.iter().any(|chat| chat.id == thread)
-            && !snapshot.select_cached(&thread)
-        {
-            snapshot.selected = Some(thread);
-        }
-        snapshot
-    }
-
     /// Resume from the previous session's records for this profile. Restored
     /// conversations keep their stale marks; the restored event cursor then
     /// replays edits, recalls and commits made while Whochats was closed.

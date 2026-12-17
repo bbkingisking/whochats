@@ -3267,17 +3267,38 @@ fn restart_restores_cached_conversations_and_replays_changes_made_while_closed()
             json!({"id":"i1","body":"edited","direction":"incoming","type":1}),
         ),
     ]);
+    let registry = directory.path().join("registry.sqlite");
+    fs::write(&registry, []).unwrap();
+    let mut local = ClientState {
+        selected: Some("test-chat".into()),
+        account: Some("test-account".into()),
+        signed_out: true,
+        ..Default::default()
+    };
+    local.save(&state_file).unwrap();
+    let mut startup = Startup::load(&state_file, Some(cache.path().into())).unwrap();
+    let (tx, updates) = updates::channel(8);
+    assert!(startup.publish(directory.path(), &tx));
+    assert!(!updates.try_recv().unwrap().cached_startup);
+    startup.local.signed_out = false;
+    assert!(!startup.publish(directory.path(), &tx));
+    startup
+        .verify(directory.path(), backend.cache_namespace())
+        .unwrap();
+    local = startup.local;
+    local.save(&state_file).unwrap();
+    let mut startup = Startup::load(&state_file, Some(cache.path().into())).unwrap();
+    assert!(startup.publish(directory.path(), &tx));
+    let mut preview = updates.try_recv().unwrap();
+
+    startup
+        .verify(directory.path(), backend.cache_namespace())
+        .unwrap();
     let mut second = test_worker(backend, state_file);
-    second.store = store::Store::new(Some(cache.path().into()));
-    second.view.local.selected = Some("test-chat".into());
-    second.view.local.account = Some("test-account".into());
-    second.view.local.signed_out = true;
-    second.prepare_startup();
-    assert!(!second.presentation().cached_startup);
-    second.view.local.signed_out = false;
     second.view.account = None;
-    second.prepare_startup();
-    let mut preview = second.presentation();
+    second.view.local = startup.local;
+    second.store = startup.store;
+    second.startup = startup.restored;
     assert!(preview.cached_startup);
     assert!(!preview.account.as_ref().unwrap().authenticated);
     assert_eq!(preview.messages[1].body, "two");

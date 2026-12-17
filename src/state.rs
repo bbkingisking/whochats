@@ -1,5 +1,5 @@
-//! Only drafts and send recovery records live here. Settled chat history stays
-//! in the daemon's profile. State is private, atomically replaced and synced.
+//! Private, atomically replaced journal for drafts, send recovery and startup metadata.
+//! Conversation history stays in the separate profile cache.
 use crate::stickers::{StickerDraft, StickerSource};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -11,10 +11,37 @@ use std::{
 };
 use uuid::Uuid;
 
+/// A local hint for opening the conversation mirror before the hub is ready.
+/// Replacing or switching the registry invalidates the hint.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CacheIdentity {
+    pub namespace: String,
+    device: u64,
+    inode: u64,
+}
+
+impl CacheIdentity {
+    pub fn read(directory: &Path, namespace: &str) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let registry = fs::symlink_metadata(directory.join("registry.sqlite")).ok()?;
+        registry.is_file().then(|| Self {
+            namespace: namespace.to_owned(),
+            device: registry.dev(),
+            inode: registry.ino(),
+        })
+    }
+
+    pub fn matches(&self, directory: &Path) -> bool {
+        Self::read(directory, &self.namespace).as_ref() == Some(self)
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ClientState {
     #[serde(default)]
     pub signed_out: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cache_identity: Option<CacheIdentity>,
     #[serde(default)]
     pub login: Option<crate::login::Attempt>,
     pub account: Option<String>,

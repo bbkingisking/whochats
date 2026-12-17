@@ -1,9 +1,6 @@
 use std::path::PathBuf;
 use std::{cell::RefCell, rc::Rc};
-use whochats::{
-    backend::Engine,
-    worker::{self, Connection, Session, Settings},
-};
+use whochats::worker::{self, Connection, Session};
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -29,13 +26,6 @@ pub(crate) enum Error {
     #[cfg(not(feature = "simulator"))]
     #[error("Could not resolve the default backend directory")]
     DataDirectory(#[source] whochats::backend::Error),
-    #[cfg(not(feature = "simulator"))]
-    #[error("Could not open backend at {path}")]
-    Backend {
-        path: PathBuf,
-        #[source]
-        source: whochats::backend::Error,
-    },
     #[cfg(feature = "simulator")]
     #[error("Could not start simulator")]
     Simulator(#[source] whochats::backend::Error),
@@ -97,13 +87,27 @@ impl App {
         #[cfg(target_os = "linux")] instance: Option<crate::instance::Instance>,
     ) -> Result<(Self, Connection)> {
         log::debug!("Starting application services");
+        #[cfg(not(feature = "simulator"))]
+        let (connection, session) = worker::start_local(
+            whochats::backend::default_data_dir().map_err(Error::DataDirectory)?,
+            state_file()?,
+        )?;
+        #[cfg(feature = "simulator")]
         let (connection, session) = worker::start_embedded(|| {
-            let (engine, state_file) = open_engine()?;
-            let settings = Settings {
-                backend: engine.backend(),
-                state_file,
-            };
-            Ok((settings, engine))
+            let directory = std::env::var_os("WHOCHATS_SIMULATOR_DATA_DIR").map(PathBuf::from);
+            let engine = whochats::backend::Engine::preview(directory.as_deref())
+                .map_err(Error::Simulator)?;
+            let state_file = engine
+                .simulator_directory()
+                .ok_or(Error::SimulatorWorkspace)?
+                .join("frontend-state.json");
+            Ok((
+                worker::Settings {
+                    backend: engine.backend(),
+                    state_file,
+                },
+                engine,
+            ))
         })?;
         Ok((
             Self {
@@ -156,29 +160,6 @@ impl App {
             Some(error) => Err(error),
             None => Ok(()),
         }
-    }
-}
-
-fn open_engine() -> Result<(Engine, PathBuf)> {
-    #[cfg(feature = "simulator")]
-    {
-        let directory = std::env::var_os("WHOCHATS_SIMULATOR_DATA_DIR").map(PathBuf::from);
-        let engine = Engine::preview(directory.as_deref()).map_err(Error::Simulator)?;
-        let state_file = engine
-            .simulator_directory()
-            .ok_or(Error::SimulatorWorkspace)?
-            .join("frontend-state.json");
-        Ok((engine, state_file))
-    }
-    #[cfg(not(feature = "simulator"))]
-    {
-        let data_dir = whochats::backend::default_data_dir().map_err(Error::DataDirectory)?;
-        let state_file = state_file()?;
-        let engine = Engine::open(&data_dir).map_err(|source| Error::Backend {
-            path: data_dir,
-            source,
-        })?;
-        Ok((engine, state_file))
     }
 }
 
