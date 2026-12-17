@@ -6,7 +6,7 @@ pub(super) fn element(accent: Hsla, background: Hsla) -> impl IntoElement {
         move |bounds, _, window, _| {
             let logo = Transform {
                 origin: bounds.origin,
-                scale: bounds.size.width.as_f32() / 64.,
+                scale: bounds.size.width.as_f32() / crate::logo::SIZE,
             };
             paint_logo(logo, accent, background, window);
         },
@@ -21,75 +21,55 @@ struct Transform {
     scale: f32,
 }
 impl Transform {
-    fn point(self, x: f64, y: f64) -> Point<Pixels> {
-        self.origin + point(px(x as f32 * self.scale), px(y as f32 * self.scale))
+    fn point(self, x: f32, y: f32) -> Point<Pixels> {
+        self.origin + point(px(x * self.scale), px(y * self.scale))
     }
-    fn bounds(self, x: f64, y: f64, width: f64, height: f64) -> Bounds<Pixels> {
+    fn bounds(self, x: f32, y: f32, width: f32, height: f32) -> Bounds<Pixels> {
         Bounds::new(
             self.point(x, y),
-            size(
-                px(width as f32 * self.scale),
-                px(height as f32 * self.scale),
-            ),
+            size(px(width * self.scale), px(height * self.scale)),
         )
     }
 }
-// Keep the contours identical to the sign-in animation.
 fn bubble(transform: Transform, second: bool, stroke: bool) -> Path {
     let mut path = if stroke {
-        PathBuilder::stroke(px(5. * transform.scale)).with_style(PathStyle::Stroke(StrokeOptions {
-            line_width: 5. * transform.scale,
-            line_join: LineJoin::Round,
-            ..Default::default()
-        }))
+        PathBuilder::stroke(px(crate::logo::GAP_STROKE * transform.scale)).with_style(
+            PathStyle::Stroke(StrokeOptions {
+                line_width: crate::logo::GAP_STROKE * transform.scale,
+                line_join: LineJoin::Round,
+                ..Default::default()
+            }),
+        )
     } else {
         PathBuilder::fill()
     };
     let p = |x, y| transform.point(x, y);
-    if second {
-        path.move_to(p(37., 27.));
-        path.line_to(p(47., 27.));
-        path.curve_to(p(59., 39.), p(59., 27.));
-        path.line_to(p(59., 41.));
-        path.curve_to(p(53., 51.), p(59., 48.));
-        path.line_to(p(55., 57.));
-        path.line_to(p(46., 53.));
-        path.line_to(p(37., 53.));
-        path.curve_to(p(25., 41.), p(25., 53.));
-        path.line_to(p(25., 39.));
-        path.curve_to(p(37., 27.), p(25., 27.));
-    } else {
-        path.move_to(p(20., 7.));
-        path.line_to(p(33., 7.));
-        path.curve_to(p(48., 22.), p(48., 7.));
-        path.line_to(p(48., 25.));
-        path.curve_to(p(33., 40.), p(48., 40.));
-        path.line_to(p(21., 40.));
-        path.line_to(p(9., 47.));
-        path.line_to(p(12., 37.));
-        path.curve_to(p(5., 25.), p(5., 33.));
-        path.line_to(p(5., 22.));
-        path.curve_to(p(20., 7.), p(5., 7.));
+    use tiny_skia::PathSegment::*;
+    for segment in crate::logo::bubble(second).segments() {
+        let at = |v: tiny_skia::Point| p(v.x, v.y);
+        match segment {
+            MoveTo(v) => path.move_to(at(v)),
+            LineTo(v) => path.line_to(at(v)),
+            QuadTo(c, v) => path.curve_to(at(v), at(c)),
+            CubicTo(a, b, v) => path.cubic_bezier_to(at(v), at(a), at(b)),
+            Close => path.close(),
+        }
     }
-    path.close();
     path.build().expect("fixed logo path is valid")
 }
 fn paint_logo(logo: Transform, accent: Hsla, background: Hsla, window: &mut Window) {
     window.paint_path(bubble(logo, false, false), accent);
-    let eye = |x: f64, y: f64, radius: f64, window: &mut Window| {
+    let eye = |x: f32, y: f32, radius: f32, window: &mut Window| {
         let mut circle = fill(
             logo.bounds(x - radius, y - radius, radius * 2., radius * 2.),
             background,
         );
-        circle.corner_radii = px(radius as f32 * logo.scale).into();
+        circle.corner_radii = px(radius * logo.scale).into();
         window.paint_quad(circle);
     };
-    eye(19.5, 22., 2.5, window);
-    eye(34.5, 22., 2.5, window);
-    // The stage is uniformly dark inside the exclusion zone, so overpainting
-    // cuts out the rear bubble without a texture or an offscreen raster surface.
     window.paint_path(bubble(logo, true, true), background);
     window.paint_path(bubble(logo, true, false), accent);
-    eye(35., 38.75, 2.25, window);
-    eye(49., 38.75, 2.25, window);
+    for (x, y, r) in crate::logo::EYES {
+        eye(x, y, r, window);
+    }
 }

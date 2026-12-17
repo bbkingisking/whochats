@@ -38,9 +38,7 @@
         "sticker.hover": "#302D2D",
         "qr.background": "#FFFFFF",
         "sign_in.ink": "#EDE9E3",
-        "sign_in.logo": "#07C160",
-        "tray.icon": "#EBDBB2",
-        "tray.unread": "#C4746E"
+        "sign_in.logo": "#07C160"
       }
     }
   ]

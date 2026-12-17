@@ -1,5 +1,5 @@
+use crate::logo;
 use ksni::blocking::TrayMethods;
-use resvg::{tiny_skia, usvg};
 use std::{
     cell::Cell,
     sync::{
@@ -15,8 +15,6 @@ type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("Could not parse embedded tray icon: {0}")]
-    Icon(#[from] usvg::Error),
     #[error("Could not allocate a {0}px tray icon")]
     Allocation(u32),
     #[error("Could not start tray service: {0}")]
@@ -24,8 +22,6 @@ pub enum Error {
     #[error("Could not spawn tray thread: {0}")]
     Thread(#[from] std::io::Error),
 }
-const SVG: &str = include_str!("../assets/icons/wechat.svg");
-const FRONT_BUBBLE: &str = r#"id="front-bubble""#;
 const ICON_SIZES: [u32; 5] = [16, 24, 32, 48, 64];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,8 +174,8 @@ impl Service {
             .spawn(move || {
                 let result = (|| -> Result<()> {
                     let tray = Tray {
-                        icons: rasterize(svg().as_bytes(), &ICON_SIZES)?,
-                        unread_icons: rasterize(unread_svg().as_bytes(), &ICON_SIZES)?,
+                        icons: rasterize([255; 3])?,
+                        unread_icons: rasterize(accent())?,
                         needs_attention: false,
                         requests,
                         available: available.clone(),
@@ -310,39 +306,52 @@ impl ksni::Tray for Tray {
     }
 }
 
-/// The icon in the theme's tray colour; the file's own fill is a placeholder.
-fn svg() -> String {
-    let fill = whochats::theme::hex(whochats::theme::colors().tray_icon);
-    SVG.replacen(r##"fill="#ebdbb2""##, &format!(r#"fill="{fill}""#), 1)
+fn accent() -> [u8; 3] {
+    let color = gpui_kit::Rgba::from(whochats::theme::colors().accent);
+    [color.r, color.g, color.b].map(|v| (v * 255.).round() as u8)
 }
 
-fn unread_svg() -> String {
-    let fill = whochats::theme::hex(whochats::theme::colors().tray_unread);
-    svg().replace(FRONT_BUBBLE, &format!(r#"{FRONT_BUBBLE} fill="{fill}""#))
-}
-
-fn rasterize(svg: &[u8], sizes: &[u32]) -> Result<Vec<ksni::Icon>> {
-    let tree = usvg::Tree::from_data(svg, &usvg::Options::default())?;
-    sizes
-        .iter()
-        .map(|&size| {
-            let mut pixmap = tiny_skia::Pixmap::new(size, size).ok_or(Error::Allocation(size))?;
-            let scale = size as f32 / tree.size().width().max(tree.size().height());
-            let transform = tiny_skia::Transform::from_translate(
-                (size as f32 - tree.size().width() * scale) / 2.,
-                (size as f32 - tree.size().height() * scale) / 2.,
-            )
-            .pre_scale(scale, scale);
-            resvg::render(&tree, transform, &mut pixmap.as_mut());
-            // tiny-skia stores premultiplied RGBA; SNI needs straight ARGB,
-            // in network byte order, including at the antialiased edges.
+fn rasterize([r, g, b]: [u8; 3]) -> Result<Vec<ksni::Icon>> {
+    use tiny_skia::*;
+    let rear = logo::bubble(false);
+    let front = logo::bubble(true);
+    // Crop the sidebar canvas to the artwork, leaving about 1/60 of
+    // the icon on each side along the longer axis, like Rockchat.
+    let bounds = rear.bounds().join(&front.bounds()).unwrap();
+    let extent = bounds.width().max(bounds.height());
+    let center_x = bounds.left() + bounds.width() / 2.;
+    let center_y = bounds.top() + bounds.height() / 2.;
+    let fill = Paint::default();
+    let clear = Paint {
+        blend_mode: BlendMode::Clear,
+        ..Default::default()
+    };
+    let stroke = Stroke {
+        width: logo::GAP_STROKE,
+        line_join: LineJoin::Round,
+        ..Default::default()
+    };
+    ICON_SIZES
+        .into_iter()
+        .map(|size| {
+            let mut pixmap = Pixmap::new(size, size).ok_or(Error::Allocation(size))?;
+            let scale = size as f32 * (1. - 2. / 60.) / extent;
+            let half = size as f32 / 2.;
+            let transform = Transform::from_translate(half, half)
+                .pre_scale(scale, scale)
+                .pre_translate(-center_x, -center_y);
+            pixmap.fill_path(&rear, &fill, FillRule::Winding, transform, None);
+            pixmap.stroke_path(&front, &clear, &stroke, transform, None);
+            pixmap.fill_path(&front, &fill, FillRule::Winding, transform, None);
+            for (x, y, radius) in logo::EYES {
+                let eye = PathBuilder::from_circle(x, y, radius).unwrap();
+                pixmap.fill_path(&eye, &clear, FillRule::Winding, transform, None);
+            }
+            // SNI uses straight ARGB, even at partially covered edges.
             let data = pixmap
                 .pixels()
                 .iter()
-                .flat_map(|pixel| {
-                    let pixel = pixel.demultiply();
-                    [pixel.alpha(), pixel.red(), pixel.green(), pixel.blue()]
-                })
+                .flat_map(|p| [p.alpha(), r, g, b])
                 .collect();
             Ok(ksni::Icon {
                 width: size as i32,
@@ -403,8 +412,8 @@ mod tests {
     #[test]
     fn embedded_icon_has_visible_pixels_at_every_advertised_size() {
         let tray = Tray {
-            icons: rasterize(svg().as_bytes(), &ICON_SIZES).unwrap(),
-            unread_icons: rasterize(unread_svg().as_bytes(), &ICON_SIZES).unwrap(),
+            icons: rasterize([255; 3]).unwrap(),
+            unread_icons: rasterize(accent()).unwrap(),
             needs_attention: false,
             requests: mpsc::channel().0,
             available: Arc::new(Availability::new(0)),
@@ -415,52 +424,35 @@ mod tests {
             assert_eq!(icon.data.len(), (size * size * 4) as usize);
             assert!(icon.data.chunks_exact(4).any(|p| p[0] == 255));
             assert!(icon.data.chunks_exact(4).any(|p| p[0] == 0));
+            let width = size as usize;
+            let occupied = |x: usize| icon.data.chunks_exact(width * 4).any(|row| row[x * 4] > 0);
+            let margin = width / 60;
+            assert_eq!((0..width).find(|&x| occupied(x)), Some(margin));
+            assert_eq!((0..width).rfind(|&x| occupied(x)), Some(width - margin - 1));
         }
     }
 
     #[test]
-    fn unread_front_bubble_is_distinct_without_changing_the_small_icon_shape() {
-        assert_eq!(SVG.matches(FRONT_BUBBLE).count(), 1);
-        // The theme's colour replaces this placeholder fill.
-        assert_eq!(SVG.matches(r##"fill="#ebdbb2""##).count(), 1);
-        let normal = rasterize(svg().as_bytes(), &ICON_SIZES).unwrap();
-        let unread = rasterize(unread_svg().as_bytes(), &ICON_SIZES).unwrap();
-        for ((normal, unread), size) in normal.iter().zip(&unread).zip(ICON_SIZES) {
-            assert_eq!((unread.width, unread.height), (size as i32, size as i32));
-            let normal: Vec<_> = normal.data.as_chunks::<4>().0.iter().collect();
-            let unread: Vec<_> = unread.data.as_chunks::<4>().0.iter().collect();
-            assert_eq!(normal.len(), unread.len());
-            // Both bubbles remain recognizable at 16px: a substantial red
-            // front bubble, an unchanged rear bubble, and identical edges.
-            assert!(
-                unread
-                    .iter()
-                    .filter(|pixel| ***pixel == [255, 196, 116, 110])
-                    .count()
-                    >= (size * size / 10) as usize
-            );
-            assert!(
-                normal
-                    .iter()
-                    .zip(&unread)
-                    .filter(|(normal, unread)| { normal[0] == 255 && normal == unread })
-                    .count()
-                    >= (size * size / 10) as usize
-            );
-            assert!(
-                normal
-                    .iter()
-                    .zip(&unread)
-                    .all(|(normal, unread)| normal[0] == unread[0])
-            );
+    fn attention_recolors_the_entire_logo_without_changing_coverage() {
+        let normal = rasterize([255; 3]).unwrap();
+        let unread = rasterize(accent()).unwrap();
+        for (normal, unread) in normal.iter().zip(&unread) {
+            for (a, b) in normal.data.chunks_exact(4).zip(unread.data.chunks_exact(4)) {
+                assert_eq!(a[0], b[0]);
+                if a[0] != 0 {
+                    assert_eq!(a[1..], [255; 3]);
+                    assert_eq!(b[1..], [0xde, 0x5e, 0x54]);
+                }
+            }
         }
-    }
-
-    #[test]
-    fn dbus_pixels_use_straight_alpha_and_argb_byte_order() {
-        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><path fill="#804020" fill-opacity="0.5" d="M0 0h1v1H0z"/></svg>"##;
-        let icon = rasterize(svg, &[1]).unwrap().remove(0);
-        assert_eq!(icon.data, [128, 128, 64, 32]);
+        let icon = normal.iter().find(|i| i.width == 64).unwrap();
+        let alpha = |x: usize, y: usize| icon.data[(y * 64 + x) * 4];
+        for (x, y) in [(17, 20), (35, 20), (35, 40), (51, 40)] {
+            assert_eq!(alpha(x, y), 0);
+        }
+        assert_eq!(alpha(39, 25), 0);
+        assert_eq!(alpha(15, 30), 255);
+        assert_eq!(alpha(42, 43), 255);
     }
 
     #[test]
@@ -477,8 +469,8 @@ mod tests {
         ]))
         .unwrap();
         let mut tray = Tray {
-            icons: rasterize(svg().as_bytes(), &ICON_SIZES).unwrap(),
-            unread_icons: rasterize(unread_svg().as_bytes(), &ICON_SIZES).unwrap(),
+            icons: rasterize([255; 3]).unwrap(),
+            unread_icons: rasterize(accent()).unwrap(),
             needs_attention: false,
             requests: mpsc::channel().0,
             available: Arc::new(Availability::new(0)),
@@ -527,18 +519,26 @@ mod tests {
 
         let service = Service::start().unwrap();
         let unread = service.unread();
-        let names = Command::new("busctl")
-            .args(["--user", "--no-legend", "list"])
-            .output()
-            .unwrap();
-        assert!(names.status.success());
-        let names = String::from_utf8(names.stdout).unwrap();
+        // Service::start returns before the tray thread registers its bus name.
         let prefix = format!("org.kde.StatusNotifierItem-{}-", std::process::id());
-        let name = names
-            .lines()
-            .filter_map(|line| line.split_whitespace().next())
-            .find(|name| name.starts_with(&prefix))
-            .unwrap();
+        let name = (0..100)
+            .find_map(|_| {
+                let names = Command::new("busctl")
+                    .args(["--user", "--no-legend", "list"])
+                    .output()
+                    .unwrap();
+                assert!(names.status.success());
+                let names = String::from_utf8(names.stdout).unwrap();
+                let name = names
+                    .lines()
+                    .filter_map(|line| line.split_whitespace().next())
+                    .find(|name| name.starts_with(&prefix));
+                if name.is_none() {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                name.map(str::to_owned)
+            })
+            .expect("tray never registered its bus name");
         let assert_status = |expected: &str| {
             for _ in 0..100 {
                 let result = Command::new("busctl")
@@ -546,7 +546,7 @@ mod tests {
                         "--user",
                         "--json=short",
                         "get-property",
-                        name,
+                        &name,
                         "/StatusNotifierItem",
                         "org.kde.StatusNotifierItem",
                         "Status",

@@ -3,6 +3,7 @@ mod assets;
 mod fonts;
 #[cfg(target_os = "linux")]
 mod instance;
+mod logo;
 mod notifications;
 mod settings;
 mod settings_window;

@@ -3,7 +3,7 @@
 //! The file is a GPUI Kit theme set. Each theme's `colors` are GPUI Kit's own
 //! slots, which its widgets read; its `whochats` section holds the colours
 //! GPUI Kit has no slot for: message bubbles, badges, find highlights, the
-//! sign-in animation and the tray's unread mark. Code reads every colour,
+//! sign-in animation. Code reads every colour,
 //! both kinds, through [`colors`].
 
 use std::{rc::Rc, sync::LazyLock};
@@ -40,8 +40,6 @@ pub struct Colors {
     pub qr_background: Hsla,
     pub sign_in_ink: Hsla,
     pub sign_in_logo: Hsla,
-    pub tray_icon: Hsla,
-    pub tray_unread: Hsla,
 }
 
 /// The `whochats` section of a theme.
@@ -72,10 +70,6 @@ struct Own {
     sign_in_ink: String,
     #[serde(rename = "sign_in.logo")]
     sign_in_logo: String,
-    #[serde(rename = "tray.icon")]
-    tray_icon: String,
-    #[serde(rename = "tray.unread")]
-    tray_unread: String,
 }
 
 #[derive(Deserialize)]
@@ -144,8 +138,6 @@ fn load() -> Result<Loaded, String> {
         qr_background: color(&own.qr_background)?,
         sign_in_ink: color(&own.sign_in_ink)?,
         sign_in_logo: color(&own.sign_in_logo)?,
-        tray_icon: color(&own.tray_icon)?,
-        tray_unread: color(&own.tray_unread)?,
     };
     Ok(Loaded { dark, colors })
 }
