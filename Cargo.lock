@@ -9681,7 +9681,7 @@ dependencies = [
 
 [[package]]
 name = "whochats"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "caseless",
@@ -9704,6 +9704,7 @@ dependencies = [
  "reqwest",
  "rqrr",
  "rusqlite",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",

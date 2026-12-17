@@ -943,7 +943,7 @@ mod tests {
                 );
                 redraw(window);
                 redraw(window);
-                window.simulate_keystrokes("down enter");
+                window.simulate_keystrokes("down down enter");
                 redraw(window);
                 redraw(window);
                 window.update(|window, cx| {

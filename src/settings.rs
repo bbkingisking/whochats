@@ -27,6 +27,17 @@ pub enum ReduceMotion {
     Off,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, SettingChoice)]
+#[serde(rename_all = "lowercase")]
+pub enum Updates {
+    /// Install hourly and show a restart prompt.
+    Notify,
+    /// Install hourly without a prompt.
+    Quiet,
+    /// Check only on request.
+    Off,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, lucille_settings::Settings)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
@@ -41,6 +52,10 @@ pub struct Settings {
     /// Whether to reduce motion.
     #[setting(default = ReduceMotion::System)]
     pub reduce_motion: ReduceMotion,
+
+    /// Automatic updates for Linux ARM64 release builds.
+    #[setting(default = Updates::Notify)]
+    pub updates: Updates,
 }
 
 pub type Preferences = Store<Settings>;
@@ -133,7 +148,8 @@ mod tests {
             &Settings {
                 closing: Closing::Quit,
                 font_size: 18,
-                reduce_motion: ReduceMotion::On
+                reduce_motion: ReduceMotion::On,
+                updates: Updates::Notify,
             }
         );
         for invalid in [

@@ -10,6 +10,7 @@ mod settings_window;
 #[cfg(target_os = "linux")]
 mod tray;
 mod ui;
+mod updates;
 
 fn main() -> std::process::ExitCode {
     use std::io::Write;

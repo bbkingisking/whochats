@@ -2,7 +2,7 @@ use crate::settings::{self, Settings};
 use gpui_kit::*;
 use lucille_settings_gpui::{Page, Row, SettingsView};
 
-fn pages() -> [Page<Settings>; 2] {
+fn pages() -> [Page<Settings>; 3] {
     [
         Page::new("Appearance")
             .row(Row::stepper("Text size", Settings::FONT_SIZE, " px"))
@@ -14,6 +14,11 @@ fn pages() -> [Page<Settings>; 2] {
         Page::new("Window").row(
             Row::choices("Closing the window", Settings::CLOSING).description(
                 "Keep running in the background when a tray or reopen path is available, or quit.",
+            ),
+        ),
+        Page::new("Updates").row(
+            Row::choices("Automatic updates", Settings::UPDATES).description(
+                "Linux ARM64 release builds check hourly. Quiet hides the restart prompt. Off allows manual checks only.",
             ),
         ),
     ]

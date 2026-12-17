@@ -1355,6 +1355,7 @@ impl ChatWindow {
                     .min_h_0()
                     .px_4(),
             )
+            .children(crate::updates::banner(cx))
             .child(footer)
             .child(
                 resize_handle("conversations-resize", Axis::Horizontal)

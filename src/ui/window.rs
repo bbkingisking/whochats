@@ -78,6 +78,7 @@ pub(crate) fn open(
     whochats::theme::install(cx);
     crate::settings::install(preferences, cx);
     crate::settings_window::init(cx);
+    crate::updates::init(cx);
     super::lifecycle::init(connection.updates.listener(), cx);
     crate::notifications::init(cx);
     cx.spawn(async move |cx| {

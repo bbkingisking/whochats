@@ -12,3 +12,9 @@ font_size: 14
 #   on: Reduce motion.
 #   off: Allow motion.
 reduce_motion: system
+
+# Automatic updates for Linux ARM64 release builds.
+#   notify: Install hourly and show a restart prompt.
+#   quiet: Install hourly without a prompt.
+#   off: Check only on request.
+updates: notify

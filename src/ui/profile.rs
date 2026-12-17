@@ -96,7 +96,17 @@ impl ChatWindow {
             .as_ref()
             .filter(|a| a.authenticated)
             .map(|a| a.id.clone());
-        ProfileRow(row).dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
+        ProfileRow(row).dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, cx| {
+            let chat = owner.clone();
+            let menu = menu.item(PopupMenuItem::new(crate::updates::label(cx)).on_click(
+                move |_, _, cx| {
+                    let _ = chat.update(cx, |chat, cx| {
+                        chat.sidebar_collapsed = false;
+                        cx.notify();
+                    });
+                    crate::updates::ask(cx);
+                },
+            ));
             let Some(account) = account.clone() else {
                 return menu;
             };
