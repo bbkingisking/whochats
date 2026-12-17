@@ -20,11 +20,11 @@ impl ChatWindow {
             .w_full()
             .min_w_0()
             .child(geometry)
-            .when(selected, |row| row.bg(colors().selected_message))
+            .when(selected, |row| row.bg(colors().accent.opacity(0.6)))
             .when(self.quote_navigation.is_highlighted(&id), |row| {
-                row.bg(colors().selected_message)
+                row.bg(colors().accent.opacity(0.6))
                     .border_l_2()
-                    .border_color(colors().accent)
+                    .border_color(colors().accent_ink)
             })
             .on_click(cx.listener(move |this, _, _, cx| {
                 if !this.selected_messages.is_empty() {
@@ -403,7 +403,7 @@ impl ChatWindow {
                 .p_4()
                 .rounded(px(14.))
                 .bg(if outgoing {
-                    colors().outgoing
+                    colors().accent
                 } else {
                     colors().incoming
                 })
@@ -508,7 +508,7 @@ impl ChatWindow {
                 .content(
                     BubbleContent::new()
                         .bg(if outgoing {
-                            colors().outgoing
+                            colors().accent
                         } else {
                             colors().incoming
                         })

@@ -934,7 +934,7 @@ impl ChatWindow {
             }
         };
         let color = if settled {
-            colors().outgoing
+            colors().accent
         } else {
             colors().pending
         };
@@ -1122,7 +1122,7 @@ impl ChatWindow {
             .tooltip(move |window, cx| {
                 gpui_kit::component::tooltip::Tooltip::new(status).build(window, cx)
             })
-            .child(logo::element(colors().accent, colors().panel))
+            .child(logo::element(colors().logo, colors().panel))
     }
     fn sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let collapsed = self.sidebar_collapsed;
@@ -1214,7 +1214,7 @@ impl ChatWindow {
                                     div()
                                         .size_full()
                                         .group_hover("expand-sidebar", |logo| logo.invisible())
-                                        .child(logo::element(colors().accent, colors().panel)),
+                                        .child(logo::element(colors().logo, colors().panel)),
                                 )
                                 .child(
                                     div()
@@ -1631,7 +1631,7 @@ impl ChatWindow {
                                                     .ghost()
                                                     .w(px(40.))
                                                     .h(px(40.))
-                                                    .text_color(colors().accent)
+                                                    .text_color(colors().accent_ink)
                                                     .tooltip(label)
                                                     .accessibility_label(label)
                                                     .disabled(!can_send)
@@ -1757,7 +1757,7 @@ fn message_width(content: impl IntoElement) -> Div {
 }
 
 fn quote_block(sender: &str, preview: &str) -> Div {
-    let accent = colors().accent;
+    let accent = colors().accent_ink;
     div()
         .min_w_0()
         .max_w_full()

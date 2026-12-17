@@ -25,9 +25,8 @@ pub struct Colors {
     pub text: Hsla,
     pub muted: Hsla,
     pub accent: Hsla,
-    pub selected_chat: Hsla,
-    pub selected_message: Hsla,
-    pub outgoing: Hsla,
+    pub accent_ink: Hsla,
+    pub logo: Hsla,
     pub incoming: Hsla,
     pub pending: Hsla,
     pub pending_border: Hsla,
@@ -46,9 +45,8 @@ pub struct Colors {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Own {
+    logo: String,
     panel: String,
-    #[serde(rename = "bubble.outgoing")]
-    outgoing: String,
     #[serde(rename = "bubble.incoming")]
     incoming: String,
     #[serde(rename = "bubble.pending")]
@@ -97,7 +95,7 @@ fn color(value: &str) -> Result<Hsla, String> {
 fn load() -> Result<Loaded, String> {
     let set: ThemeSet = serde_json::from_str(THEMES).map_err(|e| e.to_string())?;
     let file: File = serde_json::from_str(THEMES).map_err(|e| e.to_string())?;
-    let dark = set
+    let mut dark = set
         .themes
         .into_iter()
         .find(|theme| theme.mode.is_dark())
@@ -115,17 +113,30 @@ fn load() -> Result<Loaded, String> {
             .ok_or_else(|| format!("{name} is not set"))
             .and_then(color)
     };
-    let kit = &dark.colors;
+    let kit = &mut dark.colors;
+    let accent = slot("primary.background", &kit.primary)?;
+    // Lighten the accent for text and focus outlines on dark surfaces.
+    let accent_ink = Hsla { l: 0.76, ..accent };
+    kit.accent_foreground = kit.primary_foreground.clone();
+    kit.accent = kit.primary.clone();
+    kit.list_active = kit.primary.clone();
+    kit.button_primary = kit.primary.clone();
+    kit.primary_hover = Some(hex(Hsla { l: 0.26, ..accent }).into());
+    kit.primary_active = Some(hex(Hsla { l: 0.32, ..accent }).into());
+    kit.button_primary_hover = kit.primary_hover.clone();
+    kit.button_primary_active = kit.primary_active.clone();
+    kit.button_primary_foreground = kit.primary_foreground.clone();
+    kit.ring = Some(hex(accent_ink).into());
+    kit.selection = Some(hex(Hsla { l: 0.4, ..accent }).into());
     let colors = Colors {
         background: slot("background", &kit.background)?,
         panel: color(&own.panel)?,
         border: slot("border", &kit.border)?,
         text: slot("foreground", &kit.foreground)?,
         muted: slot("muted.foreground", &kit.muted_foreground)?,
-        accent: slot("primary.background", &kit.primary)?,
-        selected_chat: slot("list.active.background", &kit.list_active)?,
-        selected_message: slot("accent.background", &kit.accent)?,
-        outgoing: color(&own.outgoing)?,
+        accent,
+        accent_ink,
+        logo: color(&own.logo)?,
         incoming: color(&own.incoming)?,
         pending: color(&own.pending)?,
         pending_border: color(&own.pending_border)?,
@@ -209,9 +220,9 @@ pub fn install(cx: &mut App) {
         theme.list.active_highlight = true;
         // GPUI Kit draws a theme file's list highlight at 20% at most;
         // whochats' is solid.
-        theme.colors.list_active = colors().selected_chat;
+        theme.colors.list_active = colors().accent;
         theme.colors.sidebar = colors().panel;
-        theme.colors.sidebar_accent = colors().selected_chat;
+        theme.colors.sidebar_accent = colors().accent;
         theme.colors.sidebar_foreground = colors().text;
         theme.colors.sidebar_accent_foreground = colors().text;
         theme.colors.sidebar_border = theme.colors.border;
@@ -224,7 +235,9 @@ mod tests {
 
     #[test]
     fn the_theme_file_reads() {
-        load().unwrap();
+        let palette = load().unwrap().colors;
+        assert_eq!(hex(palette.accent), "#3f2422");
+        assert_eq!(hex(palette.logo), "#de5e54");
     }
 
     #[test]
@@ -252,7 +265,11 @@ mod tests {
             }
             assert_eq!(theme.background, colors().background);
             assert_eq!(theme.foreground, colors().text);
-            assert_eq!(theme.list_active, colors().selected_chat);
+            assert_eq!(theme.primary, colors().accent);
+            assert_eq!(theme.button_primary, colors().accent);
+            assert_eq!(theme.accent, colors().accent);
+            assert_eq!(theme.sidebar_accent, colors().accent);
+            assert_eq!(theme.list_active, colors().accent);
             assert!(theme.list.active_highlight);
         });
     }

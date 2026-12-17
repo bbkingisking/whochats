@@ -234,7 +234,7 @@ impl ChatWindow {
         let owner = cx.entity().downgrade();
         let trigger_bounds = self.stickers.trigger_bounds.clone();
         let open = matches!(self.stickers.panel, Panel::Open { .. });
-        let accent = colors().selected_message;
+        let accent = colors().accent;
         Popover::new("sticker-popover")
             .anchor(Anchor::BottomCenter)
             .when_some(

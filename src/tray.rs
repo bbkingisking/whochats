@@ -175,7 +175,7 @@ impl Service {
                 let result = (|| -> Result<()> {
                     let tray = Tray {
                         icons: rasterize([255; 3])?,
-                        unread_icons: rasterize(accent())?,
+                        unread_icons: rasterize(logo_color())?,
                         needs_attention: false,
                         requests,
                         available: available.clone(),
@@ -306,8 +306,8 @@ impl ksni::Tray for Tray {
     }
 }
 
-fn accent() -> [u8; 3] {
-    let color = gpui_kit::Rgba::from(whochats::theme::colors().accent);
+fn logo_color() -> [u8; 3] {
+    let color = gpui_kit::Rgba::from(whochats::theme::colors().logo);
     [color.r, color.g, color.b].map(|v| (v * 255.).round() as u8)
 }
 
@@ -413,7 +413,7 @@ mod tests {
     fn embedded_icon_has_visible_pixels_at_every_advertised_size() {
         let tray = Tray {
             icons: rasterize([255; 3]).unwrap(),
-            unread_icons: rasterize(accent()).unwrap(),
+            unread_icons: rasterize(logo_color()).unwrap(),
             needs_attention: false,
             requests: mpsc::channel().0,
             available: Arc::new(Availability::new(0)),
@@ -435,7 +435,7 @@ mod tests {
     #[test]
     fn attention_recolors_the_entire_logo_without_changing_coverage() {
         let normal = rasterize([255; 3]).unwrap();
-        let unread = rasterize(accent()).unwrap();
+        let unread = rasterize(logo_color()).unwrap();
         for (normal, unread) in normal.iter().zip(&unread) {
             for (a, b) in normal.data.chunks_exact(4).zip(unread.data.chunks_exact(4)) {
                 assert_eq!(a[0], b[0]);
@@ -470,7 +470,7 @@ mod tests {
         .unwrap();
         let mut tray = Tray {
             icons: rasterize([255; 3]).unwrap(),
-            unread_icons: rasterize(accent()).unwrap(),
+            unread_icons: rasterize(logo_color()).unwrap(),
             needs_attention: false,
             requests: mpsc::channel().0,
             available: Arc::new(Availability::new(0)),
