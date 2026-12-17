@@ -52,6 +52,101 @@ fn restore(mut bytes: Vec<u8>, edge: u32, avatar: bool) -> Result<Frame> {
     ))
 }
 
+struct Entry {
+    edge: u32,
+    lookup: String,
+    moving: Option<String>,
+}
+
+impl Entry {
+    fn new(key: &ImageKey, identity: &str) -> Option<Self> {
+        let profile = key.profile();
+        let edge = match profile {
+            Profile::Avatar => 96,
+            Profile::Tile => 112,
+            Profile::Animation => 192,
+            Profile::Thumbnail => 320,
+            Profile::Photo(false) => 640,
+            Profile::Photo(true) => return None,
+        };
+
+        let lookup = format!("bgra-v1/{edge}/{identity}");
+        // Only hover and message playback ask for frames. A picker tile never
+        // reads an animation entry and an animation entry never answers a tile.
+        let moving =
+            (profile == Profile::Animation).then(|| format!("zstd-bgra-v1/{edge}/{identity}"));
+
+        Some(Self {
+            edge,
+            lookup,
+            moving,
+        })
+    }
+
+    fn read(
+        &self,
+        namespace: &str,
+        key: &ImageKey,
+        db: &cache::Cache,
+    ) -> Result<Option<Arc<Pixels>>> {
+        let edge = self.edge;
+        let lookup = &self.lookup;
+        let profile = key.profile();
+        let avatar = profile == Profile::Avatar;
+        let started = Instant::now();
+        if let Some(moving) = &self.moving
+            && let Ok(Some((data, digest))) = db.object(moving, animation::max_bytes(edge))
+        {
+            match animation::restore(&data, edge) {
+                Ok(frames) => {
+                    let pixels = decoded::intern(namespace, key, b"animation", &digest, || {
+                        Ok(Arc::new(Pixels::from_frames(frames, false)))
+                    })?;
+                    log::debug!(
+                        "animation hit frames={} bytes={} stored={} elapsed_us={}",
+                        pixels.frames.len(),
+                        pixels.bytes,
+                        data.len(),
+                        started.elapsed().as_micros()
+                    );
+                    return Ok(Some(pixels));
+                }
+                Err(_) => log::debug!("stored animation invalid, decoding original"),
+            }
+        }
+        if let Ok(Some((data, digest))) =
+            db.object(lookup, (edge * edge * 4) as u64 + TRAILER as u64)
+        {
+            if let Ok(frame) = restore(data, edge, avatar) {
+                let pixels = decoded::intern(namespace, key, b"still", &digest, || {
+                    Ok(Arc::new(Pixels::from_frames(vec![frame], false)))
+                })?;
+                log::debug!(
+                    "still hit profile={profile:?} bytes={} elapsed_us={}",
+                    pixels.bytes,
+                    started.elapsed().as_micros()
+                );
+                return Ok(Some(pixels));
+            }
+            log::debug!("still expired or invalid profile={profile:?}");
+        }
+
+        Ok(None)
+    }
+}
+
+pub(super) fn read(
+    namespace: &str,
+    key: &ImageKey,
+    identity: &str,
+    db: &cache::Cache,
+) -> Result<Option<Arc<Pixels>>> {
+    let Some(entry) = Entry::new(key, identity) else {
+        return Ok(None);
+    };
+    entry.read(namespace, key, db)
+}
+
 pub(super) fn load(
     backend: &Backend,
     key: &ImageKey,
@@ -62,56 +157,16 @@ pub(super) fn load(
     let Some(db) = cache else {
         return original(None);
     };
-    let profile = key.profile();
-    let edge = match profile {
-        Profile::Avatar => 96,
-        Profile::Tile => 112,
-        Profile::Animation => 192,
-        Profile::Thumbnail => 320,
-        Profile::Photo(false) => 640,
-        Profile::Photo(true) => return original(Some(db)),
+    let Some(entry) = Entry::new(key, identity) else {
+        return original(Some(db));
     };
+    let namespace = backend.cache_namespace();
+    if let Some(pixels) = entry.read(namespace, key, db)? {
+        return Ok(pixels);
+    }
+    let Entry { lookup, moving, .. } = entry;
+    let profile = key.profile();
     let avatar = profile == Profile::Avatar;
-    let lookup = format!("bgra-v1/{edge}/{identity}");
-    // Only hover and message playback ask for frames. A picker tile never
-    // reads an animation entry and an animation entry never answers a tile.
-    let moving = (profile == Profile::Animation).then(|| format!("zstd-bgra-v1/{edge}/{identity}"));
-    let started = Instant::now();
-    if let Some(moving) = &moving
-        && let Ok(Some((data, digest))) = db.object(moving, animation::max_bytes(edge))
-    {
-        match animation::restore(&data, edge) {
-            Ok(frames) => {
-                let pixels = decoded::intern(backend, key, b"animation", &digest, || {
-                    Ok(Arc::new(Pixels::from_frames(frames, false)))
-                })?;
-                log::debug!(
-                    "animation hit frames={} bytes={} stored={} elapsed_us={}",
-                    pixels.frames.len(),
-                    pixels.bytes,
-                    data.len(),
-                    started.elapsed().as_micros()
-                );
-                return Ok(pixels);
-            }
-            Err(_) => log::debug!("stored animation invalid, decoding original"),
-        }
-    }
-    if let Ok(Some((data, digest))) = db.object(&lookup, (edge * edge * 4) as u64 + TRAILER as u64)
-    {
-        if let Ok(frame) = restore(data, edge, avatar) {
-            let pixels = decoded::intern(backend, key, b"still", &digest, || {
-                Ok(Arc::new(Pixels::from_frames(vec![frame], false)))
-            })?;
-            log::debug!(
-                "still hit profile={profile:?} bytes={} elapsed_us={}",
-                pixels.bytes,
-                started.elapsed().as_micros()
-            );
-            return Ok(pixels);
-        }
-        log::debug!("still expired or invalid profile={profile:?}");
-    }
     let pixels = original(Some(db))?;
     // A real animation and a safety-truncated animation must both go
     // through the animation decoder on the next cold request.
@@ -125,7 +180,7 @@ pub(super) fn load(
                     pixels.bytes,
                     start.elapsed().as_micros()
                 );
-                return decoded::intern(backend, key, b"still", &digest, || Ok(pixels));
+                return decoded::intern(namespace, key, b"still", &digest, || Ok(pixels));
             }
             Err(_) => log::warn!("Could not store display pixels profile={profile:?}"),
         }
@@ -146,7 +201,7 @@ pub(super) fn load(
                     pixels.bytes,
                     start.elapsed().as_micros()
                 );
-                return decoded::intern(backend, key, b"animation", &digest, || Ok(pixels));
+                return decoded::intern(namespace, key, b"animation", &digest, || Ok(pixels));
             }
             Err(_) => log::warn!("Could not store animation frames"),
         }

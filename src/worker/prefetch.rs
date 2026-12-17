@@ -519,7 +519,7 @@ mod tests {
             dirty: Default::default(),
             notification_events: notifications::Events::default(),
             prefetch: Prefetch::default(),
-            selection_due: None,
+            journal_due: None,
             collection_loader: media::CollectionLoader::new(mpsc::sync_channel(1).0),
             startup: None,
             store: Default::default(),

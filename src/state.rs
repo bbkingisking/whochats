@@ -42,6 +42,8 @@ pub struct ClientState {
     pub signed_out: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) cache_identity: Option<CacheIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) own_username: Option<String>,
     #[serde(default)]
     pub login: Option<crate::login::Attempt>,
     pub account: Option<String>,

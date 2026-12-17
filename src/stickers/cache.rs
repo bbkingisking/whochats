@@ -31,7 +31,20 @@ impl Local {
         backend: &crate::backend::Backend,
         account: &str,
     ) -> Option<&mut Cache> {
-        let scope = cache::profile(backend.cache_namespace(), account);
+        self.for_profile(
+            cache::root().as_deref()?,
+            backend.cache_namespace(),
+            account,
+        )
+    }
+
+    pub(super) fn for_profile(
+        &mut self,
+        root: &Path,
+        namespace: &str,
+        account: &str,
+    ) -> Option<&mut Cache> {
+        let scope = cache::profile(namespace, account);
         if let Some((_, slot)) = &mut self.current
             && slot.as_ref().is_some_and(|c| c.1.get())
         {
@@ -40,11 +53,9 @@ impl Local {
             self.current = None;
         }
         if self.current.as_ref().is_none_or(|(id, _)| id != &scope) {
-            let opened = cache::root().and_then(|root| {
-                Cache::profile(&root, &scope, Protection::Profile)
-                    .map_err(|_| log::warn!("Media cache unavailable"))
-                    .ok()
-            });
+            let opened = Cache::profile(root, &scope, Protection::Profile)
+                .map_err(|_| log::warn!("Media cache unavailable"))
+                .ok();
             self.current = Some((scope, opened));
         }
         self.current.as_mut()?.1.as_mut()

@@ -497,6 +497,10 @@ fn load_cached(
 }
 
 fn media_identity(backend: &Backend, key: &ImageKey) -> Result<String> {
+    scoped_identity(backend.cache_namespace(), key)
+}
+
+fn scoped_identity(namespace: &str, key: &ImageKey) -> Result<String> {
     // Account and message IDs can recur in other stores, especially simulator
     // workspaces. Scope references to the store's persistent identity.
     // A sent sticker and its picker tile share the original, but belong
@@ -505,11 +509,39 @@ fn media_identity(backend: &Backend, key: &ImageKey) -> Result<String> {
         ImageTarget::ConversationSticker(source) => &ImageTarget::Sticker(source.clone()),
         target => target,
     };
-    Ok(serde_json::to_string(&(
-        backend.cache_namespace(),
-        &key.account,
-        target,
-    ))?)
+    Ok(serde_json::to_string(&(namespace, &key.account, target))?)
+}
+
+impl MediaCache {
+    #[cfg(test)]
+    pub(crate) fn seed_display_pixels(&mut self, root: &std::path::Path, key: &ImageKey) {
+        let backend = Backend::stub(|_, _| unreachable!());
+        let identity = media_identity(&backend, key).unwrap();
+        let db = self
+            .for_profile(root, backend.cache_namespace(), &key.account)
+            .unwrap();
+        still::load(&backend, key, &identity, Some(db), |_| {
+            let frame = Frame::new(image::RgbaImage::new(8, 8));
+            let frames = if key.animated {
+                vec![frame.clone(), frame]
+            } else {
+                vec![frame]
+            };
+            Ok(Arc::new(Pixels::from_frames(frames, false)))
+        })
+        .unwrap();
+    }
+
+    pub(crate) fn display_pixels(
+        &mut self,
+        root: &std::path::Path,
+        namespace: &str,
+        key: &ImageKey,
+    ) -> Option<Arc<Pixels>> {
+        let identity = scoped_identity(namespace, key).ok()?;
+        let db = self.for_profile(root, namespace, &key.account)?;
+        still::read(namespace, key, &identity, db).ok().flatten()
+    }
 }
 
 fn load_original(

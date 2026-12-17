@@ -12,6 +12,7 @@ impl Worker {
         }
         // Persist the opt-out before admission, even if the response gets lost.
         self.view.local.signed_out = true;
+        self.view.local.own_username = None;
         self.view.local.login = None;
         self.save()?;
         let receipt = self.backend()?.logout(account)?;

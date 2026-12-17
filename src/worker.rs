@@ -224,6 +224,7 @@ pub struct Snapshot {
     pub generation: u64,
     pub notices: Arc<Vec<Notice>>,
     pub cached_startup: bool,
+    startup_images: Option<std::sync::Weak<SyncSender<ImageKey>>>,
     pub needs_profile: bool,
     pub login: crate::login::Login,
     pub logout_operation: Option<String>,
@@ -248,6 +249,17 @@ pub struct Snapshot {
     pub opening_videos: Arc<std::collections::HashSet<ImageKey>>,
 }
 impl Snapshot {
+    pub fn reading_startup_images(&self) -> bool {
+        self.startup_images.is_some()
+    }
+
+    pub fn request_startup_image(&self, key: &ImageKey) -> bool {
+        self.startup_images
+            .as_ref()
+            .and_then(|tx| tx.upgrade())
+            .is_some_and(|tx| tx.try_send(key.clone()).is_ok())
+    }
+
     // The preview never supplies credentials, event cursors or live worker state.
     fn presentation(&self, cache: Option<&store::Restored>) -> Snapshot {
         let mut snapshot = self.clone();
@@ -263,12 +275,17 @@ impl Snapshot {
         {
             return snapshot;
         }
-        snapshot.account.get_or_insert_with(|| Account {
+        let account = snapshot.account.get_or_insert_with(|| Account {
             id: id.clone(),
             own_username: None,
             authenticated: false,
             connection: "reconnecting".into(),
         });
+        if account.own_username.is_none() {
+            account
+                .own_username
+                .clone_from(&snapshot.local.own_username);
+        }
         snapshot.cached_startup = true;
         snapshot.chats = cache.chats.clone();
         snapshot.cached_history = Arc::new(cache.histories.clone());
@@ -449,7 +466,7 @@ fn start_inner<G: Send + 'static>(
                         Err(error) => worker.view.persistence_error = Some(error.to_string()),
                     }
                     let retry_history = worker.reader.as_ref().and_then(|r| r.deadline());
-                    let deadline = [save_due, worker.selection_due, next_poll, next_operation, retry_history].into_iter().flatten().min()
+                    let deadline = [save_due, worker.journal_due, next_poll, next_operation, retry_history].into_iter().flatten().min()
                         .unwrap_or_else(|| Instant::now() + Duration::from_secs(86400));
                     let wait = deadline.saturating_duration_since(Instant::now());
                     let wait = if worker.prefetch.busy() {
@@ -542,7 +559,7 @@ fn start_inner<G: Send + 'static>(
                     // Busy queues may never time out. Service both deadlines after
                     // commands too, without letting switches postpone draft saves.
                     let now = Instant::now();
-                    if save_due.is_some_and(|due| due <= now) || worker.selection_due.is_some_and(|due| due <= now) {
+                    if save_due.is_some_and(|due| due <= now) || worker.journal_due.is_some_and(|due| due <= now) {
                         if let Err(error) = worker.save() {
                             worker.view.error = Some(error.to_string());
                         }
@@ -721,7 +738,7 @@ struct Worker {
     dirty: std::collections::HashSet<String>,
     notification_events: notifications::Events,
     prefetch: prefetch::Prefetch,
-    selection_due: Option<Instant>,
+    journal_due: Option<Instant>,
     collection_loader: media::CollectionLoader,
     startup: Option<store::Restored>,
     store: store::Store,
@@ -748,6 +765,7 @@ impl Worker {
             settings,
             view: Snapshot {
                 local: startup.local,
+                sticker_images: startup.images,
                 ..view
             },
             cursor: None,
@@ -766,7 +784,7 @@ impl Worker {
             dirty: Default::default(),
             notification_events: notifications::Events::default(),
             prefetch: prefetch::Prefetch::default(),
-            selection_due: None,
+            journal_due: None,
             collection_loader: media::CollectionLoader::new(event_commands.clone()),
             startup: startup.restored,
             store: startup.store,
@@ -799,7 +817,7 @@ impl Worker {
             self.view.local.outbox.len()
         );
         let started = Instant::now();
-        self.selection_due = None;
+        self.journal_due = None;
         let result = self.view.local.save(&self.settings.state_file);
         log::debug!(
             "state save ok={} elapsed_us={}",
@@ -950,6 +968,14 @@ impl Worker {
             self.invalidate_history();
         }
         self.view.local.account = Some(account.id.clone());
+        if account.authenticated
+            && !self.view.local.signed_out
+            && let Some(username) = &account.own_username
+            && self.view.local.own_username.as_ref() != Some(username)
+        {
+            self.view.local.own_username = Some(username.clone());
+            self.journal_due = Some(Instant::now() + Duration::from_millis(300));
+        }
         self.view.account = Some(account);
         self.poll_login()?;
         if self.view.account.as_ref().is_some_and(|a| !a.authenticated) {
@@ -1527,7 +1553,7 @@ impl Worker {
         self.view.incoming_arrivals = 0;
         if self.view.local.selected.as_ref() != Some(&thread) {
             self.view.local.selected = Some(thread.clone());
-            self.selection_due = Some(Instant::now() + Duration::from_millis(300));
+            self.journal_due = Some(Instant::now() + Duration::from_millis(300));
         }
         if let Some(cached) = cached {
             self.view.messages = cached.messages;
@@ -1853,7 +1879,7 @@ impl Worker {
             }
             Command::Select(thread) if self.startup.is_some() => {
                 self.view.local.selected = Some(thread);
-                self.selection_due = Some(Instant::now() + Duration::from_millis(300));
+                self.journal_due = Some(Instant::now() + Duration::from_millis(300));
                 Ok(())
             }
             Command::Select(thread) => self.select(thread),

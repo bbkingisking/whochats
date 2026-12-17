@@ -37,13 +37,13 @@ static INDEX: LazyLock<Mutex<Index>> = LazyLock::new(Default::default);
 static SALT: LazyLock<uuid::Uuid> = LazyLock::new(uuid::Uuid::new_v4);
 
 pub(super) fn shared(backend: &Backend, key: &ImageKey, bytes: &[u8]) -> Result<Arc<Pixels>> {
-    intern(backend, key, b"source", bytes, || {
+    intern(backend.cache_namespace(), key, b"source", bytes, || {
         decode_for_key(bytes, key).map(Arc::new)
     })
 }
 
 pub(super) fn intern(
-    backend: &Backend,
+    namespace: &str,
     key: &ImageKey,
     domain: &[u8],
     identity: &[u8],
@@ -52,7 +52,7 @@ pub(super) fn intern(
     let mut hash = Sha256::new();
     hash.update(domain);
     hash.update(SALT.as_bytes());
-    for scope in [backend.cache_namespace(), &key.account] {
+    for scope in [namespace, &key.account] {
         hash.update(scope.len().to_le_bytes());
         hash.update(scope.as_bytes());
     }

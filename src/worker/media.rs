@@ -44,6 +44,48 @@ impl Bucket {
     }
 }
 
+impl Snapshot {
+    pub(super) fn store_image(&mut self, key: ImageKey, result: Result<Arc<Pixels>, String>) {
+        let bucket = Bucket::of(&key);
+        let images = Arc::make_mut(&mut self.sticker_images);
+        images.insert(
+            key,
+            match result {
+                Ok(image) => ImageLoad::Ready(image.into()),
+                Err(error) => ImageLoad::Failed(error),
+            },
+        );
+        let (max_count, max_bytes) = bucket.limits();
+        loop {
+            let (entries, bytes) = bucket.usage(images);
+            if entries <= max_count && bytes <= max_bytes {
+                log::debug!("image resident bucket={bucket:?} entries={entries} bytes={bytes}");
+                break;
+            }
+            let victim = images
+                .iter()
+                .filter(|(k, _)| Bucket::of(k) == bucket)
+                .filter_map(|(k, image)| match image {
+                    ImageLoad::Ready(image) => Some((image.last_use(), k)),
+                    ImageLoad::Failed(_) => Some((0, k)),
+                    ImageLoad::Loading => None,
+                })
+                .min_by_key(|(stamp, _)| *stamp)
+                .map(|(_, key)| key.clone());
+            let Some(victim) = victim else { break };
+            let reason = if bytes > max_bytes {
+                "bytes"
+            } else {
+                "entries"
+            };
+            log::debug!(
+                "image memory eviction bucket={bucket:?} reason={reason} entries={entries} bytes={bytes}"
+            );
+            images.remove(&victim);
+        }
+    }
+}
+
 impl Worker {
     pub(super) fn sticker_collection(&mut self, collection: String) -> Result<()> {
         log::debug!(
@@ -171,43 +213,7 @@ impl Worker {
         {
             return;
         }
-        let bucket = Bucket::of(&key);
-        let images = Arc::make_mut(&mut self.view.sticker_images);
-        images.insert(
-            key,
-            match result {
-                Ok(image) => ImageLoad::Ready(image.into()),
-                Err(error) => ImageLoad::Failed(error),
-            },
-        );
-        let (max_count, max_bytes) = bucket.limits();
-        loop {
-            let (entries, bytes) = bucket.usage(images);
-            if entries <= max_count && bytes <= max_bytes {
-                log::debug!("image resident bucket={bucket:?} entries={entries} bytes={bytes}");
-                break;
-            }
-            let victim = images
-                .iter()
-                .filter(|(k, _)| Bucket::of(k) == bucket)
-                .filter_map(|(k, image)| match image {
-                    ImageLoad::Ready(image) => Some((image.last_use(), k)),
-                    ImageLoad::Failed(_) => Some((0, k)),
-                    ImageLoad::Loading => None,
-                })
-                .min_by_key(|(stamp, _)| *stamp)
-                .map(|(_, key)| key.clone());
-            let Some(victim) = victim else { break };
-            let reason = if bytes > max_bytes {
-                "bytes"
-            } else {
-                "entries"
-            };
-            log::debug!(
-                "image memory eviction bucket={bucket:?} reason={reason} entries={entries} bytes={bytes}"
-            );
-            images.remove(&victim);
-        }
+        self.view.store_image(key, result);
     }
     pub(super) fn admit_prefetched_image(&mut self, key: ImageKey, pixels: Arc<Pixels>) {
         let images = &self.view.sticker_images;

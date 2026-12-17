@@ -93,7 +93,10 @@ impl StickerUi {
         self.hovered = None;
     }
     pub fn update_images(&mut self, snapshot: &Snapshot) {
-        if let Ok(mut requested) = self.requested.lock() {
+        // Misses stay pending until the normal worker takes over.
+        if !snapshot.reading_startup_images()
+            && let Ok(mut requested) = self.requested.lock()
+        {
             requested.retain(|key| snapshot.sticker_images.contains_key(key));
         }
         let mut current = HashSet::new();
@@ -151,6 +154,7 @@ impl ChatWindow {
         }
         if let Ok(mut requested) = self.stickers.requested.lock()
             && requested.insert(key.clone())
+            && !self.view.request_startup_image(key)
             && self
                 .tx
                 .try_send(Command::StickerImage(key.clone()))

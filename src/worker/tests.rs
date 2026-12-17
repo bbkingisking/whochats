@@ -81,7 +81,7 @@ fn test_worker(backend: Backend, state_file: PathBuf) -> Worker {
         dirty: Default::default(),
         notification_events: notifications::Events::default(),
         prefetch: prefetch::Prefetch::default(),
-        selection_due: None,
+        journal_due: None,
         collection_loader: media::CollectionLoader::new(mpsc::sync_channel(1).0),
         startup: None,
         store: Default::default(),
@@ -2354,9 +2354,9 @@ mod cache_probe {
             backend.request_count() - requests
         );
         assert_eq!(backend.request_count(), requests);
-        assert!(worker.selection_due.is_some());
+        assert!(worker.journal_due.is_some());
         worker.save().unwrap();
-        assert!(worker.selection_due.is_none());
+        assert!(worker.journal_due.is_none());
         assert_eq!(
             ClientState::load(&worker.settings.state_file)
                 .unwrap()
@@ -2982,7 +2982,7 @@ fn retained_sends_do_not_force_reads_and_switches_defer_persistence() {
         ClientState::load(&path).unwrap().selected.as_deref(),
         Some("a")
     );
-    assert!(worker.selection_due.is_some());
+    assert!(worker.journal_due.is_some());
     worker
         .consume_stream(vec![
             json!({"cursor":"21","kind":"job.updated","data":{"id":"download","assetId":"asset"}}),
@@ -3003,7 +3003,7 @@ fn retained_sends_do_not_force_reads_and_switches_defer_persistence() {
         ])
         .unwrap();
     worker.save().unwrap();
-    assert!(worker.selection_due.is_none());
+    assert!(worker.journal_due.is_none());
     assert_eq!(
         ClientState::load(&path).unwrap().selected.as_deref(),
         Some("b")
@@ -3277,19 +3277,16 @@ fn restart_restores_cached_conversations_and_replays_changes_made_while_closed()
     };
     local.save(&state_file).unwrap();
     let mut startup = Startup::load(&state_file, Some(cache.path().into())).unwrap();
-    let (tx, updates) = updates::channel(8);
-    assert!(startup.publish(directory.path(), &tx));
-    assert!(!updates.try_recv().unwrap().cached_startup);
+    assert!(!startup.preview(directory.path()).unwrap().cached_startup);
     startup.local.signed_out = false;
-    assert!(!startup.publish(directory.path(), &tx));
+    assert!(startup.preview(directory.path()).is_none());
     startup
         .verify(directory.path(), backend.cache_namespace())
         .unwrap();
     local = startup.local;
     local.save(&state_file).unwrap();
     let mut startup = Startup::load(&state_file, Some(cache.path().into())).unwrap();
-    assert!(startup.publish(directory.path(), &tx));
-    let mut preview = updates.try_recv().unwrap();
+    let mut preview = startup.preview(directory.path()).unwrap();
 
     startup
         .verify(directory.path(), backend.cache_namespace())
