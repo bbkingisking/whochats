@@ -26,7 +26,7 @@ fn encode(pixels: &Pixels, stamp: u64) -> Vec<u8> {
     bytes
 }
 
-fn restore(mut bytes: Vec<u8>, edge: u32, avatar: bool) -> Result<Frame> {
+fn restore(mut bytes: Vec<u8>, edge: u32, avatar: bool) -> Result<(Frame, bool)> {
     let len = bytes.len().checked_sub(TRAILER).context("Short still")?;
     let tail = &bytes[len..];
     let w = u32::from_le_bytes(tail[..4].try_into()?);
@@ -37,19 +37,22 @@ fn restore(mut bytes: Vec<u8>, edge: u32, avatar: bool) -> Result<Frame> {
         (1..=edge).contains(&w) && (1..=edge).contains(&h) && len == (w * h * 4) as usize,
         "Invalid still dimensions"
     );
-    if avatar {
-        anyhow::ensure!(
-            now()
-                .checked_sub(stamp)
-                .is_some_and(|age| age < AVATAR_LIFETIME),
-            "Expired avatar"
-        );
-    }
+    let stale = avatar
+        && now()
+            .checked_sub(stamp)
+            .context("Future avatar timestamp")?
+            >= AVATAR_LIFETIME;
     anyhow::ensure!(crc32fast::hash(&bytes[..len + 16]) == crc, "Damaged still");
     bytes.truncate(len);
-    Ok(Frame::new(
-        image::RgbaImage::from_raw(w, h, bytes).context("Invalid still")?,
+    Ok((
+        Frame::new(image::RgbaImage::from_raw(w, h, bytes).context("Invalid still")?),
+        stale,
     ))
+}
+
+pub(crate) struct DisplayPixels {
+    pub pixels: Arc<Pixels>,
+    pub stale: bool,
 }
 
 struct Entry {
@@ -88,7 +91,7 @@ impl Entry {
         namespace: &str,
         key: &ImageKey,
         db: &cache::Cache,
-    ) -> Result<Option<Arc<Pixels>>> {
+    ) -> Result<Option<DisplayPixels>> {
         let edge = self.edge;
         let lookup = &self.lookup;
         let profile = key.profile();
@@ -109,7 +112,10 @@ impl Entry {
                         data.len(),
                         started.elapsed().as_micros()
                     );
-                    return Ok(Some(pixels));
+                    return Ok(Some(DisplayPixels {
+                        pixels,
+                        stale: false,
+                    }));
                 }
                 Err(_) => log::debug!("stored animation invalid, decoding original"),
             }
@@ -117,18 +123,18 @@ impl Entry {
         if let Ok(Some((data, digest))) =
             db.object(lookup, (edge * edge * 4) as u64 + TRAILER as u64)
         {
-            if let Ok(frame) = restore(data, edge, avatar) {
+            if let Ok((frame, stale)) = restore(data, edge, avatar) {
                 let pixels = decoded::intern(namespace, key, b"still", &digest, || {
                     Ok(Arc::new(Pixels::from_frames(vec![frame], false)))
                 })?;
                 log::debug!(
-                    "still hit profile={profile:?} bytes={} elapsed_us={}",
+                    "still hit profile={profile:?} stale={stale} bytes={} elapsed_us={}",
                     pixels.bytes,
                     started.elapsed().as_micros()
                 );
-                return Ok(Some(pixels));
+                return Ok(Some(DisplayPixels { pixels, stale }));
             }
-            log::debug!("still expired or invalid profile={profile:?}");
+            log::debug!("still invalid profile={profile:?}");
         }
 
         Ok(None)
@@ -140,7 +146,7 @@ pub(super) fn read(
     key: &ImageKey,
     identity: &str,
     db: &cache::Cache,
-) -> Result<Option<Arc<Pixels>>> {
+) -> Result<Option<DisplayPixels>> {
     let Some(entry) = Entry::new(key, identity) else {
         return Ok(None);
     };
@@ -154,6 +160,17 @@ pub(super) fn load(
     cache: Option<&mut cache::Cache>,
     original: impl FnOnce(Option<&mut cache::Cache>) -> Result<Arc<Pixels>>,
 ) -> Result<Arc<Pixels>> {
+    load_with_preview(backend, key, identity, cache, |_| {}, original)
+}
+
+pub(super) fn load_with_preview(
+    backend: &Backend,
+    key: &ImageKey,
+    identity: &str,
+    cache: Option<&mut cache::Cache>,
+    preview: impl FnOnce(Arc<Pixels>),
+    original: impl FnOnce(Option<&mut cache::Cache>) -> Result<Arc<Pixels>>,
+) -> Result<Arc<Pixels>> {
     let Some(db) = cache else {
         return original(None);
     };
@@ -161,8 +178,11 @@ pub(super) fn load(
         return original(Some(db));
     };
     let namespace = backend.cache_namespace();
-    if let Some(pixels) = entry.read(namespace, key, db)? {
-        return Ok(pixels);
+    if let Some(hit) = entry.read(namespace, key, db)? {
+        if !hit.stale {
+            return Ok(hit.pixels);
+        }
+        preview(hit.pixels);
     }
     let Entry { lookup, moving, .. } = entry;
     let profile = key.profile();
@@ -234,11 +254,12 @@ mod tests {
     }
 
     #[test]
-    fn bgra_round_trip_moves_pixels_and_rejects_bad_sizes_checksums_and_stale_avatars() {
+    fn bgra_round_trip_validates_pixels_and_reports_avatar_freshness() {
         let original = pixels(96, 72, 17);
         let data = encode(&original, now());
         let ptr = data.as_ptr();
-        let frame = restore(data.clone(), 96, true).unwrap();
+        let (frame, stale) = restore(data.clone(), 96, true).unwrap();
+        assert!(!stale);
         assert_eq!(
             frame.buffer().as_raw(),
             original.frames[0].as_bytes(0).unwrap()
@@ -248,9 +269,13 @@ mod tests {
         let mut damaged = data.clone();
         damaged[0] ^= 1;
         assert!(restore(damaged, 96, true).is_err());
-        assert!(restore(encode(&original, now() - AVATAR_LIFETIME), 96, true).is_err());
+        assert!(
+            restore(encode(&original, now() - AVATAR_LIFETIME), 96, true)
+                .unwrap()
+                .1
+        );
         assert!(restore(encode(&original, now() + 3600), 96, true).is_err());
-        assert_eq!(restore(data, 96, true).unwrap().buffer().as_ptr(), ptr);
+        assert_eq!(restore(data, 96, true).unwrap().0.buffer().as_ptr(), ptr);
     }
 
     #[test]
@@ -299,6 +324,30 @@ mod tests {
         };
         let id = media_identity(&backend, &key).unwrap();
         let lookup = format!("bgra-v1/96/{id}");
+        db.write(&lookup, &encode(&pixels(96, 96, 7), now() - 7200))
+            .unwrap();
+        let previewed = std::cell::Cell::new(false);
+        let failed = load_with_preview(
+            &backend,
+            &key,
+            &id,
+            Some(&mut db),
+            |old| {
+                assert_eq!(old.frames[0].as_bytes(0).unwrap()[0], 7);
+                previewed.set(true);
+            },
+            |_| {
+                assert!(previewed.get());
+                anyhow::bail!("offline")
+            },
+        );
+        assert!(failed.is_err());
+        assert!(
+            read(backend.cache_namespace(), &key, &id, &db)
+                .unwrap()
+                .unwrap()
+                .stale
+        );
         for invalid in [
             vec![0; 7],
             vec![0; 96 * 96 * 4 + TRAILER + 1],

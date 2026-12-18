@@ -521,6 +521,7 @@ mod tests {
             prefetch: Prefetch::default(),
             journal_due: None,
             collection_loader: media::CollectionLoader::new(mpsc::sync_channel(1).0),
+            stale_avatars: Vec::new(),
             startup: None,
             store: Default::default(),
             unconfirmed: Default::default(),

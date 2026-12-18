@@ -83,6 +83,7 @@ fn test_worker(backend: Backend, state_file: PathBuf) -> Worker {
         prefetch: prefetch::Prefetch::default(),
         journal_due: None,
         collection_loader: media::CollectionLoader::new(mpsc::sync_channel(1).0),
+        stale_avatars: Vec::new(),
         startup: None,
         store: Default::default(),
         unconfirmed: Default::default(),
@@ -3009,6 +3010,29 @@ fn retained_sends_do_not_force_reads_and_switches_defer_persistence() {
         Some("b")
     );
     script.join().unwrap();
+}
+
+#[test]
+fn failed_avatar_refresh_keeps_the_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut worker = test_worker(
+        Backend::stub(|_, _| panic!()),
+        dir.path().join("client.json"),
+    );
+    let key = ImageKey {
+        account: "test-account".into(),
+        target: stickers::ImageTarget::Avatar("peer".into()),
+        animated: false,
+    };
+    let pixels = Arc::new(Pixels::from_frames(
+        vec![image::Frame::new(image::RgbaImage::new(1, 1))],
+        false,
+    ));
+    worker.sticker_image_finished(key.clone(), Ok(pixels.clone()));
+    worker.sticker_image_finished(key.clone(), Err("offline".into()));
+    assert!(
+        matches!(worker.view.sticker_images.get(&key), Some(ImageLoad::Ready(image)) if Arc::ptr_eq(&image.pixels, &pixels))
+    );
 }
 
 #[test]

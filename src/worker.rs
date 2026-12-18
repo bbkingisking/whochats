@@ -740,6 +740,7 @@ struct Worker {
     prefetch: prefetch::Prefetch,
     journal_due: Option<Instant>,
     collection_loader: media::CollectionLoader,
+    stale_avatars: Vec<ImageKey>,
     startup: Option<store::Restored>,
     store: store::Store,
     /// Commits seen per cached conversation since its last history read.
@@ -786,6 +787,7 @@ impl Worker {
             prefetch: prefetch::Prefetch::default(),
             journal_due: None,
             collection_loader: media::CollectionLoader::new(event_commands.clone()),
+            stale_avatars: startup.stale_avatars,
             startup: startup.restored,
             store: startup.store,
             unconfirmed: HashMap::new(),
@@ -977,6 +979,7 @@ impl Worker {
             self.journal_due = Some(Instant::now() + Duration::from_millis(300));
         }
         self.view.account = Some(account);
+        self.refresh_startup_avatars();
         self.poll_login()?;
         if self.view.account.as_ref().is_some_and(|a| !a.authenticated) {
             self.prefetch.reset();

@@ -221,6 +221,20 @@ impl Pool {
                     .spawn(move || {
                         let mut cache = cache::Local::default();
                         let mut playing = std::collections::VecDeque::new();
+                        let publish = |mut response| {
+                            loop {
+                                if stopped.load(std::sync::atomic::Ordering::Acquire) {
+                                    break;
+                                }
+                                match reply.try_send(response) {
+                                    Ok(()) | Err(mpsc::TrySendError::Disconnected(_)) => break,
+                                    Err(mpsc::TrySendError::Full(pending)) => {
+                                        response = pending;
+                                        thread::sleep(Duration::from_millis(10));
+                                    }
+                                }
+                            }
+                        };
                         loop {
                             let request = match rx.lock() {
                                 Ok(rx) => rx.recv(),
@@ -234,7 +248,7 @@ impl Pool {
                             }
                             let started = Instant::now();
                             log::trace!("Media job started");
-                            let mut response = match request {
+                            let response = match request {
                                 Request::PrepareSave { request, id } => {
                                     let result = save::obtain(
                                         &originals,
@@ -252,11 +266,17 @@ impl Pool {
                                     crate::worker::Command::SaveFinished { id, result }
                                 }
                                 Request::Image(request) => {
-                                    let result = load_cached(
+                                    let result = load_with_preview(
                                         &request.backend,
                                         &request.key,
                                         &stopped,
                                         cache.for_request(&request.backend, &request.key.account),
+                                        |pixels| {
+                                            publish(crate::worker::Command::StickerImageFinished {
+                                                key: request.key.clone(),
+                                                result: Ok(pixels),
+                                            });
+                                        },
                                     )
                                     .map_err(|e| e.to_string());
                                     crate::worker::Command::StickerImageFinished {
@@ -299,18 +319,7 @@ impl Pool {
                                 response.name(),
                                 started.elapsed().as_millis()
                             );
-                            loop {
-                                if stopped.load(std::sync::atomic::Ordering::Acquire) {
-                                    break;
-                                }
-                                match reply.try_send(response) {
-                                    Ok(()) | Err(mpsc::TrySendError::Disconnected(_)) => break,
-                                    Err(mpsc::TrySendError::Full(pending)) => {
-                                        response = pending;
-                                        thread::sleep(Duration::from_millis(10));
-                                    }
-                                }
-                            }
+                            publish(response);
                         }
                     })?,
             );
@@ -490,8 +499,17 @@ fn load_cached(
     stopped: &std::sync::atomic::AtomicBool,
     cache: Option<&mut cache::Cache>,
 ) -> Result<Arc<Pixels>> {
+    load_with_preview(backend, key, stopped, cache, |_| {})
+}
+fn load_with_preview(
+    backend: &Backend,
+    key: &ImageKey,
+    stopped: &std::sync::atomic::AtomicBool,
+    cache: Option<&mut cache::Cache>,
+    preview: impl FnOnce(Arc<Pixels>),
+) -> Result<Arc<Pixels>> {
     let identity = media_identity(backend, key)?;
-    still::load(backend, key, &identity, cache, |cache| {
+    still::load_with_preview(backend, key, &identity, cache, preview, |cache| {
         load_original(backend, key, &identity, stopped, cache)
     })
 }
@@ -537,7 +555,7 @@ impl MediaCache {
         root: &std::path::Path,
         namespace: &str,
         key: &ImageKey,
-    ) -> Option<Arc<Pixels>> {
+    ) -> Option<still::DisplayPixels> {
         let identity = scoped_identity(namespace, key).ok()?;
         let db = self.for_profile(root, namespace, &key.account)?;
         still::read(namespace, key, &identity, db).ok().flatten()

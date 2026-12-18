@@ -8,6 +8,7 @@ pub(super) struct Startup {
     pub local: ClientState,
     pub store: store::Store,
     pub restored: Option<store::Restored>,
+    pub stale_avatars: Vec<ImageKey>,
     pub images: Arc<HashMap<ImageKey, ImageLoad>>,
 }
 
@@ -17,6 +18,7 @@ impl Startup {
             local: ClientState::load(state)?,
             store: store::Store::new(root),
             restored: None,
+            stale_avatars: Vec::new(),
             images: Default::default(),
         })
     }
@@ -122,8 +124,9 @@ pub(super) fn initialize<G>(
                 requests = Some(sender);
                 let _ = tx.send(view.clone());
                 let images = &mut startup.images;
+                let stale = &mut startup.stale_avatars;
                 scope.spawn(move || {
-                    read_images(root, &mut view, receiver, tx);
+                    read_images(root, &mut view, receiver, tx, stale);
                     *images = view.sticker_images;
                 });
             } else {
@@ -159,7 +162,13 @@ pub(super) fn initialize<G>(
     })
 }
 
-fn read_images(root: &Path, view: &mut Snapshot, rx: Receiver<ImageKey>, tx: &updates::Sender) {
+fn read_images(
+    root: &Path,
+    view: &mut Snapshot,
+    rx: Receiver<ImageKey>,
+    tx: &updates::Sender,
+    stale: &mut Vec<ImageKey>,
+) {
     let (Some(identity), Some(account)) = (&view.local.cache_identity, &view.local.account) else {
         return;
     };
@@ -172,8 +181,11 @@ fn read_images(root: &Path, view: &mut Snapshot, rx: Receiver<ImageKey>, tx: &up
             if key.account != account || view.sticker_images.contains_key(&key) {
                 continue;
             }
-            if let Some(pixels) = cache.display_pixels(root, &namespace, &key) {
-                view.store_image(key, Ok(pixels));
+            if let Some(hit) = cache.display_pixels(root, &namespace, &key) {
+                if hit.stale {
+                    stale.push(key.clone());
+                }
+                view.store_image(key, Ok(hit.pixels));
                 changed = true;
             }
         }

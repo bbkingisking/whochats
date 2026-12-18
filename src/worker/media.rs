@@ -159,6 +159,23 @@ impl Worker {
         Arc::make_mut(&mut self.view.opening_videos).insert(key);
         Ok(())
     }
+    pub(super) fn refresh_startup_avatars(&mut self) {
+        let (Some(media), Some(backend), Some(account)) =
+            (&self.media, &self.backend, &self.view.account)
+        else {
+            return;
+        };
+        self.stale_avatars.retain(|key| {
+            key.account == account.id
+                && self.view.sticker_images.contains_key(key)
+                && media
+                    .request(stickers::MediaRequest {
+                        backend: backend.clone(),
+                        key: key.clone(),
+                    })
+                    .is_err()
+        });
+    }
     pub(super) fn sticker_image(&mut self, key: ImageKey) -> Result<()> {
         log::trace!("Media image requested (animated={})", key.animated);
         if self
@@ -211,6 +228,16 @@ impl Worker {
             .as_ref()
             .is_none_or(|a| a.id != key.account)
         {
+            return;
+        }
+        if result.is_err()
+            && matches!(key.target, ImageTarget::Avatar(_))
+            && matches!(
+                self.view.sticker_images.get(&key),
+                Some(ImageLoad::Ready(_))
+            )
+        {
+            log::debug!("Avatar refresh failed, retaining cached pixels");
             return;
         }
         self.view.store_image(key, result);
