@@ -89,6 +89,58 @@ pub(super) fn obtain(
     Ok(original)
 }
 
+fn export_asset(
+    backend: &Backend,
+    account: &str,
+    id: &str,
+    video: bool,
+    stopped: &AtomicBool,
+) -> Result<Asset> {
+    let mut assets: MessageAssets = backend.message_media(account, id)?;
+    let qualities: &[&str] = if video {
+        &["original", "normal"]
+    } else {
+        &["original", "standard", "normal"]
+    };
+    let log_assets = |assets: &MessageAssets| {
+        log::debug!(
+            "Export video={video} variants and states={:?}",
+            assets
+                .items
+                .iter()
+                .map(|a| (&a.variant, &a.state))
+                .collect::<Vec<_>>()
+        );
+    };
+    log_assets(&assets);
+    for &quality in qualities {
+        if let Some(asset) = available_asset(&assets.items, quality) {
+            return Ok(asset.clone());
+        }
+        if !assets
+            .items
+            .iter()
+            .any(|a| a.variant.as_deref() == Some(quality))
+        {
+            continue;
+        }
+        match transfer_assets(backend, account, id, quality, stopped) {
+            Ok(updated) => {
+                assets = updated;
+                log_assets(&assets);
+                if let Some(asset) = available_asset(&assets.items, quality) {
+                    return Ok(asset.clone());
+                }
+            }
+            Err(error) if crate::backend::has_code(error.as_ref(), "media_variant_unavailable") => {
+            }
+            Err(error) => return Err(error),
+        }
+        log::debug!("Export quality={quality} unavailable, checking next variant");
+    }
+    bail!("No full-size media available")
+}
+
 fn prepare(backend: &Backend, key: &ImageKey, stopped: &AtomicBool) -> Result<Original> {
     anyhow::ensure!(!stopped.load(Ordering::Acquire), "Media worker stopped");
     let (id, video) = match &key.target {
@@ -96,37 +148,25 @@ fn prepare(backend: &Backend, key: &ImageKey, stopped: &AtomicBool) -> Result<Or
         ImageTarget::VideoThumbnail(id) => (id, true),
         _ => bail!("Not a photo or video"),
     };
-    #[derive(Deserialize)]
-    struct Assets {
-        items: Vec<Asset>,
-    }
-    let assets: Assets = backend.message_media(&key.account, id)?;
-    // Video's raw variant is optional. When advertised, require it; otherwise
-    // normal is the complete received video, distinct from its thumbnail.
-    let quality = if video
-        && !assets
-            .items
-            .iter()
-            .any(|a| a.variant.as_deref() == Some("original"))
-    {
-        "normal"
-    } else {
-        "original"
-    };
-    let asset = message_asset(backend, key, id, quality, stopped)?;
+    let asset = export_asset(backend, &key.account, id, video, stopped)?;
+    log::debug!(
+        "Exporting raw media variant={:?} type={:?}",
+        asset.variant,
+        asset.content_type
+    );
     anyhow::ensure!(
         asset
             .content_type
             .as_deref()
             .is_some_and(|mime| mime.starts_with(if video { "video/" } else { "image/" })),
-        "Message has no original media"
+        "Unexpected media type for export"
     );
     let extension = extension(asset.content_type.as_deref().unwrap_or_default());
     let file = tempfile::Builder::new()
         .prefix("whochats-media-")
         .suffix(&format!(".{extension}"))
         .tempfile()?;
-    // Export only the backend's original, never a display derivative.
+    // Export the raw asset, never a display derivative.
     backend.copy_media_cancellable(&key.account, &asset.id, file.reopen()?, stopped)?;
     anyhow::ensure!(!stopped.load(Ordering::Acquire), "Media worker stopped");
     let safe_id: String = id
@@ -286,15 +326,40 @@ mod tests {
         );
     }
     #[test]
+    fn photo_exports_standard_when_original_is_missing_or_rejected() {
+        for original in [false, true] {
+            let backend = Backend::stub(move |name, args| match name {
+                "message_media" => {
+                    let mut items = vec![
+                        json!({"id":"full","state":"available","variant":"standard","contentType":"image/jpeg"}),
+                    ];
+                    if original {
+                        items.push(json!({"id":"raw","state":"remote","variant":"original"}));
+                    }
+                    Ok(json!({"items":items}))
+                }
+                "download_message_media" if original => {
+                    assert_eq!(args["quality"], "original");
+                    bail!("media_variant_unavailable")
+                }
+                "media_content" => {
+                    assert_eq!(args["id"], "full");
+                    assert_eq!(args["preview"], false);
+                    Ok(json!(b"full"))
+                }
+                _ => panic!("Unexpected request {name}"),
+            });
+            let file = prepare(&backend, &key(false), &AtomicBool::new(false)).unwrap();
+            assert_eq!(std::fs::read(file.file.path()).unwrap(), b"full");
+        }
+    }
+
+    #[test]
     fn missing_original_fails_instead_of_exporting_thumbnail() {
-        let backend = Backend::stub(|name, args| match name {
+        let backend = Backend::stub(|name, _| match name {
             "message_media" => Ok(
                 json!({"items":[{"id":"thumb","state":"available","variant":"thumbnail","contentType":"image/jpeg"}]}),
             ),
-            "download_message_media" => {
-                assert_eq!(args["quality"], "original");
-                Ok(json!({"id":"job","state":"available"}))
-            }
             _ => panic!("must never fetch thumbnail: {name}"),
         });
         assert!(prepare(&backend, &key(false), &AtomicBool::new(false)).is_err());

@@ -437,6 +437,28 @@ fn sticker_asset(
         .filter(|a| a.state == "available")
         .context("Sticker has no available original")
 }
+#[derive(Deserialize)]
+struct MessageAssets {
+    items: Vec<Asset>,
+}
+
+fn transfer_assets(
+    backend: &Backend,
+    account: &str,
+    id: &str,
+    quality: &str,
+    stopped: &std::sync::atomic::AtomicBool,
+) -> Result<MessageAssets> {
+    log::debug!("Requesting media transfer quality={quality}");
+    wait(
+        backend,
+        account,
+        backend.download_message_media(account, id, quality)?,
+        stopped,
+    )?;
+    Ok(backend.message_media(account, id)?)
+}
+
 fn message_asset(
     backend: &Backend,
     key: &ImageKey,
@@ -444,11 +466,7 @@ fn message_asset(
     quality: &str,
     stopped: &std::sync::atomic::AtomicBool,
 ) -> Result<Asset> {
-    #[derive(Deserialize)]
-    struct Assets {
-        items: Vec<Asset>,
-    }
-    let assets: Assets = backend.message_media(&key.account, id)?;
+    let assets: MessageAssets = backend.message_media(&key.account, id)?;
     if let Some(asset) = available_asset(&assets.items, quality) {
         return Ok(asset.clone());
     }
@@ -460,13 +478,7 @@ fn message_asset(
     {
         bail!("Message has no thumbnail");
     }
-    wait(
-        backend,
-        &key.account,
-        backend.download_message_media(&key.account, id, quality)?,
-        stopped,
-    )?;
-    let assets: Assets = backend.message_media(&key.account, id)?;
+    let assets = transfer_assets(backend, &key.account, id, quality, stopped)?;
     available_asset(&assets.items, quality)
         .cloned()
         .context("Requested image is unavailable")
