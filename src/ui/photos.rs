@@ -458,7 +458,7 @@ impl ChatWindow {
             let filename = filename.clone();
             let ready = matches!(preview.borrow().as_ref(), Some(Ok(_)));
             let thumbnail = attachment_thumbnail(&preview);
-            dialog
+            let dialog = dialog
                 .when_some(reply.as_ref(), |dialog, draft| {
                     dialog.child(quote_block(&draft.sender, &draft.preview))
                 })
@@ -472,64 +472,67 @@ impl ChatWindow {
                                 window.refresh();
                             }),
                     ),
-                )
-                .footer(
-                    Button::new("confirm-video")
-                        .label("Send")
-                        .disabled(!ready)
-                        .on_click(move |_, window, cx| {
-                            let quality = if original.get() {
-                                whochats::model::VideoSendQuality::Original
+                );
+            attachment_confirmation(
+                dialog,
+                Button::new("confirm-video").label("Send"),
+                ready,
+                move |cx| {
+                    let quality = if original.get() {
+                        whochats::model::VideoSendQuality::Original
+                    } else {
+                        whochats::model::VideoSendQuality::Normal
+                    };
+                    owner
+                        .update(cx, |this, cx| {
+                            if this.view.account.as_ref().is_none_or(|a| {
+                                a.id != account || !a.authenticated || a.connection != "online"
+                            }) {
+                                this.notice =
+                                    Some("WeChat is disconnected; video was not sent".into());
+                                cx.notify();
+                                return false;
+                            }
+                            if this.replies.get(&thread) != reply.as_ref() {
+                                this.notice = Some("Reply changed. Attach the video again.".into());
+                                cx.notify();
+                                return false;
+                            }
+                            let key = Uuid::new_v4().to_string();
+                            let created_at = Some(jiff::Timestamp::now().to_string());
+                            if this.command(Command::SendVideo {
+                                reply: reply.clone(),
+                                quality,
+                                thread: thread.clone(),
+                                path: path.clone(),
+                                key: key.clone(),
+                                created_at: created_at.clone(),
+                            }) {
+                                this.consume_reply(&thread);
+                                this.show_submission(
+                                    PendingSend::new(
+                                        &account,
+                                        &thread,
+                                        SendContent::Video {
+                                            reply: reply.clone(),
+                                            quality,
+                                            source_id: String::new(),
+                                            filename: filename.clone(),
+                                            local_path: Some(path.clone()),
+                                        },
+                                        key,
+                                    )
+                                    .with_created_at(created_at),
+                                    cx,
+                                );
+                                true
                             } else {
-                                whochats::model::VideoSendQuality::Normal
-                            };
-                            let _ = owner.update(cx, |this, cx| {
-                                if this.view.account.as_ref().is_none_or(|a| {
-                                    a.id != account || !a.authenticated || a.connection != "online"
-                                }) {
-                                    this.notice =
-                                        Some("WeChat is disconnected; video was not sent".into());
-                                    cx.notify();
-                                    return;
-                                }
-                                if this.replies.get(&thread) != reply.as_ref() {
-                                    this.notice =
-                                        Some("Reply changed. Attach the video again.".into());
-                                    cx.notify();
-                                    return;
-                                }
-                                let key = Uuid::new_v4().to_string();
-                                let created_at = Some(jiff::Timestamp::now().to_string());
-                                if this.command(Command::SendVideo {
-                                    reply: reply.clone(),
-                                    quality,
-                                    thread: thread.clone(),
-                                    path: path.clone(),
-                                    key: key.clone(),
-                                    created_at: created_at.clone(),
-                                }) {
-                                    this.consume_reply(&thread);
-                                    this.show_submission(
-                                        PendingSend::new(
-                                            &account,
-                                            &thread,
-                                            SendContent::Video {
-                                                reply: reply.clone(),
-                                                quality,
-                                                source_id: String::new(),
-                                                filename: filename.clone(),
-                                                local_path: Some(path.clone()),
-                                            },
-                                            key,
-                                        )
-                                        .with_created_at(created_at),
-                                        cx,
-                                    );
-                                }
-                            });
-                            window.close_dialog(cx);
-                        }),
-                )
+                                false
+                            }
+                        })
+                        .unwrap_or(false)
+                },
+            )
         });
     }
     fn confirm_photo(
@@ -566,86 +569,108 @@ impl ChatWindow {
             let filename = filename.clone();
             let thumbnail = attachment_thumbnail(&preview);
             let ready = matches!(preview.borrow().as_ref(), Some(Ok(_)));
-            dialog
+            let dialog = dialog
                 .when_some(reply.as_ref(), |dialog, draft| {
                     dialog.child(quote_block(&draft.sender, &draft.preview))
                 })
                 .title("Send photo?")
                 .child(thumbnail)
-                .child(format!("{filename}\nTo: {title}"))
-                .footer(
-                    Button::new("confirm-photo")
-                        .label("Send photo")
-                        .disabled(!ready)
-                        .on_click(move |_, window, cx| {
-                            let sent = owner
-                                .update(cx, |this, cx| {
-                                    if this.view.account.as_ref().is_none_or(|a| {
-                                        a.id != account
-                                            || !a.authenticated
-                                            || a.connection != "online"
-                                    }) {
-                                        this.notice = Some(
-                                            "WeChat is disconnected; photo was not sent".into(),
-                                        );
-                                        cx.notify();
-                                        return false;
-                                    }
-                                    if this.replies.get(&thread) != reply.as_ref() {
-                                        this.notice =
-                                            Some("Reply changed. Attach the photo again.".into());
-                                        cx.notify();
-                                        return false;
-                                    }
-                                    let key = Uuid::new_v4().to_string();
-                                    let created_at = Some(jiff::Timestamp::now().to_string());
-                                    let command = if let Some(image) = &staged {
-                                        Command::SendClipboardImage {
-                                            reply: reply.clone(),
-                                            thread: thread.clone(),
-                                            image: image.clone(),
-                                            key: key.clone(),
-                                            created_at: created_at.clone(),
-                                        }
-                                    } else {
-                                        Command::SendImage {
-                                            reply: reply.clone(),
-                                            thread: thread.clone(),
-                                            path: path.clone(),
-                                            key: key.clone(),
-                                            created_at: created_at.clone(),
-                                        }
-                                    };
-                                    if this.command(command) {
-                                        this.consume_reply(&thread);
-                                        this.show_submission(
-                                            PendingSend::new(
-                                                &account,
-                                                &thread,
-                                                SendContent::Image {
-                                                    reply: reply.clone(),
-                                                    source_id: String::new(),
-                                                    filename: filename.clone(),
-                                                    local_path: Some(path.clone()),
-                                                },
-                                                key,
-                                            )
-                                            .with_created_at(created_at),
-                                            cx,
-                                        );
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                })
-                                .unwrap_or(false);
-                            if sent {
-                                window.close_dialog(cx);
+                .child(format!("{filename}\nTo: {title}"));
+            attachment_confirmation(
+                dialog,
+                Button::new("confirm-photo").label("Send photo"),
+                ready,
+                move |cx| {
+                    owner
+                        .update(cx, |this, cx| {
+                            if this.view.account.as_ref().is_none_or(|a| {
+                                a.id != account || !a.authenticated || a.connection != "online"
+                            }) {
+                                this.notice =
+                                    Some("WeChat is disconnected; photo was not sent".into());
+                                cx.notify();
+                                return false;
                             }
-                        }),
-                )
+                            if this.replies.get(&thread) != reply.as_ref() {
+                                this.notice = Some("Reply changed. Attach the photo again.".into());
+                                cx.notify();
+                                return false;
+                            }
+                            let key = Uuid::new_v4().to_string();
+                            let created_at = Some(jiff::Timestamp::now().to_string());
+                            let command = if let Some(image) = &staged {
+                                Command::SendClipboardImage {
+                                    reply: reply.clone(),
+                                    thread: thread.clone(),
+                                    image: image.clone(),
+                                    key: key.clone(),
+                                    created_at: created_at.clone(),
+                                }
+                            } else {
+                                Command::SendImage {
+                                    reply: reply.clone(),
+                                    thread: thread.clone(),
+                                    path: path.clone(),
+                                    key: key.clone(),
+                                    created_at: created_at.clone(),
+                                }
+                            };
+                            if this.command(command) {
+                                this.consume_reply(&thread);
+                                this.show_submission(
+                                    PendingSend::new(
+                                        &account,
+                                        &thread,
+                                        SendContent::Image {
+                                            reply: reply.clone(),
+                                            source_id: String::new(),
+                                            filename: filename.clone(),
+                                            local_path: Some(path.clone()),
+                                        },
+                                        key,
+                                    )
+                                    .with_created_at(created_at),
+                                    cx,
+                                );
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        .unwrap_or(false)
+                },
+            )
         });
     }
+}
+
+fn attachment_confirmation(
+    dialog: gpui_kit::component::dialog::Dialog,
+    button: Button,
+    ready: bool,
+    send: impl Fn(&mut App) -> bool + Clone + 'static,
+) -> gpui_kit::component::dialog::Dialog {
+    let confirm = move |cx: &mut App| {
+        if !ready {
+            log::debug!("Ignoring attachment confirmation because preview is unavailable");
+            return false;
+        }
+        let queued = send(cx);
+        log::debug!("Attachment confirmed, queued={queued}");
+        queued
+    };
+    let click = confirm.clone();
+    dialog
+        .on_ok(move |_, _, cx| confirm(cx))
+        .on_cancel(|_, _, _| {
+            log::debug!("Attachment cancelled");
+            true
+        })
+        .footer(button.disabled(!ready).on_click(move |_, window, cx| {
+            if click(cx) {
+                window.close_dialog(cx);
+            }
+        }))
 }
 
 fn attachment_thumbnail(preview: &AttachmentPreview) -> AnyElement {
@@ -698,5 +723,50 @@ mod clipboard_tests {
             clipboard_image_bytes(ClipboardItem::new_image(&image)),
             Some(Ok(vec![1, 2, 3]))
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+    use gpui_kit as gpui;
+    use gpui_kit::component::Root;
+    use std::{cell::Cell, rc::Rc};
+
+    #[gpui::test]
+    fn attachment_keyboard_confirmation(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::fonts::init(cx).unwrap();
+            gpui_kit::init(cx);
+            whochats::theme::install(cx);
+        });
+        for (ready, key, expected) in [(false, "enter", 0), (true, "escape", 0), (true, "enter", 1)]
+        {
+            let (_, window) = cx.add_window_view(|window, cx| {
+                let view = cx.new(|_| EmptyView);
+                Root::new(view, window, cx)
+            });
+            let sends = Rc::new(Cell::new(0));
+            let count = sends.clone();
+            window.update(|window, cx| {
+                window.open_dialog(cx, move |dialog, _, _| {
+                    let count = count.clone();
+                    attachment_confirmation(
+                        dialog,
+                        Button::new("send").label("Send"),
+                        ready,
+                        move |_| {
+                            count.set(count.get() + 1);
+                            true
+                        },
+                    )
+                });
+                window.draw(cx).clear(cx);
+            });
+            window.simulate_keystrokes(key);
+            assert_eq!(sends.get(), expected);
+            window.update(|window, cx| assert_eq!(window.has_active_dialog(cx), !ready));
+        }
     }
 }
