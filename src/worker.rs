@@ -1700,6 +1700,10 @@ impl Worker {
                 "Command {name} completed in {} ms",
                 started.elapsed().as_millis()
             ),
+            Err(Error::OpenVideo(reason)) => log::warn!(
+                "Command {name} failed after {} ms (OpenVideo) reason={reason:?}",
+                started.elapsed().as_millis()
+            ),
             Err(error) => log::warn!(
                 "Command {name} failed after {} ms ({})",
                 started.elapsed().as_millis(),

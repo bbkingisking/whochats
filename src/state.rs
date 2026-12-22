@@ -124,7 +124,7 @@ impl PendingSend {
                     .is_some_and(|id| message.server_id.as_ref() == Some(id)))
     }
 }
-// Matches the send admission check in agent-wechat v4.9.0 (wechat-core/runtime.rs).
+// Matches the send admission check in agent-wechat v4.13.0 (wechat-core/runtime.rs).
 pub const MAX_MESSAGE_TEXT_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

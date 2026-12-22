@@ -2278,7 +2278,7 @@ mod cache_probe {
     }
 
     #[test]
-    #[ignore = "requires wx-dev v4.9.0 and loopback sockets"]
+    #[ignore = "requires wx-dev v4.13.0 and loopback sockets"]
     fn switch_workload() {
         let engine = Engine::preview(None).unwrap();
         let backend = engine.backend();
@@ -2372,7 +2372,7 @@ mod cache_probe {
     }
 
     #[test]
-    #[ignore = "requires wx-dev v4.9.0 and loopback sockets"]
+    #[ignore = "requires wx-dev v4.13.0 and loopback sockets"]
     fn cache_workload() {
         let start = Instant::now();
         let engine = Engine::preview(None).unwrap();
@@ -3541,7 +3541,7 @@ fn logout_keeps_drafts_and_requires_explicit_sign_in_after_restart() {
 
 #[cfg(feature = "simulator")]
 #[test]
-#[ignore = "requires wx-dev v4.9.0 (make simulator-tools); set WHOCHATS_WX_DEV"]
+#[ignore = "requires wx-dev v4.13.0 (make simulator-tools); set WHOCHATS_WX_DEV"]
 fn deleting_profile_returns_to_sign_in_in_the_same_session() -> anyhow::Result<()> {
     let (connection, _session) = start_embedded(|| {
         let engine = crate::backend::Engine::preview(None)?;

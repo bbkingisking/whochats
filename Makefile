@@ -18,7 +18,7 @@ settings-defaults check-settings-defaults:
 		mv "$$temporary" settings/default.yaml; \
 	fi
 
-# v4.9.0 has no outbound sticker transport in wx-dev. Patch a private copy
+# v4.13.0 has no outbound sticker transport in wx-dev. Patch a private copy
 # of the locked workspace, leaving Cargo's checkout and the live hub untouched.
 WX_WORKSPACE := target/simulator-source/packages/native-client-rust
 

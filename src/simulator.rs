@@ -339,7 +339,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "requires wx-dev v4.9.0 (make simulator-tools); set WHOCHATS_WX_DEV"]
+    #[ignore = "requires wx-dev v4.13.0 (make simulator-tools); set WHOCHATS_WX_DEV"]
     fn preview_uses_http_and_releases_both_children_and_temporary_workspace() {
         let mut engine = Engine::preview(None).unwrap();
         let session = engine.preview.as_ref().unwrap();
@@ -369,7 +369,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires wx-dev v4.9.0 (make simulator-tools); set WHOCHATS_WX_DEV"]
+    #[ignore = "requires wx-dev v4.13.0 (make simulator-tools); set WHOCHATS_WX_DEV"]
     fn preview_reopens_and_sends_once_through_the_http_contract() {
         let scratch = tempfile::tempdir().unwrap();
         let root = scratch.path().join("preview");
@@ -412,7 +412,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires wx-dev v4.9.0 (make simulator-tools); set WHOCHATS_WX_DEV"]
+    #[ignore = "requires wx-dev v4.13.0 (make simulator-tools); set WHOCHATS_WX_DEV"]
     fn preview_accepts_text_photo_sticker_and_video_replies() {
         let engine = Engine::preview(None).unwrap();
         let backend = engine.backend();
@@ -569,7 +569,7 @@ mod tests {
         }
     }
     #[test]
-    #[ignore = "requires wx-dev v4.9.0 (make simulator-tools); set WHOCHATS_WX_DEV"]
+    #[ignore = "requires wx-dev v4.13.0 (make simulator-tools); set WHOCHATS_WX_DEV"]
     fn preview_downloads_received_media_through_a_transfer_job() {
         let scratch = tempfile::tempdir().unwrap();
         let root = scratch.path().join("preview");

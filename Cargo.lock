@@ -9240,8 +9240,8 @@ dependencies = [
 
 [[package]]
 name = "wechat-api"
-version = "4.9.0"
-source = "git+https://github.com/thisnick/agent-wechat?tag=v4.9.0#0c398ff1d90cc8e487faa466f3fb1b7254c72680"
+version = "4.13.0"
+source = "git+https://github.com/thisnick/agent-wechat?tag=v4.13.0#d192cdb1b7f17db2b8b231529381770747ea9ccc"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -9267,8 +9267,8 @@ dependencies = [
 
 [[package]]
 name = "wechat-call-contracts"
-version = "4.9.0"
-source = "git+https://github.com/thisnick/agent-wechat?tag=v4.9.0#0c398ff1d90cc8e487faa466f3fb1b7254c72680"
+version = "4.13.0"
+source = "git+https://github.com/thisnick/agent-wechat?tag=v4.13.0#d192cdb1b7f17db2b8b231529381770747ea9ccc"
 dependencies = [
  "schemars",
  "serde",
@@ -9278,8 +9278,8 @@ dependencies = [
 
 [[package]]
 name = "wechat-calls"
-version = "4.9.0"
-source = "git+https://github.com/thisnick/agent-wechat?tag=v4.9.0#0c398ff1d90cc8e487faa466f3fb1b7254c72680"
+version = "4.13.0"
+source = "git+https://github.com/thisnick/agent-wechat?tag=v4.13.0#d192cdb1b7f17db2b8b231529381770747ea9ccc"
 dependencies = [
  "anyhow",
  "opusic-c",
@@ -9290,8 +9290,8 @@ dependencies = [
 
 [[package]]
 name = "wechat-core"
-version = "4.9.0"
-source = "git+https://github.com/thisnick/agent-wechat?tag=v4.9.0#0c398ff1d90cc8e487faa466f3fb1b7254c72680"
+version = "4.13.0"
+source = "git+https://github.com/thisnick/agent-wechat?tag=v4.13.0#d192cdb1b7f17db2b8b231529381770747ea9ccc"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -9330,16 +9330,16 @@ dependencies = [
 
 [[package]]
 name = "wechat-error"
-version = "4.9.0"
-source = "git+https://github.com/thisnick/agent-wechat?tag=v4.9.0#0c398ff1d90cc8e487faa466f3fb1b7254c72680"
+version = "4.13.0"
+source = "git+https://github.com/thisnick/agent-wechat?tag=v4.13.0#d192cdb1b7f17db2b8b231529381770747ea9ccc"
 dependencies = [
  "anyhow",
 ]
 
 [[package]]
 name = "wechat-hub"
-version = "4.9.0"
-source = "git+https://github.com/thisnick/agent-wechat?tag=v4.9.0#0c398ff1d90cc8e487faa466f3fb1b7254c72680"
+version = "4.13.0"
+source = "git+https://github.com/thisnick/agent-wechat?tag=v4.13.0#d192cdb1b7f17db2b8b231529381770747ea9ccc"
 dependencies = [
  "anyhow",
  "axum",
@@ -9354,8 +9354,8 @@ dependencies = [
 
 [[package]]
 name = "wechat-media"
-version = "4.9.0"
-source = "git+https://github.com/thisnick/agent-wechat?tag=v4.9.0#0c398ff1d90cc8e487faa466f3fb1b7254c72680"
+version = "4.13.0"
+source = "git+https://github.com/thisnick/agent-wechat?tag=v4.13.0#d192cdb1b7f17db2b8b231529381770747ea9ccc"
 dependencies = [
  "anyhow",
  "gif",
@@ -9373,8 +9373,8 @@ dependencies = [
 
 [[package]]
 name = "wechat-platform"
-version = "4.9.0"
-source = "git+https://github.com/thisnick/agent-wechat?tag=v4.9.0#0c398ff1d90cc8e487faa466f3fb1b7254c72680"
+version = "4.13.0"
+source = "git+https://github.com/thisnick/agent-wechat?tag=v4.13.0#d192cdb1b7f17db2b8b231529381770747ea9ccc"
 dependencies = [
  "libc",
  "tempfile",
@@ -9383,8 +9383,8 @@ dependencies = [
 
 [[package]]
 name = "wechat-profile"
-version = "4.9.0"
-source = "git+https://github.com/thisnick/agent-wechat?tag=v4.9.0#0c398ff1d90cc8e487faa466f3fb1b7254c72680"
+version = "4.13.0"
+source = "git+https://github.com/thisnick/agent-wechat?tag=v4.13.0#d192cdb1b7f17db2b8b231529381770747ea9ccc"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -9414,8 +9414,8 @@ dependencies = [
 
 [[package]]
 name = "wechat-protocol"
-version = "4.9.0"
-source = "git+https://github.com/thisnick/agent-wechat?tag=v4.9.0#0c398ff1d90cc8e487faa466f3fb1b7254c72680"
+version = "4.13.0"
+source = "git+https://github.com/thisnick/agent-wechat?tag=v4.13.0#d192cdb1b7f17db2b8b231529381770747ea9ccc"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -9458,8 +9458,8 @@ dependencies = [
 
 [[package]]
 name = "wechat-store"
-version = "4.9.0"
-source = "git+https://github.com/thisnick/agent-wechat?tag=v4.9.0#0c398ff1d90cc8e487faa466f3fb1b7254c72680"
+version = "4.13.0"
+source = "git+https://github.com/thisnick/agent-wechat?tag=v4.13.0#d192cdb1b7f17db2b8b231529381770747ea9ccc"
 dependencies = [
  "anyhow",
  "chrono",

@@ -371,6 +371,14 @@ fn wait(
     mut job: Value,
     stopped: &std::sync::atomic::AtomicBool,
 ) -> Result<()> {
+    let log_job = |job: &Value| {
+        log::debug!(
+            "Media transfer state={:?} reason={:?}",
+            job.get("state").and_then(Value::as_str),
+            job.get("reason").and_then(Value::as_str)
+        );
+    };
+    log_job(&job);
     let id = job
         .get("id")
         .and_then(Value::as_str)
@@ -398,6 +406,7 @@ fn wait(
         }
         thread::sleep(Duration::from_millis(400));
         job = backend.job(account, &id)?;
+        log_job(&job);
     }
 }
 fn item(backend: &Backend, account: &str, source: &StickerSource) -> Result<Item> {

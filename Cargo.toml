@@ -17,7 +17,7 @@ hkdf = "0.12"
 zeroize = "1"
 libc = "0.2"
 rusqlite = { version = "0.32", features = ["bundled-sqlcipher-vendored-openssl"] }
-wechat-hub = { git = "https://github.com/thisnick/agent-wechat", tag = "v4.9.0" }
+wechat-hub = { git = "https://github.com/thisnick/agent-wechat", tag = "v4.13.0" }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "multipart", "rustls-tls"] }
 tokio = { version = "1", features = ["rt", "sync", "time", "net", "macros"] }
 qrcodegen = "1.8"
